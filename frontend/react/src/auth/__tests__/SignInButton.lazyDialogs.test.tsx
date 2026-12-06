@@ -54,8 +54,11 @@ vi.mock('../backendSession.js', () => ({
 vi.mock('../../client/useDemoMode.js', () => ({ useDemoMode: () => false }));
 vi.mock('../finalizeSession.js', () => ({ finalizeFirebaseSession: vi.fn(async () => ({ ok: false })) }));
 vi.mock('../../features/users/usersClient.js', () => ({ logout: vi.fn(async () => undefined) }));
+// DMD-2 — an export that is still running, so the "Preparing" state can be read.
+vi.mock('../downloadMyData.js', () => ({ downloadMyData: vi.fn(() => new Promise(() => {})) }));
 
 import { SignInButton } from '../SignInButton.js';
+import { currentAnnouncements } from '../../ui/announce.js';
 
 function mount(): void {
   render(<MemoryRouter><SignInButton /></MemoryRouter>);
@@ -105,5 +108,17 @@ describe('SignInButton — lazy dialogs, eager side effects (CLNP-8)', () => {
       await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull(), { timeout: 5000 });
       expect(document.activeElement, `focus returns to the trigger after ${String(item)}`).toBe(trigger);
     }
+  });
+
+  it('Download My Data says "Preparing" through the polite region and stays focusable (DMD-2)', async () => {
+    h.user = { displayName: 'Ada Lovelace', email: 'ada@example.test', uid: 'u1', photoURL: null, providerIds: ['google.com'] };
+    mount();
+    fireEvent.click(await screen.findByRole('button', { name: 'Ada Lovelace' }));
+    const item = await screen.findByRole('menuitem', { name: /download my data/i });
+    item.focus();
+    fireEvent.click(item);
+    await waitFor(() => expect(item.getAttribute('aria-disabled')).toBe('true'));
+    expect(currentAnnouncements().polite).toMatch(/Preparing/i);
+    expect(document.activeElement).toBe(item);
   });
 });

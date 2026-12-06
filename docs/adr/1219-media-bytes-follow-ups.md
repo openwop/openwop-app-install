@@ -1,0 +1,335 @@
+# ADR 1219 — Media bytes follow-ups: measurement, expiry, ranged reads, a bytes table, Azure
+
+Status: Proposed
+Date: 2026-12-03
+Plan tasks: BLOB-1, BLOB-3 (rejected), BLOB-6, BLOB-7, BLOB-8 (recorded), BLOB-9, BLOB-10, BLOB-11
+
+ADR 1168 moved media bytes behind a pointer and left six plan tasks as one
+deferred line (its phase P3) with no decision. This record decides each one.
+Host-only: no wire change, no RFC. Data A+ plan Wave 1, WS3 (`DG-ARCH-1`).
+
+## Context
+
+### What exists (read from code, 2026-12-03)
+
+| Fact | Where |
+|---|---|
+| One store, `media:bytes`, holds a row per token: metadata, and the bytes inline or `bytesAt: 'blob'` | `host/inMemorySurfaces.ts:2010-2031`, `:2051` |
+| New bytes go to the blob backend only when `OPENWOP_MEDIA_BYTES` is `auto` or `blob`. The shipped default is still `inline` | `:2087`, `:2120-2126` |
+| A failed or refused blob write stores the bytes inline | `:2212-2225` |
+| Expiry sweep: `_mediaAssets.list()` over the whole namespace, at most once per 10 minutes per process, started from `storeMediaAsset` | `:2162-2181` |
+| Expired-on-read delete, explicit delete and the sweep share `removeMediaEntry` (object, then both row locations) | `:2144-2148` |
+| Image-header read: `readHead` resolves the WHOLE asset, then decodes a prefix | `features/media/mediaStorage.ts:51-55`, caller `mediaService.ts:815` |
+| Blob adapters: `gcs` and `s3` only | `host/blob/{gcsBlob,s3Blob}.ts`, registered at `index.ts:426,429` |
+| `BlobSurface` has `put`, `get`, `delete`, `list`, `presign`. No ranged read | `host/inMemorySurfaces.ts:162-170` |
+| The value cap: 256 KiB (262,144 bytes), `warn` outside the test runner, 20 exempt namespaces, two of them media's (`media:bytes`, `media:asset`) | `host/hostExtPersistence.ts:83-106`, `:110-114` |
+| Conversion `media-bytes-to-object-storage`, registered only when the target is `blob` | `host/backfill/mediaBytesBackfill.ts:35-39`, `index.ts:1254` |
+| Data Health already counts inline rows and bytes (`media-bytes`) and reports the object store (`object-storage`) | `features/data-health/service.ts:169-170`, `:209-223` |
+
+### BLOB-8, which the audit left "unknown"
+
+- **Tenant teardown deletes the objects.** `purgeTenantMediaBlobs` lists
+  `media/<encoded tenant>/` and deletes each object. It is registered as the
+  tenant purge hook `media:blob-bytes` (`host/inMemorySurfaces.ts:2404-2421`).
+  ADR 1168 test case 10 covers it on the in-process blob surface.
+- **Subject erasure does not delete bytes, on purpose.** `eraseMediaSubject`
+  rewrites `uploadedBy` / `createdBy` to `erased:subject` and scrubs the
+  subject's own prompt (`features/media/erasure.ts:33-55`). Its header says an
+  asset is organisation content and the attribution is the personal data
+  (`:8-14`). A `media:bytes` row has no subject field at all (`:2010-2031`), and
+  its declaration says `erasure: 'tenant-only'` (`:2052-2060`).
+- **Not exercised against a real bucket.** ADR 1168 P2 (MinIO and GCS) is open.
+
+So BLOB-8 is done for teardown, and is a deliberate "anonymise, do not delete"
+for subject erasure. D7 records that and closes one hole found on the way.
+
+### Boundaries audit
+
+| Concept | Single owner today | This ADR |
+|---|---|---|
+| Where media bytes go | `mediaBytesTarget()` in `host/inMemorySurfaces.ts` | extends it; no second switch |
+| Object I/O | the `blob` surface and its adapters (`host/blob/`) | adds one adapter and one host-internal method |
+| Delete of a media asset | `removeMediaEntry` | reused by every expiry path |
+| Row expiry by index | `host_ext_kv.expires_at` (ADR 1180 D1), written per ADR 1220 | media is a writer, not an owner |
+| The sweep that deletes expired rows | ADR 1221 | media registers a delete handler |
+| The 256 KiB cap and its exempt list | `host/hostExtPersistence.ts`, enforcement decided in ADR 1220 | media removes its two entries |
+| Conversions | the ADR 1164 runner | one more job |
+| Operator view | the Data Health `media-bytes` check | new codes on the same check |
+
+Nothing new is built where an owner exists.
+
+## Decision
+
+### D1 — BLOB-1: the measurement is a recorded reading, not new code
+
+The instrument exists twice: `countInlineMediaBytes` (the `media-bytes` check)
+and the store-shape deep pass (`GET /host/openwop-app/data-health?deep=true`,
+the `hostext:media:bytes:` group: rows, bytes, largest value). BLOB-1 is closed
+by reading both on the reference install and writing the numbers here, before
+and after the conversion. Production figure today: **unknown — not measured**.
+
+### D2 — BLOB-3: no signed-URL redirect (rejected, as ADR 1168 decided)
+
+The SPA's content security policy allows images from `'self'`, `data:`, `blob:`
+and three fixed hosts (`firebase.json:350`). A storage host is not one of them,
+it differs per install and per backend, and canvas features would hit
+cross-origin tainting. The token route keeps streaming through the backend.
+The plan's "backend out of the read path" goal is dropped, not deferred.
+
+### D3 — BLOB-10: a dedicated `media_bytes` table for installs with no object store
+
+`aws/main.tf:374-386` and `azure/main.bicep:233-245` set no
+`OPENWOP_SURFACE_BLOB`, and `gcp/README.md:54` calls the bucket optional. So an
+install from those packs, as shipped, has no durable blob backend and keeps
+bytes in `host_ext_kv` for good. That is the common case, not the edge case.
+
+- **Table** (next free migration pair, Postgres and SQLite in lockstep):
+  `media_bytes(token TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, content BYTEA
+  NOT NULL, size_bytes BIGINT NOT NULL, created_at TEXT NOT NULL)`, index on
+  `tenant_id`. SQLite uses `BLOB`. Bytes are raw, not base64. Postgres sets
+  `content` to `STORAGE EXTERNAL`: media is already compressed, and an external
+  column lets `substring` read only the chunks it needs (D5).
+- **Storage methods**, optional, both adapters: `mediaBytesPut`, `mediaBytesGet`,
+  `mediaBytesGetRange`, `mediaBytesDelete`, `mediaBytesStats`. Not a typed table
+  (ADR 1203): its column vocabulary has no bytes type and `tableQuery` returns
+  whole rows.
+- **Pointer:** `bytesAt` gains `'table'`. The row in `media:bytes` keeps the
+  metadata; `contentBase64` is `''`, as for `'blob'`.
+- **Teardown and fold need no code.** Both adapters treat every table with a
+  `tenant_id` column as tenant-keyed (ADR 1180 D1), so teardown deletes and the
+  fold re-stamps `media_bytes` rows by introspection.
+- **`OPENWOP_MEDIA_BYTES` gains `table`.** `auto` resolves to `blob` with a
+  durable backend, else `table`. `inline` stays for rollback.
+- **Expand, then contract, as ADR 1168 D2 did.** Release N ships the table and
+  the reader for `bytesAt: 'table'`; writes are unchanged. Release N+1 lets
+  `auto` choose `table`. A binary from before N reads `''` for a moved row, so
+  N+1's notes say "do not roll back past N".
+- **The blob-failure fallback (ADR 1168 D3) writes to the table**, never inline,
+  once the reader release is past. An inline write then exists only under
+  `OPENWOP_MEDIA_BYTES=inline`.
+- **Conversion `media-bytes-to-table`** (ADR 1164 runner), registered only when
+  the target is `table`: write the table row, read it back and compare, then
+  compare-and-swap the pointer. Same shape as ADR 1168 D6. The existing
+  `media-bytes-to-object-storage` job also moves `'table'` rows when an operator
+  adds object storage later, and deletes the table row after the swap.
+- **Data Health:** the `media-bytes` check gains `in-table` (`info`: "N files,
+  M MB, in the database's media table; configure object storage to move them
+  out") and `moving-to-table`. `in-database` (`attention`) stays for inline rows.
+  The profile row for "Media" in the plan's table is met by `in-table`.
+
+The bytes still sit in the database backup. The table removes them from every
+scan, list and JSONB copy of the feature store, which is the measured harm.
+
+### D4 — BLOB-6: indexed row expiry replaces the list-every-row sweep; bucket lifecycle rules are a backstop only
+
+Bucket lifecycle rules cannot be the expiry mechanism:
+
+- Expiry is per row and changes after upload: `extendMediaAssetExpiry`,
+  `capMediaAssetExpiry` and `promoteToDurable` move it between one hour, seven
+  days and the 100-year backstop (`host/inMemorySurfaces.ts:2276-2301`,
+  `mediaStorage.ts:75-77`). A rule keyed on object age deletes a promoted
+  library file.
+- The row is what names the object. A bucket that deletes on its own leaves
+  rows pointing at nothing.
+- S3, GCS and Azure express per-object expiry differently, and the app cannot
+  set a bucket policy on a bucket the operator owns.
+
+Decision:
+
+1. `media:bytes` writes `expires_at` on every put, from `expiresAtMs`, through
+   the `expiresOf` writer ADR 1220 D4 defines. A later put replaces it, which is
+   what extend, cap and promote need.
+2. The sweep reads expired rows by index (ADR 1221 D1) and deletes each through
+   `removeMediaEntry`, registered as the namespace's expiry handler. Media's
+   expiry is existing default-on behaviour, so it is not behind ADR 1221's
+   operator confirmation (ADR 1221 D2 lists it as row-declared expiry).
+3. `sweepExpiredMediaAssets` and its `list()` are deleted once (1) has
+   backfilled (`kv-expiry-stamp`, ADR 1220 D4) and the indexed sweep has run for
+   one release. Expired-on-read delete stays.
+4. **Optional backstop, documented, not required:** a lifecycle rule that
+   deletes objects under `__openwop_media_bytes__/` only when **noncurrent** or
+   after an aborted multipart upload. It never deletes a current object.
+
+### D5 — BLOB-7: a host-internal ranged read
+
+- Adapters gain an optional `getRange({ key, start, length })`: an HTTP `Range`
+  request on S3 and GCS, `Buffer.subarray` on the memory surface,
+  `mediaBytesGetRange` (`substring` / `substr`) on the table.
+- It is **not** added to `BlobSurface`. That type is the `storage.blob`
+  capability a node sees; a new operation there is a wire change and would need
+  an RFC. `getRange` is reached only through a host-internal accessor beside
+  `mediaBlob()`.
+- `readHead` uses it when the row is `'blob'` or `'table'`, falls back to
+  `get` + slice when the adapter has no `getRange`, and keeps the inline path.
+  A `206` shorter than asked, or a `200` with the whole body, is accepted and
+  sliced; the result is the same bytes either way.
+
+### D6 — BLOB-9: media leaves the cap's exempt list; enforcement is ADR 1220's
+
+BLOB-9 and plan DOC-10 are one mechanism: `checkValueSize` at the write seam.
+ADR 1220 D2 owns the mode and the exempt list's rules. This ADR owns what media
+does to stay under the cap:
+
+- After D3's release N+1, no media write stores bytes in a `media:bytes` row
+  unless the operator set `inline`. The entries `media:bytes` and `media:asset`
+  are then removed from `HOSTEXT_VALUE_CAP_EXEMPT` (`media:asset` once the
+  `media-legacy-asset-rows` conversion is retired).
+- With `inline` set and the cap in `enforce`, a large upload is refused with
+  the existing 413 `hostext_value_over_cap`. That is correct: the operator chose
+  a mode this release no longer supports for large files.
+- A row metadata-only is about 300 bytes. No media-specific cap is added.
+- The other byte-carrying exempt namespaces (`brand:asset-slot`, `brand:font`,
+  `cad:mesh`, `campaign-ops:intake-bytes`, the `roster` avatar data URI) are not
+  media's.
+  Their route off the list is `mediaStorage.put`, which D3 makes safe on every
+  install. ADR 1220 tracks them.
+
+### D7 — BLOB-8: recorded as built, plus the pointer no longer derives from the tenant
+
+- Teardown: built (Context). Subject erasure: anonymise, do not delete; no
+  change. Scratch rows carry no subject and expire in an hour or seven days.
+- **A hole read from code, not yet witnessed by a test.** The object key is
+  computed from the row's `tenantId` on every read
+  (`mediaBlobKey(e.tenantId, e.token)`, `:2259`). The tenant fold rewrites
+  `tenantId` inside `host_ext_kv` values (`storage/postgres/index.ts:2942-2948`).
+  After a fold, the row names `media/<new>/<token>` and the object is still at
+  `media/<old>/<token>`: the asset resolves `null` and logs
+  `media_blob_missing`. The ADR 1168 test file has no fold case. It is latent
+  only because the default is still `inline`.
+- **Fix:** the row stores `blobKey` at write time. Reads use
+  `e.blobKey ?? mediaBlobKey(e.tenantId, e.token)`. Teardown deletes the objects
+  the tenant's rows name first, then the tenant prefix. The D3 table has no such
+  problem (its `tenant_id` is re-stamped by the fold).
+- **This fix gates the ADR 1168 default flip to `auto`.**
+
+### D8 — BLOB-11: an Azure Blob adapter, tested on an emulator
+
+- `host/blob/azureBlob.ts`, backend id `azure`, registered beside the other two.
+  `put` / `get` / `getRange` / `delete` / `list` / `presign` over the REST API,
+  signed with SharedKey (HMAC-SHA256) and service SAS for `presign`. No SDK: the
+  same dependency rule that produced `s3SigV4.ts`.
+- Config: `OPENWOP_BLOB_AZURE_ACCOUNT`, `_CONTAINER`, `_KEY` (through the boot
+  secret path, never logged), optional `_ENDPOINT` for the emulator.
+- `blobBootRoundTrip` runs for it at boot, as for the others.
+- `deploy/azure/main.bicep` gains a storage account and a private container,
+  **off by default** (`enableBlobStorage = false`): turning it on is spend.
+- The same `enable` switch and docs line are added for the S3 bucket in
+  `deploy/aws/main.tf`. Neither pack provisions one today.
+
+## Alternatives weighed
+
+- **A database-backed blob adapter (`OPENWOP_SURFACE_BLOB=database`) instead of
+  a media table.** One mechanism, and replays and exports would gain durability
+  too. Rejected: it makes the database a general object store, the opposite of
+  WS3's goal; `mediaBytesTarget`'s "durable backend" test and the
+  `object-storage` check would both report a database as object storage; and
+  the fold and teardown would need key-prefix handling the table gets free.
+- **Keep bytes inline on installs without object storage** (ADR 1168's
+  position). Rejected now that the packs are read: that is three of six packs.
+- **Bucket lifecycle rules as the expiry** (the plan's BLOB-6). Rejected in D4.
+- **Add `getRange` to `BlobSurface`.** Rejected: wire surface, RFC needed, and
+  no node asked for it.
+- **Fix the fold by copying objects to the new tenant prefix.** Rejected: an
+  object copy per asset inside an account adoption, with partial failure to
+  handle. A stored key costs one field.
+
+## Phased plan
+
+| Phase | What | Test, and the sabotage that reddens it | Rollback |
+|---|---|---|---|
+| P1 | D7: `blobKey` on the row, teardown walks rows then prefix | `adr1219-media-fold.test.ts`: fold a tenant with a `'blob'` asset, resolve it, tear the new tenant down, list the bucket empty. Sabotage: read the key from `tenantId` again | revert; rows with `blobKey` still read by the fallback |
+| P2 | D1: record the production reading in this ADR | none (a reading). **Blocked on production access** | n/a |
+| P3 | D5: `getRange` on memory, S3, GCS; `readHead` uses it | unit test counts bytes fetched for a 4 MB asset (≤ the prefix); sabotage: `readHead` calls `get` | revert; fallback path is the old one |
+| P4 | D3 release N: migration, storage methods, `'table'` reader, Data Health codes | shared spec on SQLite and pg-mem, plus `-postgres-live`: put, get, range, fold, teardown. Sabotage: drop `tenant_id` from the table and teardown leaves rows | revert before N+1; no row points at the table yet |
+| P5 | D3 release N+1: `auto` → `table`, fallback to table, `media-bytes-to-table` | conversion test (read-back, raced row, resume); sabotage: skip the read-back | `OPENWOP_MEDIA_BYTES=inline`; moved rows stay readable |
+| P6 | D4: `expiresOf` on `media:bytes`, expiry handler, then delete the list sweep. **Needs ADR 1220 D4 and ADR 1221 D1** | expired asset removed with its object by the indexed sweep; sabotage: handler deletes the row only, object remains | re-enable `sweepExpiredMediaAssets` |
+| P7 | D6: remove `media:bytes`, then `media:asset`, from the exempt list | `adr1180-value-cap.test.ts` shrink-only pin; a 1 MB inline put under `enforce` is a 413 | re-add the entry |
+| P8 | D8: Azure adapter and pack switches | unit tests on signing vectors; opt-in live test against Azurite (Docker). **Real Azure run deferred to an install with budget** | unregister the adapter |
+| P9 | ADR 1168 P2: live run on MinIO (local, zero spend) and GCS. **GCS needs a bucket: deferred to an install with budget, or the reference install's existing bucket if one is configured (not verified)** | upload, serve, expiry, teardown, fold | n/a |
+
+P1 comes first because it blocks ADR 1168's own default flip.
+
+## A+ exit test
+
+From the plan, corrected:
+
+1. Zero inline byte rows remain on the reference install, by query
+   (`media-bytes` reads `all-external` or `in-table`, `rows: 0`).
+2. Upload, serve, ranged head read, expiry, teardown **and tenant fold** pass
+   against real S3-compatible storage (MinIO) and real GCS. Azure passes on the
+   emulator and is labelled so.
+3. The size ratchet goes red when a test collection stores a large value, and
+   `media:bytes` is not on the exempt list.
+4. Data Health shows `host_ext_kv` size before and after, and the
+   `hostext:media:bytes:` group shrank to metadata. (The plan's "dashboard shows
+   bucket size" is dropped: the app cannot read a bucket's size without a list
+   of every object. The `media_bytes` table size is shown where D3 applies.)
+
+## Evaluation matrix
+
+| Question | Answer |
+|---|---|
+| Owner | Host infrastructure: `host/inMemorySurfaces.ts`, `host/blob/`, storage adapters. Media feature unchanged except `readHead` |
+| Toggle or flag | No feature toggle. `OPENWOP_MEDIA_BYTES` (`inline` / `auto` / `blob` / `table`), `OPENWOP_SURFACE_BLOB=azure`, `OPENWOP_BLOB_AZURE_*` |
+| Workflow, node pack, agent pack, chat | None — host infrastructure |
+| Public surface | None new. The token route is unchanged |
+| RBAC and tenant isolation | Objects under a root tenant no run scope can carry (ADR 1168 D5). `media_bytes.tenant_id NOT NULL`; reads check the row's tenant as today. Data Health is superadmin-only |
+| Replay and fork | Unchanged from ADR 1168 D5: media reaches the blob surface raw; a replayed node mints a new token |
+| Frontend | New codes on the existing `media-bytes` check, four locales. No new page, no chat UI |
+
+## RFC verdict
+
+Host-extension only. No RFC. D5 keeps `getRange` off `BlobSurface` precisely so
+the `storage.blob` capability does not change.
+
+## Plan-vs-architecture corrections
+
+- **BLOB-3** is rejected (ADR 1168; CSP).
+- **BLOB-6** asked for bucket lifecycle rules. Expiry is per row and mutable, so
+  the index on `expires_at` replaces the sweep and lifecycle rules are only a
+  backstop for noncurrent objects.
+- **The plan's pack table** says aws and gcp have object storage. Neither pack
+  provisions or selects one (`aws/main.tf`, `gcp/README.md:54`), and azure has
+  none. ADR 1168's "hosts with a durable blob backend (the aws, azure and gcp
+  packs…)" is wrong for the packs as shipped.
+- **ADR 1168 says the CSP allows images "only from `'self'`, `data:` and
+  `blob:`".** It also allows three fixed https hosts. The conclusion stands.
+- **Exit test line 4** (bucket size on a dashboard) is dropped, see above.
+
+## Amendments this ADR makes
+
+- **ADR 1168, "What was deliberately not done"** — add:
+  > **DECIDED 2026-12-03 (ADR 1219).** Each item here now has a decision:
+  > signed-URL redirects stay rejected (D2); the bytes table is D3; the Azure
+  > adapter D8; ranged reads D5; indexed row expiry replaces the sweep and
+  > bucket lifecycle rules are a backstop only (D4); the size ratchet is D6 with
+  > ADR 1220 D2.
+- **ADR 1168, D1** — add:
+  > **CORRECTED 2026-12-03 (ADR 1219 D7).** The object key is derived from the
+  > row's `tenantId`, and the tenant fold rewrites that field. A folded tenant's
+  > externalised assets then resolve `null`. Read from code, not yet witnessed.
+  > ADR 1219 P1 stores the key on the row. Do not make `auto` the default before
+  > it lands.
+- **ADR 1168, "White-label and existing installs", first bullet** — add:
+  > **CORRECTED 2026-12-03 (ADR 1219).** The aws, azure and gcp packs do not
+  > select a blob backend as shipped. Those installs are in the second bullet
+  > until the operator configures one.
+- **ADR 1168, Phases, row P3** — replace "Wave 1 follow-ups" with "ADR 1219".
+
+## Open questions
+
+- [ ] Production reading for D1. Assumed non-zero and small; nothing here depends
+      on the number except the order of P5 and P9.
+- [ ] Does the reference install have a GCS bucket configured? Not verified. If
+      not, P9's GCS half waits for an install with budget.
+- [ ] `STORAGE EXTERNAL` and partial `substring` fetch are documented Postgres
+      behaviour; the P4 live test must witness that a head read of a 4 MB row
+      does not read 4 MB (`EXPLAIN (ANALYZE, BUFFERS)`).
+- [ ] The 64 MB adapter read cap (`s3Blob.ts:82-85`) is above the 32 MiB upload
+      default (`features/media/routes.ts:68-70`). An operator who raises the
+      upload limit past 64 MB must raise the read cap too. Assumed unchanged here.
+- [ ] Whether ADR 1227 (privacy proof) accepts "anonymise, do not delete" for
+      library bytes. ADR 1227 D2 does not list them as allowed residue. Its
+      rule is that a kept row passes the scan only if no raw marker (user id,
+      email, run tag) remains, and blob stores join the scan in its P2. This
+      ADR assumes anonymised rows meet that rule, per `erasure.ts:8-14`.

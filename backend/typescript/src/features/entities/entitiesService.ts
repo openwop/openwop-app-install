@@ -28,6 +28,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { OpenwopError } from '../../types.js';
 import { DurableCollection, hostExtStorage } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import {
   FIELD_TYPES,
   buildFieldSpec,
@@ -177,11 +178,29 @@ interface TermIndexRow {
 }
 
 const types = new DurableCollection<EntityTypeRecord>('entity:type', (t) => t.typeId, undefined, (t) => t.tenantId);
+declareCollection('entity:type', { // ADR 1169 P2
+  owner: 'entities', description: 'A tenant entity type: name, display name, fields, publish and public-read flags, system markers, row cap and the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the type, which is refused while rows or reference fields point at it' },
+});
 const records = new DurableCollection<EntityRecord>('entity:record', (e) => e.recordKey, undefined, (e) => e.tenantId);
+declareCollection('entity:record', { // ADR 1169 P2
+  owner: 'entities', description: 'One entity row of a type: scalar values, term ids, draft status, localizations, extension data, org id and the creating and updating users; system types (products, pages and others) store here too', tenantKey: 'indexed', pii: ['createdBy', 'updatedBy', 'values'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'tenant content kept until a user, the owning feature or a project purge deletes it; erasure anonymizes the authors but leaves values untouched' }, references: [{ field: 'typeId', target: 'entity:type', onDelete: 'refuse' }, { field: 'termIds', target: 'entity:term', onDelete: 'refuse' }],
+});
 const counts = new DurableCollection<TypeCountRow>('entity:count', (c) => c.typeId);
+declareCollection('entity:count', { // ADR 1169 P2
+  owner: 'entities', description: 'The row count of one entity type, enforcing the per-type row cap', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per type, deleted with its type' }, references: [{ field: 'typeId', target: 'entity:type', onDelete: 'cascade' }],
+});
 const relationships = new DurableCollection<RelationshipRecord>('entity:relationship', (r) => r.relId, undefined, (r) => r.tenantId);
+declareCollection('entity:relationship', { // ADR 1169 P2
+  owner: 'entities', description: 'A relationship policy for reference fields from one entity type to another: cardinality and on-delete rule', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept until a user deletes it; removed when either type is deleted' }, references: [{ field: 'fromTypeId', target: 'entity:type', onDelete: 'cascade' }, { field: 'toTypeId', target: 'entity:type', onDelete: 'cascade' }],
+});
 const refIdx = new DurableCollection<RefIndexRow>('entity:ref-idx', (r) => r.key);
+declareCollection('entity:ref-idx', { // ADR 1169 P2
+  owner: 'entities', description: 'The reverse reference index row naming one entity row that points at a target row', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'a derived index rewritten when the source row changes and deleted with it' }, references: [{ field: 'sourceRecordKey', target: 'entity:record', onDelete: 'cascade' }],
+});
 const termIdx = new DurableCollection<TermIndexRow>('entity:term-idx', (r) => r.key);
+declareCollection('entity:term-idx', { // ADR 1169 P2
+  owner: 'entities', description: 'The term membership index row naming one entity row that carries a term', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'a derived index rewritten when the row changes and deleted with it' }, references: [{ field: 'recordKey', target: 'entity:record', onDelete: 'cascade' }],
+});
 
 const typeKeyOf = (tenantId: string, projectId: string | undefined, name: string): string =>
   `${tenantId}:${projectKeyOf(projectId)}:${name}`;

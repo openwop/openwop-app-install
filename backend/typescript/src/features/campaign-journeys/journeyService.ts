@@ -14,7 +14,11 @@
  *     (ADR 0020/0217), composed once here so chains can't forget one.
  */
 
+import { eraseSendPolicyEditors, sendPolicyEditsBy } from './sendPolicy.js';
+import type { SubjectExportSections } from '../../host/subjectExport.js';
+import { subjectKeyForms, ERASED_USER_REF } from '../../host/subjectErasureRedaction.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { cleanString } from '../../host/boundedStrings.js';
 import { OpenwopError } from '../../types.js';
 // Cross-feature READS (the documented precedent — through the owning services).
@@ -73,6 +77,9 @@ export interface EnrollResult {
 }
 
 const enrollments = new DurableCollection<JourneyEnrollment>('campaign-journeys:enrollment', (e) => e.key);
+declareCollection('campaign-journeys:enrollment', { // ADR 1169 P2
+  owner: 'campaign-journeys', description: 'One contact enrollment in a journey or exclusivity group: journey, contact id, client org, run, enroll time, priority and the merged away contact it was copied from', tenantKey: 'id-prefix', pii: ['contactId', 'copiedFromContactId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until an operator resets the enrollment, an unmerge removes a copy, or the contact is erased' },
+});
 
 const keyOf = (tenantId: string, journeyId: string, contactId: string): string => `${tenantId}::${journeyId}::${contactId}`;
 /** ADR 0955 D1 (J9) — a client enrollment. The `@org` segment keeps it out of the legacy
@@ -331,8 +338,41 @@ async function enrollmentsOfContact(tenantId: string, contactId: string): Promis
  */
 export async function eraseJourneyEnrollmentSubject(tenantId: string, subjectKey: string): Promise<void> {
   if (!tenantId || !subjectKey) return; // fail-closed — never a tenant-wide sweep
+  // Data A+ — a member who edited a channel send policy is named in `updatedBy`
+  // (a user id, so this runs before the contact-key check below).
+  if (subjectKey !== ERASED_USER_REF) await eraseSendPolicyEditors(tenantId, subjectKeyForms(subjectKey).forms, ERASED_USER_REF);
   if (!subjectKey.startsWith('crm:')) return; // rows key CRM contact ids; any other key shape matches nothing
   for (const row of await enrollmentsOfContact(tenantId, subjectKey)) await enrollments.delete(row.key);
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseJourneyEnrollmentSubject`,
+ * matched the SAME way (a member key reaches the send policies they edited; a
+ * `crm:` contact key reaches that contact's enrollment rows in this tenant):
+ *  - `journeyEnrollments`: each journey the contact was put through: the journey,
+ *    client org, the run, when, and the exclusivity group and priority it won.
+ *  - `sendPolicyEdits`: each channel send policy the member last saved: the org
+ *    and when.
+ * Read only.
+ */
+export async function exportJourneyEnrollmentSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const edits = subjectKey === ERASED_USER_REF ? [] : await sendPolicyEditsBy(tenantId, subjectKeyForms(subjectKey).forms);
+  const rows = subjectKey.startsWith('crm:') ? await enrollmentsOfContact(tenantId, subjectKey) : [];
+  const enrolled = rows
+    .sort((a, b) => a.enrolledAt.localeCompare(b.enrolledAt) || a.key.localeCompare(b.key))
+    .map((e) => ({
+      journeyId: e.journeyId, contactId: e.contactId,
+      ...(e.orgId !== undefined ? { orgId: e.orgId } : {}),
+      ...(e.runId !== undefined ? { runId: e.runId } : {}),
+      enrolledAt: e.enrolledAt,
+      ...(e.exclusivityGroup !== undefined ? { exclusivityGroup: e.exclusivityGroup } : {}),
+      ...(e.priority !== undefined ? { priority: e.priority } : {}),
+    }));
+  return {
+    ...(enrolled.length ? { journeyEnrollments: enrolled } : {}),
+    ...(edits.length ? { sendPolicyEdits: edits } : {}),
+  };
 }
 
 /** The row key `row` would have if it belonged to `contactId` (all four shapes end in it). */

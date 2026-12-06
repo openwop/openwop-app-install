@@ -14,7 +14,7 @@
  */
 import { describe, it, expect } from 'vitest';
 import i18n from '../index.js';
-import { LAZY_EN_NAMESPACES } from '../resources.js';
+import { LAZY_EN_NAMESPACES, isLazyLocaleNamespace, lazyLocaleNamespaces, loadLocaleResources } from '../resources.js';
 
 const CASES = [
   { ns: 'workforces', key: 'galleryTitle', copy: 'Your AI workforces' },
@@ -31,6 +31,32 @@ describe('lazy route-only area catalogs', () => {
 
       await i18n.reloadResources('en', [ns]);
       expect(i18n.t(`${ns}:${key}`, { lng: 'en' })).toBe(copy);
+    });
+  }
+});
+
+// 2026-11-30 — the same areas are deferred for the lazy LOCALES (they had kept
+// `i18n-fr` at the 150 kB chunk ceiling). The shell load must no longer carry them,
+// and the namespace backend must deliver them, or a French settings page paints English.
+// Sabotage: dropping an area from LAZY_AREA_NAMESPACES puts it back in the shell load
+// (first assertion reds); routing it to neither partition reds the copy assertion.
+const LOCALE_CASES = [
+  { ns: 'workforces', key: 'galleryTitle', copy: 'Vos effectifs d’IA' },
+  { ns: 'settings', key: 'hbRetry', copy: 'Réessayer' },
+] as const;
+
+describe('lazy route-only area catalogs — lazy locales', () => {
+  for (const { ns, key, copy } of LOCALE_CASES) {
+    it(`fr \`${ns}\` leaves the locale shell load and arrives through the namespace backend`, async () => {
+      expect(isLazyLocaleNamespace('fr', ns)).toBe(true);
+      expect(lazyLocaleNamespaces('fr')).toContain(ns);
+      const shell = await loadLocaleResources('fr');
+      expect(shell?.[ns]).toBeUndefined();
+      expect(shell?.common, 'the shell load still carries the shell').toBeTruthy();
+
+      i18n.removeResourceBundle('fr', ns);
+      await i18n.reloadResources('fr', [ns]);
+      expect(i18n.t(`${ns}:${key}`, { lng: 'fr' })).toBe(copy);
     });
   }
 });

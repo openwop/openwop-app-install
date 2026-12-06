@@ -9,6 +9,59 @@ Status: **implemented** — P1–P3 + P5 shipped 2026-07-28 (#2652), corrected b
 > retains 0497 and this one moved to 0498. Only the number changed; no decision,
 > phase, or status was touched. Cite this work as **ADR 0498** going forward.
 
+## Accepted addendum (2026-11-08) — versioned ChatCompletion scalar compatibility
+
+**Status of this addendum: accepted direction; implementation, version allocation,
+publication approval and qualification pending.** The existing implemented status
+and historical findings above/below are preserved; they do not qualify this work.
+
+A real-library isolated diagnostic on `c9b3d0dca728ce5fe8ef2523d34fe2e225ccd59f`
+uses the scheduler, `buildNodeCtxInputs` and the actual AI pack with fake
+`callAI`. A named `augmentedPrompt` source and default target produce
+`{ input: TEXT }`; the existing helper unwraps that to a string, and the
+object-only ChatCompletion implementation emits `messages: []`. Three explicit
+prompt/in/full-RAG controls pass; the desired grounded-turn assertion fails.
+This demonstrates this integration incompatibility, **not** the saved definition,
+Google request body or cause of the real run `68fa6dbf-68f2-4c55-8b31-aa43a4d9efa0`.
+The earlier standalone scalar witness was outside the old object input schema.
+
+**Decision.** Introduce scalar-text compatibility only in `chatCompletion` of a
+new immutable `core.openwop.ai` pack version, with a matching object-or-string
+input schema. Keep shared `toMessages` and all other nodes unchanged. A nonempty
+string becomes exactly one user turn; preserve its complete contents, including
+leading/trailing whitespace and whitespace-only strings. Do not trim, stringify,
+fabricate text or throw a new empty-input error. The empty string produces the
+existing empty-message behavior (`[]`), as an empty object already does; the new
+string schema therefore has no `minLength` restriction. Existing object message
+precedence, structured fallback, config/BYOK behavior and trust-boundary marker
+application remain unchanged. “Exact content” describes normalization before the
+existing untrusted-marker policy, which is not bypassed.
+
+The new version must leave immutable 1.5.0 artifacts, signatures, historical
+versions and existing run/definition pins intact. Do not rewrite stored edges or
+rebind/replay old runs. Pack 1.6.0 and the affected node's next compatible version
+are provisional until the registry owner verifies availability and exact saved
+node-version resolution. Do not bump other nodes' behavioral contracts.
+
+No global unwrap change, schema-driven host adapter, new helper ownership, wire
+field, capability or protocol-wide normalization rule is introduced. This is
+pack-local JSON Schema/runtime compatibility using the accepted node-pack
+mechanism; no new RFC is required. As already recorded here, core pack source is
+registry-owned: a local vendored edit is not a publication. Prepare/review the
+exact signed public pack and demo-only exact 1.5.0→allocated-version pin delta,
+then obtain the acting user's specific publication/pin approval before those
+external actions. Approval for content 1.1.1 does not authorize this publication.
+
+**Qualification owed.** Preserve old-version failure receipts. Run the unchanged
+real integration desired-turn oracle against the new runtime and corresponding
+new schema, retaining explicit prompt/in/original full-RAG controls. Add scalar
+normal/leading-trailing/whitespace-only/empty controls, existing object precedence
+and empty-object controls, and a non-chatCompletion control proving shared
+`toMessages` behavior stays unchanged. Verify old 1.5.0 bytes, new version and
+signature/schema/runtime/pin parity, source-node and declared-input merge
+behavior, relevant whole suites and the normal full gate. No paid vendor retry,
+deployment or live workflow qualification is implied by the fake-call diagnostic.
+
 ## Why this exists
 
 A production run of `wf.exec-ops-daily-briefing` failed with:
@@ -526,3 +579,40 @@ wire; RFC 0013 governs the chain *format*, which is unchanged. `invalid_request`
 is a re-classification within an existing error union, not a new code. The
 edge/param edits in Correction record 3 are chain *content* under the unchanged
 RFC 0013 format.
+
+
+#### Implementation note — 2026-12-01 (rescue)
+
+Implemented in vendored `core.openwop.ai` **1.6.0**: `chatCompletion` maps a bare
+string input to exactly one untrimmed user turn and `''` to the existing empty case;
+`chat-completion.input.json` is object-or-string (no `minLength` on the string form);
+shared `toMessages` and all other nodes are unchanged; the `core.ai.chatCompletion`
+descriptor stays **1.0.0** (below). Witness: `core-ai-chat-scalar-input.test.ts`
+(mutation-checked). David approved publication on 2026-12-01. **Still owed:** the
+signed registry publish of 1.6.0 and the `installRegistryPacks` pin move from 1.5.2,
+which follow as separate steps exactly as the 1.5.2 bump did.
+
+### Descriptor-version admission correction (2026-11-08, accepted)
+
+Further source review found that chain readiness uses literal equality for each
+node descriptor pin (`chainRequirements` / `chainPinRule.pinMismatches`), while
+bare executor lookup uses typeId and runtime module version is the pack version.
+The initial descriptor 1.1.0 proposal therefore does not preserve readiness of
+existing `core.ai.chatCompletion@1.0.0` chains. The earlier typeId-only assessment
+was insufficient; its source-review and unexecuted candidate evidence are retained.
+
+Keep the ChatCompletion descriptor at **1.0.0** within the new immutable **1.6.0**
+pack. This adds support for previously unsupported scalar input while preserving
+all previously valid object, configuration and trust behavior. Do not weaken exact
+pin checks or rewrite saved chains. Consumers that need the extension require pack
+1.6.0; descriptor 1.0.0 alone does not promise scalar support on older/foreign hosts.
+Publishing new versions of every affected chain, with migration for private pins,
+is a separate broader alternative and is not part of this repair.
+
+Qualification must separately demonstrate the negative installed-1.1 versus
+pinned-1.0 readiness control, positive installed-1.0 admission, actual validated
+saved-definition execution, and replay returning the recorded old-pack answer
+without a new dispatch. A bare legacy `nodes[].version` field is not exact pin
+proof. Preserve immutable 1.5.0 bytes and the original ordinary failing integration.
+The source proposal, focused/full checks, signing, publication, app pin rollout
+and deployed acceptance remain distinct; no completion is claimed here.

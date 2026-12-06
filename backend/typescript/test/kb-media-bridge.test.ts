@@ -27,7 +27,7 @@ const tenantId = 'tenant-bridge';
 const orgId = 'org-bridge';
 
 async function seedAsset(mediaCollectionId: string, name: string, contentType: string, body: string): Promise<string> {
-  const stored = await storeMediaAsset(tenantId, { contentBase64: Buffer.from(body).toString('base64'), contentType });
+  const stored = await storeMediaAsset(tenantId, { owner: { orgId: tenantId }, contentBase64: Buffer.from(body).toString('base64'), contentType });
   const asset = await createAsset({ tenantId, orgId, collectionId: mediaCollectionId, name, contentType, sizeBytes: stored.bytes, storageRef: stored.token, serveToken: stored.token, uploadedBy: 'actor' });
   return asset.assetId;
 }

@@ -80,6 +80,14 @@ export const messages = {
   team: 'Équipe',
   signOut: 'Se déconnecter',
   deleteAccount: 'Supprimer le compte',
+  // ADR 1170 — self-serve data export
+  downloadMyData: 'Télécharger mes données',
+  downloadMyDataPreparing: 'Préparation de vos données…',
+  downloadMyDataDone: 'Vos données ont été téléchargées.',
+  downloadMyDataPartial: 'Vos données ont été téléchargées, mais certaines parties n’ont pas pu être lues. Réessayez plus tard pour obtenir une copie complète.',
+  downloadMyDataThrottled_one: 'Vous avez téléchargé vos données il y a un instant. Réessayez dans {{count}} seconde.',
+  downloadMyDataThrottled_other: 'Vous avez téléchargé vos données il y a un instant. Réessayez dans {{count}} secondes.',
+  downloadMyDataFailed: 'Vos données n’ont pas pu être téléchargées. Réessayez.',
 
   // SignInButton — delete confirmation
   confirmAccountDeletion: 'Confirmer la suppression du compte',

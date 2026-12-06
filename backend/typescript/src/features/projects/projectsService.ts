@@ -18,6 +18,7 @@ import { assertNoRetentionHold } from '../../host/retentionHold.js';
 import { purgeNamespaceVectors } from '../../host/vector/vectorTenantPurge.js';
 import { createLogger } from '../../observability/logger.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { onWorkflowForked } from '../../host/workflowsRegistry.js';
 import { casRepoint, repointList } from '../../host/forkRepoint.js';
 import { notifyShareableKbSourceChanged } from '../../host/shareableKb.js';
@@ -37,8 +38,9 @@ import { parseTurnPolicy, type TurnPolicy } from '../../host/turnPolicy.js';
 import type { AccessLevel } from '../../host/subjectAccess.js';
 import { subjectScope, type Subject } from '../../host/subject.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { purgeSubjectDependents } from '../../host/subjectDependents.js';
-import { subjectKeyForms, ERASED_USER_REF } from '../../host/subjectErasureRedaction.js';
+import { subjectKeyForms, ERASED_USER_REF, ERASED, mentionsSubject, freeTextMentionForms } from '../../host/subjectErasureRedaction.js';
 import { invalidatePrivateProjects } from '../../host/runProjectAccess.js';
 
 
@@ -217,6 +219,9 @@ export function parseCharter(input: unknown): ProjectCharter {
 // first indexed read. The DSAR eraser + tenant teardown deliberately stay on the
 // FULL raw scan (a compliance miss is a permanent orphan; completeness wins).
 const store = new DurableCollection<Project>('projects:project', (p) => p.id, undefined, (p) => p.tenantId);
+declareCollection('projects:project', { // ADR 1169 P2
+  owner: 'projects', description: 'A project of an org: name, facet, notebook collection, workflows, charter with goal, brief and milestones, people and agent members, visibility, group chat moderator and turn policy, and the creating user', tenantKey: 'indexed', pii: ['members', 'createdBy', 'charter'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the project' }, references: [{ field: 'notebookCollectionId', target: 'kb:collection', onDelete: 'keep' }, { field: 'moderatorRosterId', target: 'roster', onDelete: 'keep' }, { field: 'members.ref', target: 'roster', onDelete: 'keep' }],
+});
 const PROJECT_CAP = 200;
 
 /**
@@ -842,6 +847,7 @@ export async function eraseSubjectProjects(tenantId: string, subjectKey: string)
   // prefix/substring match.
   const matchesSubject = (ref: string): boolean =>
     forms.has(ref) || (ref.startsWith('user:user:') && forms.has(ref.slice('user:'.length)));
+  const scrubCharter = charterScrubber(freeTextMentionForms(forms));
   /** The redacted row, or null when it holds nothing of this subject. */
   const redact = (p: Project): Project | null => {
     let changed = false;
@@ -854,8 +860,10 @@ export async function eraseSubjectProjects(tenantId: string, subjectKey: string)
     // ADR 0839 D5 — the creator stamp is the same person's id (`User.userId`, itself
     // `user:<hash>`), so it matches the stored-form arm directly.
     const eraseCreator = p.createdBy !== undefined && p.createdBy !== ERASED_USER_REF && matchesSubject(p.createdBy);
-    if (!changed && !eraseCreator) return null;
-    return { ...p, members: redacted, ...(eraseCreator ? { createdBy: ERASED_USER_REF } : {}), updatedAt: nowIso() };
+    // CAT-11 — charter text that mentions the subject (see `charterScrubber`).
+    const charter = p.charter ? scrubCharter(p.charter) : null;
+    if (!changed && !eraseCreator && !charter) return null;
+    return { ...p, members: redacted, ...(eraseCreator ? { createdBy: ERASED_USER_REF } : {}), ...(charter ? { charter } : {}), updatedAt: nowIso() };
   };
   let rowsTouched = 0;
   for (const p of await store.list()) {
@@ -876,11 +884,33 @@ export async function eraseSubjectProjects(tenantId: string, subjectKey: string)
   return { rowsTouched };
 }
 
+/**
+ * CAT-11 (ADR 1169/1170) — the charter is the org's text about the project, but
+ * a goal, brief, objective or milestone title that MENTIONS a form of the
+ * subject (`freeTextMentionForms`: an email or tagged id, case-insensitive)
+ * becomes `[erased]`. Text that names nobody is never touched. Returns the
+ * scrubbed charter, or null when nothing in it mentions the subject.
+ */
+function charterScrubber(mention: readonly string[]): (c: ProjectCharter) => ProjectCharter | null {
+  const hits = (v: string | undefined): boolean => typeof v === 'string' && v !== ERASED && mentionsSubject(v, mention);
+  return (c) => {
+    if (mention.length === 0) return null;
+    const next: ProjectCharter = { ...c };
+    let changed = false;
+    if (hits(c.goal)) { next.goal = ERASED; changed = true; }
+    if (hits(c.brief)) { next.brief = ERASED; changed = true; }
+    if (c.objectives?.some((o) => hits(o))) { next.objectives = c.objectives.map((o) => (hits(o) ? ERASED : o)); changed = true; }
+    if (c.milestones?.some((m) => hits(m.title))) { next.milestones = c.milestones.map((m) => (hits(m.title) ? { ...m, title: ERASED } : m)); changed = true; }
+    return changed ? next : null;
+  };
+}
+
 /** Register the projects DSAR eraser (idempotent — the seam dedupes by reference).
  *  Called from `feature.ts` `registerRoutes` (runs for every feature regardless of
  *  toggle, so a tenant that used projects then turned it off is still erasable). */
 export function registerProjectsErasure(): void {
   registerSubjectEraser(eraseSubjectProjects);
+  registerSubjectExporter(exportSubjectProjects, { mirrors: ['eraseSubjectProjects'] });
 }
 
 // ADR 0789 — a project's assigned workflows follow this tenant's fork of a
@@ -896,3 +926,36 @@ onWorkflowForked('projects', async (tenantId, from, to) => {
   }
   return n;
 });
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectProjects`, matched the
+ * same way (`subjectKeyForms` plus the one `user:user:` peel): the person's
+ * `user:` membership on each project and the projects they created. The project
+ * itself is org content and its member list names other people, so only the
+ * person's own link is exported: the project's id, org and name, their role and
+ * when they were added, and whether they created it. No other members; a charter
+ * only when it mentions the person (`projectCharterMentions`, CAT-11). Read only.
+ */
+export async function exportSubjectProjects(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const matchesSubject = (ref: string): boolean =>
+    forms.has(ref) || (ref.startsWith('user:user:') && forms.has(ref.slice('user:'.length)));
+  const rows: unknown[] = [];
+  const charterMentions: unknown[] = [];
+  const scrubCharter = charterScrubber(freeTextMentionForms(forms));
+  for (const p of await store.list()) {
+    if (p.tenantId !== tenantId) continue;
+    // CAT-11 — a charter that mentions the person: the text the eraser blanks.
+    if (p.charter && scrubCharter(p.charter)) charterMentions.push({ projectId: p.id, orgId: p.orgId, name: p.name, charter: p.charter });
+    const memberships = (p.members ?? []).filter((m) => m.ref.startsWith('user:') && m.ref !== ERASED_USER_REF && matchesSubject(m.ref));
+    const created = p.createdBy !== undefined && p.createdBy !== ERASED_USER_REF && matchesSubject(p.createdBy);
+    if (!memberships.length && !created) continue;
+    rows.push({
+      projectId: p.id, orgId: p.orgId, name: p.name, createdAt: p.createdAt,
+      ...(created ? { createdBy: p.createdBy } : {}),
+      ...(memberships.length ? { memberships: memberships.map((m) => ({ ref: m.ref, role: m.role, addedAt: m.addedAt })) } : {}),
+    });
+  }
+  return { ...(rows.length ? { projects: rows } : {}), ...(charterMentions.length ? { projectCharterMentions: charterMentions } : {}) };
+}

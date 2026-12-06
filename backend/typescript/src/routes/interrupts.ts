@@ -661,6 +661,16 @@ async function assertCredentialAuthorizedResolves(storage: Storage, interrupt: {
       ...(actingUserId !== undefined ? { actingUserId } : {}),
     })
     : { status: 'missing' as const };
+  // ADR 1214 D7 — same refusal (§C.4 pins the code), but an honest reason: the
+  // grant is valid and the provider is unreachable, so re-authorizing will not help.
+  if (status.status === 'unavailable') {
+    throw new OpenwopError(
+      'validation_error',
+      'outcome "authorized" is refused for now: the credential exists, but the provider could not be reached to refresh it (RFC 0199 §C.4). Try again shortly; re-authorizing is not needed.',
+      400,
+      { field: 'resumeValue' },
+    );
+  }
   if (status.status !== 'ok') {
     throw new OpenwopError(
       'validation_error',

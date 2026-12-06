@@ -22,7 +22,17 @@
 
 import { resolve } from 'node:path';
 import { createLogger } from '../observability/logger.js';
-import { decrypt, encrypt, loadMasterKey, type EncryptedRecord } from './encryption.js';
+import {
+  BYOK_SECRETS_STORE,
+  byokSecretsBinding,
+  decrypt,
+  encrypt,
+  loadKeyring,
+  LocalKeyDecryptError,
+  type EncryptedRecord,
+  type LocalKeyBinding,
+  type LocalKeyring,
+} from './encryption.js';
 import {
   isKmsConfigured,
   kmsDecrypt,
@@ -30,6 +40,9 @@ import {
   type KmsEncryptedRecord,
 } from './kmsEncryption.js';
 import type { Storage } from '../storage/storage.js';
+import { OpenwopError } from '../types.js';
+import { eraseSecretEnvelopeQuarantine, eraseTenantSecretEnvelopeQuarantine } from './secretEnvelopeQuarantine.js';
+import { __hostExtStorage, hostExtStorage, keyableTenant, registerTenantPurgeHook } from '../host/hostExtPersistence.js';
 
 const log = createLogger('byok.secretResolver');
 
@@ -70,13 +83,16 @@ class BoundedSecretCache {
     return hit.value;
   }
 
-  set(key: string, value: string): void {
+  /** `notAfterMs` caps the entry at the source row's own expiry (ADR 1202 D4),
+   *  so a cached plaintext never outlives an expiring row. */
+  set(key: string, value: string, notAfterMs?: number): void {
     this.map.delete(key);
     if (this.map.size >= this.cap) {
       const oldest = this.map.keys().next().value;
       if (oldest !== undefined) this.map.delete(oldest);
     }
-    this.map.set(key, { value, expiry: Date.now() + this.ttlMs });
+    const expiry = Date.now() + this.ttlMs;
+    this.map.set(key, { value, expiry: notAfterMs === undefined ? expiry : Math.min(expiry, notAfterMs) });
   }
 
   delete(key: string): void {
@@ -121,6 +137,178 @@ function ephemeralBucket(tenantId: string): Map<string, string> {
   return b;
 }
 
+/**
+ * ADR 1202 (WS15 SEC-3) — the anonymous persisted lane. Off by default.
+ *
+ * With `OPENWOP_BYOK_ANON_PERSIST=on` AND ephemeral mode, an `anon:` tenant's
+ * secrets are stored as encrypted TENANT rows with an expiry instead of in the
+ * per-process Map: the KMS v3 envelope when KMS is configured, otherwise the
+ * ADR 1183 local key bound to `ANON_LANE_STORE`. Expired rows are unreadable at
+ * once (the adapters filter them) and the retention sweep purges them. The
+ * sign-in fold carries or drops them (`foldAnonPersistedSecrets`), never re-keys.
+ */
+export function anonSecretsPersistEnabled(): boolean {
+  return process.env.OPENWOP_BYOK_ANON_PERSIST === 'on';
+}
+
+const ANON_TTL_DEFAULT_HOURS = 24;
+const ANON_TTL_MAX_HOURS = 168;
+/** D5a — write caps on a lane that unauthenticated tenants can reach. */
+export const ANON_LANE_MAX_VALUE_BYTES = 16 * 1024;
+export const ANON_LANE_MAX_REFS = 32;
+/** D3 — the local-key binding store, distinct from the flat path's. */
+const ANON_LANE_STORE = 'byok_secrets.anon';
+
+/** The lane's TTL in ms: `OPENWOP_BYOK_ANON_SECRET_TTL_HOURS`, default 24, clamped to 1..168. */
+export function anonSecretTtlMs(): number {
+  const raw = Number(process.env.OPENWOP_BYOK_ANON_SECRET_TTL_HOURS);
+  const hours = Number.isFinite(raw) && raw > 0 ? Math.min(Math.max(Math.trunc(raw), 1), ANON_TTL_MAX_HOURS) : ANON_TTL_DEFAULT_HOURS;
+  return hours * 3_600_000;
+}
+
+/** L9 — the ONE predicate every resolver entry point uses to pick the lane. */
+function anonPersistLane(tenantId: string | undefined): tenantId is string {
+  return anonSecretsPersistEnabled() && ephemeralEnabled() && typeof tenantId === 'string' && tenantId.startsWith('anon:');
+}
+
+const anonBinding = (tenantId: string, credentialRef: string): LocalKeyBinding => ({
+  store: ANON_LANE_STORE,
+  key: `${tenantId}::${credentialRef}`,
+});
+
+/** Seal under the envelope the current configuration writes (D3). */
+async function sealAnonSecret(tenantId: string, credentialRef: string, value: string): Promise<string> {
+  if (isKmsConfigured()) return JSON.stringify(await kmsEncrypt(value, { tenantId, credentialRef }));
+  const { keyring } = requireConfigured();
+  return JSON.stringify(encrypt(value, keyring, anonBinding(tenantId, credentialRef)));
+}
+
+/** Open a lane row. Only the envelope the current configuration writes is
+ *  accepted: KMS v3 (never the unbound v2, review M4) or local v2. Throws otherwise. */
+async function openAnonSecret(tenantId: string, credentialRef: string, json: string): Promise<string> {
+  const shape = JSON.parse(json) as { v?: unknown; wrappedDek?: unknown } | null;
+  if (isKmsConfigured()) {
+    if (!shape || shape.v !== 3 || typeof shape.wrappedDek !== 'string') throw new Error('anon lane row is not a KMS v3 record');
+    return kmsDecrypt(JSON.parse(json) as KmsEncryptedRecord, { tenantId, credentialRef });
+  }
+  if (!shape || shape.v !== 2 || shape.wrappedDek !== undefined) throw new Error('anon lane row is not a local-key v2 record');
+  const { keyring } = requireConfigured();
+  return decrypt(JSON.parse(json) as EncryptedRecord, keyring, anonBinding(tenantId, credentialRef));
+}
+
+async function resolveAnonPersistedSecret(tenantId: string, credentialRef: string): Promise<string | null> {
+  const cacheKey = tenantCacheKey(tenantId, credentialRef);
+  const cached = tenantPlaintextCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+  const { storage } = requireConfigured();
+  const row = await storage.getTenantSecretWithExpiry(tenantId, credentialRef);
+  if (!row) return null;
+  try {
+    const plaintext = await openAnonSecret(tenantId, credentialRef, row.encryptedRecord);
+    tenantPlaintextCache.set(cacheKey, plaintext, row.expiresAt ? Date.parse(row.expiresAt) : undefined);
+    return plaintext;
+  } catch (err) {
+    // Fails closed and loud; names only the tenant, the ref and a code.
+    log.error('failed to open anonymous persisted secret', {
+      tenantId, credentialRef,
+      code: err instanceof LocalKeyDecryptError ? err.code : 'anon_lane_open_failed',
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return null;
+  }
+}
+
+async function setAnonPersistedSecret(tenantId: string, credentialRef: string, value: string, actorId?: string): Promise<void> {
+  if (Buffer.byteLength(value, 'utf-8') > ANON_LANE_MAX_VALUE_BYTES) {
+    throw new OpenwopError('validation_error', `A secret value is limited to ${ANON_LANE_MAX_VALUE_BYTES} bytes without signing in.`, 400, { field: 'value' });
+  }
+  const { storage } = requireConfigured();
+  const live = await storage.listTenantSecretRefs(tenantId);
+  if (!live.includes(credentialRef) && live.length >= ANON_LANE_MAX_REFS) {
+    throw new OpenwopError('validation_error', `Without signing in, at most ${ANON_LANE_MAX_REFS} keys can be stored.`, 400, { limit: ANON_LANE_MAX_REFS });
+  }
+  const now = Date.now();
+  const expiresAtMs = now + anonSecretTtlMs();
+  const record = await sealAnonSecret(tenantId, credentialRef, value);
+  await storage.upsertTenantSecret(tenantId, credentialRef, record, new Date(now).toISOString(), new Date(expiresAtMs).toISOString());
+  tenantPlaintextCache.set(tenantCacheKey(tenantId, credentialRef), value, expiresAtMs);
+  log.info('secret_set', { tenantId, credentialRef, tier: isKmsConfigured() ? 'anon-persist-kms' : 'anon-persist-local', actor: actorId });
+}
+
+/**
+ * ADR 1202 D5 — the sign-in fold for the anonymous persisted lane. Runs BEFORE
+ * `reassignTenant`, which would otherwise re-key these rows into the user
+ * tenant where their (anon tenant, ref) binding can never decrypt.
+ *
+ * With KMS configured, each live row whose ref the user does NOT already hold is
+ * carried to the user (KMS v3, no expiry). A ref the user holds is skipped: the
+ * destination wins (review H1 — an anonymous cookie must never replace a
+ * signed-in user's key). Then every anonymous secret row is deleted, so nothing
+ * is left for the fold to re-key. Runs whatever the option says: rows can
+ * outlive a flip to off.
+ */
+export async function foldAnonPersistedSecrets(
+  fromAnonTenantId: string,
+  toUserTenantId: string,
+): Promise<{ migrated: number; skipped: number; failed: number; dropped: number }> {
+  const out = { migrated: 0, skipped: 0, failed: 0, dropped: 0 };
+  if (!fromAnonTenantId.startsWith('anon:') || fromAnonTenantId === toUserTenantId) return out;
+  const { storage } = requireConfigured();
+  const refs = await storage.listTenantSecretRefs(fromAnonTenantId);
+  if (refs.length > 0 && isKmsConfigured() && isSignedInTenant(toUserTenantId)) {
+    const held = new Set(await storage.listTenantSecretRefs(toUserTenantId));
+    for (const ref of refs) {
+      if (held.has(ref)) { out.skipped++; continue; }
+      try {
+        const row = await storage.getTenantSecretWithExpiry(fromAnonTenantId, ref);
+        if (!row) continue; // expired between the list and the read
+        const value = await openAnonSecret(fromAnonTenantId, ref, row.encryptedRecord);
+        await setSecret(ref, value, { tenantId: toUserTenantId });
+        out.migrated++;
+      } catch (err) {
+        out.failed++;
+        log.warn('anonymous persisted secret not carried; dropped', {
+          fromAnonTenantId, toUserTenantId, credentialRef: ref,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
+  const deleted = await storage.deleteAllTenantSecrets(fromAnonTenantId);
+  out.dropped = Math.max(0, deleted - out.migrated);
+  clearTenantSecretCache(fromAnonTenantId);
+  return out;
+}
+
+/** ADR 1202 D4 — purge expired tenant-secret rows in bounded batches. Called by
+ *  the retention sweep on every tick; finds nothing on an install that never
+ *  enabled the lane. Returns the count deleted. */
+export async function purgeExpiredTenantSecrets(storage: Storage, now: number = Date.now()): Promise<number> {
+  const BATCH = 500;
+  const MAX_BATCHES = 20;
+  const nowIso = new Date(now).toISOString();
+  let total = 0;
+  for (let i = 0; i < MAX_BATCHES; i++) {
+    const n = await storage.purgeExpiredTenantSecrets(nowIso, BATCH);
+    total += n;
+    if (n < BATCH) break;
+  }
+  return total;
+}
+
+/** ADR 1202 — say at boot what the lane will do (never a value, never a key). */
+export function logAnonPersistPosture(): void {
+  if (!anonSecretsPersistEnabled()) return;
+  if (!ephemeralEnabled()) {
+    log.warn('OPENWOP_BYOK_ANON_PERSIST=on has no effect without OPENWOP_BYOK_EPHEMERAL=true: anonymous secrets already persist on the flat path');
+    return;
+  }
+  log.info('anonymous BYOK secrets persist with an expiry (ADR 1202)', {
+    ttlHours: anonSecretTtlMs() / 3_600_000,
+    envelope: isKmsConfigured() ? 'kms-v3' : 'local-key-v2',
+  });
+}
+
 /** Scope context for secret operations. Required in ephemeral mode
  *  and for signed-in (`user:*`) tenants; optional otherwise. */
 export interface SecretScope {
@@ -136,7 +324,9 @@ export interface SecretScope {
  *   - `user:<sha>`  → signed-in personal workspace; persistent, KMS-encrypted
  *   - `ws:<uuid>`   → shared workspace (ADR 0015); same persistent, KMS-encrypted
  *                     posture — a team's BYOK secrets MUST survive + stay wrapped
- *   - `anon:<sid>`  → anonymous; ephemeral, never persisted
+ *   - `anon:<sid>`  → anonymous; ephemeral, never persisted — unless
+ *                     OPENWOP_BYOK_ANON_PERSIST=on (ADR 1202): encrypted
+ *                     tenant rows with an expiry
  *   - anything else (`demo`, conformance) → flat path (legacy)
  */
 function isSignedInTenant(tenantId: string | undefined): tenantId is string {
@@ -178,16 +368,28 @@ const flatKey = (credentialRef: string, scope?: SecretScope): string => {
 export function configureSecretResolver(input: { storage: Storage; dataDir: string }): void {
   backend = input.storage;
   masterKeyPath = resolve(input.dataDir, '.byok-master-key');
-  // Touch the master key at boot so we crash fast on a misconfigured
-  // env var, rather than at first-secret-write.
-  loadMasterKey(masterKeyPath);
+  // Load the local keyring at boot so we crash fast on a misconfigured env var
+  // (malformed key, malformed or colliding key id — ADR 1183), rather than at
+  // first-secret-write.
+  loadKeyring(masterKeyPath);
 }
 
-function requireConfigured(): { storage: Storage; masterKey: Buffer } {
+function requireConfigured(): { storage: Storage; keyring: LocalKeyring } {
   if (!backend || !masterKeyPath) {
     throw new Error('secretResolver not configured — call configureSecretResolver() at boot.');
   }
-  return { storage: backend, masterKey: loadMasterKey(masterKeyPath) };
+  return { storage: backend, keyring: loadKeyring(masterKeyPath) };
+}
+
+/** ADR 1183 — the local keyring, for the re-wrap job. Throws when unconfigured. */
+export function getLocalKeyring(): LocalKeyring {
+  return requireConfigured().keyring;
+}
+
+/** ADR 1183 — drop cached plaintext for a flat-path storage key after the re-wrap
+ *  job replaced its ciphertext (the plaintext is unchanged, so this is hygiene). */
+export function invalidateFlatSecretCache(storageKey: string): void {
+  plaintextCache.delete(storageKey);
 }
 
 /**
@@ -200,17 +402,22 @@ function requireConfigured(): { storage: Storage; masterKey: Buffer } {
  * itself (e.g. in a DurableCollection row); the plaintext never lands in storage.
  * This keeps the BYOK envelope the single owner of encrypt-at-rest — callers
  * compose it rather than re-deriving the master key.
+ *
+ * `binding` is the row the record will be stored in (ADR 1183 review): the
+ * ciphertext only opens again when read back from that same row, and the
+ * re-wrap job re-encrypts it with the same binding.
  */
-export function sealHostSecret(plaintext: string): EncryptedRecord {
-  const { masterKey } = requireConfigured();
-  return encrypt(plaintext, masterKey);
+export function sealHostSecret(plaintext: string, binding: LocalKeyBinding): EncryptedRecord {
+  const { keyring } = requireConfigured();
+  return encrypt(plaintext, keyring, binding);
 }
 
-/** Reverse `sealHostSecret`. Throws on tamper / wrong key — callers that must
- *  fail closed (resolve to "unconfigured") should catch and treat as absent. */
-export function openHostSecret(record: EncryptedRecord): string {
-  const { masterKey } = requireConfigured();
-  return decrypt(record, masterKey);
+/** Reverse `sealHostSecret` for the row the record was read from. Throws on
+ *  tamper / wrong key / wrong row — callers that must fail closed (resolve to
+ *  "unconfigured") should catch and treat as absent. */
+export function openHostSecret(record: EncryptedRecord, binding: LocalKeyBinding): string {
+  const { keyring } = requireConfigured();
+  return decrypt(record, keyring, binding);
 }
 
 /**
@@ -281,6 +488,10 @@ export async function resolveSecret(credentialRef: string, scope?: SecretScope):
     return resolveTenantSecret(scope!.tenantId, credentialRef);
   }
 
+  if (anonPersistLane(scope?.tenantId)) {
+    return resolveAnonPersistedSecret(scope!.tenantId, credentialRef);
+  }
+
   if (ephemeralEnabled()) {
     if (!scope?.tenantId) {
       // In ephemeral mode the caller MUST provide a scope. Without
@@ -304,18 +515,26 @@ export async function resolveSecret(credentialRef: string, scope?: SecretScope):
   const cached = plaintextCache.get(key);
   if (cached !== undefined) return cached;
 
-  const { storage, masterKey } = requireConfigured();
+  const { storage, keyring } = requireConfigured();
   const encryptedJson = await storage.getEncryptedSecret(key);
   if (!encryptedJson) return null;
 
   try {
     const record = JSON.parse(encryptedJson) as EncryptedRecord;
-    const plaintext = decrypt(record, masterKey);
+    // Bound to this row's storage key (ADR 1183 review, like the KMS M2 binding):
+    // a v2 record copied from another ref or tenant fails authentication here.
+    const plaintext = decrypt(record, keyring, byokSecretsBinding(key));
     plaintextCache.set(key, plaintext);
     return plaintext;
   } catch (err) {
+    // Fails CLOSED (the ref reads as unresolvable, never as an empty secret) and
+    // LOUD: the typed ADR 1183 code says whether a key is missing
+    // (`unknown_key_id`), reused (`key_mismatch`) or the row is damaged. The
+    // message names key ids only.
     log.error('failed to decrypt BYOK secret', {
       credentialRef,
+      code: err instanceof LocalKeyDecryptError ? err.code : 'malformed_record',
+      ...(err instanceof LocalKeyDecryptError && err.kid ? { keyId: err.kid } : {}),
       error: err instanceof Error ? err.message : String(err),
     });
     return null;
@@ -373,6 +592,11 @@ export async function setSecret(credentialRef: string, value: string, scope?: Se
     return;
   }
 
+  if (anonPersistLane(scope?.tenantId)) {
+    await setAnonPersistedSecret(scope!.tenantId, credentialRef, value, scope?.actorId);
+    return;
+  }
+
   if (ephemeralEnabled()) {
     if (!scope?.tenantId) {
       throw new Error('setSecret in ephemeral mode requires scope.tenantId');
@@ -381,9 +605,9 @@ export async function setSecret(credentialRef: string, value: string, scope?: Se
     log.info('secret_set', { tenantId: scope.tenantId, credentialRef, tier: 'ephemeral', actor: scope.actorId });
     return;
   }
-  const { storage, masterKey } = requireConfigured();
+  const { storage, keyring } = requireConfigured();
   const key = flatKey(credentialRef, scope);
-  const record = encrypt(value, masterKey);
+  const record = encrypt(value, keyring, byokSecretsBinding(key));
   await storage.upsertEncryptedSecret(key, JSON.stringify(record), new Date().toISOString());
   plaintextCache.set(key, value);
   log.info('secret_set', { credentialRef, tenantId: scope?.tenantId, tier: 'local-aes', actor: scope?.actorId });
@@ -398,6 +622,13 @@ export async function removeSecret(credentialRef: string, scope?: SecretScope): 
     log.info('secret_removed', { tenantId: scope!.tenantId, credentialRef, tier: 'kms', actor: scope?.actorId });
     return;
   }
+  if (anonPersistLane(scope?.tenantId)) {
+    const { storage } = requireConfigured();
+    await storage.deleteTenantSecret(scope!.tenantId, credentialRef);
+    tenantPlaintextCache.delete(tenantCacheKey(scope!.tenantId, credentialRef));
+    log.info('secret_removed', { tenantId: scope!.tenantId, credentialRef, tier: 'anon-persist', actor: scope?.actorId });
+    return;
+  }
   if (ephemeralEnabled()) {
     if (!scope?.tenantId) throw new Error('removeSecret in ephemeral mode requires scope.tenantId');
     ephemeralBucket(scope.tenantId).delete(credentialRef);
@@ -408,12 +639,42 @@ export async function removeSecret(credentialRef: string, scope?: SecretScope): 
   const key = flatKey(credentialRef, scope);
   await storage.deleteSecret(key);
   plaintextCache.delete(key);
+  // ADR 1190 grade ENV-2 — a quarantined original of this secret goes with it.
+  await eraseSecretEnvelopeQuarantine(storage, BYOK_SECRETS_STORE, key);
   log.info('secret_removed', { credentialRef, tenantId: scope?.tenantId, tier: 'local-aes', actor: scope?.actorId });
+}
+
+/**
+ * ADR 1190 grade ENV-2 — tenant teardown erases the `secret-envelope` quarantine
+ * rows of the tenant's flat `<tenant>::<ref>` secrets. Registered as a tenant
+ * purge hook, so every teardown lane (account delete, the anon retention sweep)
+ * runs it inside `purgeTenantHostExt`, on the same storage that walk uses (the
+ * quarantine rows are host_ext_kv rows). Idempotent and tenant-scoped.
+ */
+export async function purgeTenantSecretQuarantine(tenantId: string): Promise<number> {
+  if (!keyableTenant(tenantId)) return 0;
+  return eraseTenantSecretEnvelopeQuarantine(hostExtStorage(), tenantId);
+}
+
+registerTenantPurgeHook('byok-secret-envelope-quarantine', purgeTenantSecretQuarantine);
+
+/**
+ * ADR 1190 grade ENV-2 — erase the quarantined original of a deleted secret in
+ * another local-ciphertext store (the host OAuth client store). No-op before
+ * the resolver is configured.
+ */
+export async function eraseSecretQuarantineFor(store: string, key: string): Promise<void> {
+  const storage = __hostExtStorage() ?? backend;
+  if (storage) await eraseSecretEnvelopeQuarantine(storage, store, key);
 }
 
 /** Return all stored credentialRefs for the given scope. NEVER returns values. */
 export async function listSecretRefs(scope?: SecretScope): Promise<readonly string[]> {
   if (isSignedInTenant(scope?.tenantId)) {
+    const { storage } = requireConfigured();
+    return storage.listTenantSecretRefs(scope!.tenantId);
+  }
+  if (anonPersistLane(scope?.tenantId)) {
     const { storage } = requireConfigured();
     return storage.listTenantSecretRefs(scope!.tenantId);
   }

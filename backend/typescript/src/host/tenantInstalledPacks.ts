@@ -15,6 +15,7 @@
  */
 
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { normalizeChainPins } from './chainPinRule.js';
 import { getChain, type SubChainDeps, type WorkflowChain } from './workflowChainPackLoader.js';
 import { getAgentRegistry, type ResolvedAgentManifest } from '../executor/agentRegistry.js';
@@ -34,6 +35,9 @@ export interface TenantInstalledPack {
 }
 
 const rows = new DurableCollection<TenantInstalledPack>('proposals:installed-packs', (r) => r.key, undefined, (r) => r.tenantId);
+declareCollection('proposals:installed-packs', { // ADR 1169 P2
+  owner: 'host', description: 'One workflow-chain or agent pack a tenant reviewer installed from a proposal: name, kind, version, the applied manifest verbatim and the source proposal', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'tenant configuration, one version per pack name, kept until replaced' }, references: [{ field: 'proposalId', target: 'proposals', onDelete: 'keep' }],
+});
 
 const keyOf = (tenant: string, name: string): string => `${tenant}::${name}`;
 

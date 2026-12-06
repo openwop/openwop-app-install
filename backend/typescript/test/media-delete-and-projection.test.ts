@@ -52,7 +52,7 @@ const png = Buffer.from(
 ).toString('base64');
 
 async function anAsset(name: string) {
-  const stored = await mediaStorage.put(TENANT, { contentBase64: png, contentType: 'image/png' });
+  const stored = await mediaStorage.put(TENANT, { owner: { orgId: TENANT }, contentBase64: png, contentType: 'image/png' });
   return createAsset({
     tenantId: TENANT, orgId: ORG, name, contentType: 'image/png',
     sizeBytes: Buffer.from(png, 'base64').byteLength,
@@ -66,7 +66,7 @@ describe('MED2-B1 — a delete that cannot free the bytes does not destroy the r
     // them, so destroying the row would leave them with no handle at all.
     // Built directly — a row in our tenant pointing at another tenant's bytes,
     // which is what a mis-keyed fold or the legacy byte-store split produces.
-    const foreign = await mediaStorage.put('org:other-tenant', { contentBase64: png, contentType: 'image/png' });
+    const foreign = await mediaStorage.put('org:other-tenant', { owner: { orgId: 'org:other-tenant' }, contentBase64: png, contentType: 'image/png' });
     const a = await createAsset({
       tenantId: TENANT, orgId: ORG, name: 'foreign-bytes.png', contentType: 'image/png',
       sizeBytes: foreign.sizeBytes, storageRef: foreign.storageRef, serveToken: foreign.serveToken,

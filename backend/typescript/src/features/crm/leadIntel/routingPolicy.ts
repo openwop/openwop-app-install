@@ -5,6 +5,7 @@
  * version is the one routing reads. Owners are opaque subject ids; whether each
  * may receive a lead is re-checked at every assignment, never at save time.
  */
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { ERASED, subjectKeyForms } from '../../../host/subjectErasureRedaction.js';
 import { currentErasureRequest } from '../../../host/subjectErasure.js';
@@ -49,6 +50,9 @@ type StoredPolicy = LeadRoutingPolicy & { publicationPending?: PolicyPublication
 const policies = new DurableCollection<StoredPolicy>(
   'crm:lead-routing', (p) => `${p.tenantId}::${p.orgId}::${p.version}`, undefined, (p) => p.tenantId,
 );
+declareCollection('crm:lead-routing', { // ADR 1169 P2
+  owner: 'crm', description: 'One version of a client lead routing policy: rules with owner pools and named owners, and its author', tenantKey: 'indexed', pii: ['createdBy', 'rules'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'policy versions are kept as history; an erasure removes the subject from rules and authorship' },
+});
 
 const invalid = (field: string, message: string): OpenwopError => new OpenwopError('validation_error', message, 422, { field });
 
@@ -137,6 +141,34 @@ export async function saveRoutingPolicy(input: { tenantId: string; orgId: string
   const published: StoredPolicy = { ...rest, rules, createdBy: input.actor };
   if (!(await policies.compareAndSwap(pending, published))) throw new OpenwopError('conflict', 'This routing policy changed while it was being saved. Retry.', 409, { reason: 'routing_policy_conflict', latestVersion: pending.version });
   return publicPolicy(published);
+}
+
+/** ADR 1170 P2 — the read half of `eraseRoutingPolicySubjects`, matched the SAME
+ * way: each routing-policy version that names this person as its author, a
+ * named owner or a pool member, or stages their hash. Per version: who saved it
+ * (`you` or `other-participant`) and the rules that route to them (rule id,
+ * strategy, and whether named or in a pool). Other members are not listed.
+ * Read only. */
+export async function routingPolicySubjectsFor(tenantId: string, subjectKey: string): Promise<Array<{
+  orgId: string; version: number; createdAt: string; createdBy: string; attribution?: 'pending';
+  rulesNamingYou: Array<{ ruleId: string; strategy: LeadRoutingRule['strategy']; as: 'named' | 'pool' }>;
+}>> {
+  if (!tenantId || !subjectKey) return [];
+  const forms = [...new Set([...subjectKeyForms(subjectKey).forms].flatMap(tombstoneKeyForms))];
+  const hashes = new Set(forms.map((form) => tombstoneId(tenantId, form)));
+  const matches = (subject: string): boolean => tombstoneKeyForms(subject).some((form) => forms.includes(form));
+  const out = [];
+  for (const row of await policies.listByPrefix(`${tenantId}::`)) {
+    if (row.tenantId !== tenantId) continue;
+    const pending = !!row.publicationPending?.subjectHashes.some((hash) => hashes.has(hash));
+    if (!pending && !subjectsOf(row.rules, row.createdBy).some(matches)) continue;
+    const rulesNamingYou = row.rules.flatMap((rule): Array<{ ruleId: string; strategy: LeadRoutingRule['strategy']; as: 'named' | 'pool' }> => {
+      if (rule.named && matches(rule.named)) return [{ ruleId: rule.ruleId, strategy: rule.strategy, as: 'named' }];
+      return (rule.pool ?? []).some(matches) ? [{ ruleId: rule.ruleId, strategy: rule.strategy, as: 'pool' }] : [];
+    });
+    out.push({ orgId: row.orgId, version: row.version, createdAt: row.createdAt, createdBy: matches(row.createdBy) ? row.createdBy : 'other-participant', ...(pending ? { attribution: 'pending' as const } : {}), rulesNamingYou });
+  }
+  return out.sort((a, b) => a.orgId.localeCompare(b.orgId) || a.version - b.version);
 }
 
 /** PII redaction is the explicit exception to immutable policy versions.

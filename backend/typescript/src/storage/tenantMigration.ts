@@ -37,6 +37,40 @@ export const HOSTEXT_SCAFFOLDING_KEY_PREFIXES = [
  */
 export const HOSTEXT_TENANT_FIELDS = ['tenantId', 'orgId'] as const;
 
+/**
+ * ADR 1175 — what a fold does when a source row's unique key (one that includes
+ * `tenant_id`) already exists at the destination. Before this, the re-key
+ * `UPDATE … SET tenant_id = to` threw a unique violation and rolled back the
+ * WHOLE fold, so a person whose anonymous session and account both held, say, a
+ * credential named `openai` could never have their anonymous work adopted.
+ *
+ *  - Counter tables listed here: the source's counts are ADDED to the
+ *    destination's row, then the source row is dropped (usage is not lost).
+ *  - Every other table: the destination's row wins and the source row is
+ *    dropped, the same rule the host-ext KV fold already applies
+ *    (`hostExtKeysDeduped`). Each drop is counted in `foldCollisions`.
+ */
+export const TENANT_FOLD_SUM_COLUMNS: Readonly<Record<string, readonly string[]>> = {
+  managed_provider_usage: ['input_tokens', 'output_tokens'],
+  media_provider_usage: ['tts_chars', 'stt_bytes'],
+  byok_chat_usage: ['input_tokens', 'output_tokens'],
+};
+
+/** A quoted SQL identifier (both backends accept double quotes). */
+export const quoteIdent = (name: string): string => `"${name.replace(/"/g, '""')}"`;
+
+/** ADR 1192 PQ-N3 (review, PR #6455) — options of one fold. */
+export interface ReassignTenantOptions {
+  /** Set `exported_at` back to NULL on every EXPORTED (not dead-lettered)
+   *  `analytics_event_outbox` row of the source, in the fold's own transaction
+   *  and before its re-key. The anon→user fold sets it because it purges the
+   *  anon files next: the rows export again under the destination's prefix
+   *  instead of being lost with the files. Reopening before the fold, as a
+   *  separate statement, let an exporter batch re-export the reopened rows
+   *  under the anon prefix in between, and the purge then deleted them. */
+  reopenAnalyticsOutbox?: boolean;
+}
+
 /** The shape every `reassignTenant` adapter returns. The four named fields are
  *  retained for back-compat (callers + the audit log read them); `tables` is the
  *  full per-table breakdown and `hostExt` the count of re-keyed KV rows. */
@@ -49,6 +83,12 @@ export interface ReassignTenantResult {
   hostExtKeysRekeyed: number;
   /** Key-moves that collided with an existing destination key → source dropped (fold dedup). */
   hostExtKeysDeduped: number;
+  /** ADR 1175 — per table, source rows whose unique key already existed at the
+   *  destination: summed into it (counter tables) or dropped (destination wins). */
+  foldCollisions?: Record<string, number>;
+  /** ADR 1192 PQ-N3 (review, PR #6455) — with `reopenAnalyticsOutbox`, the
+   *  moved analytics outbox rows whose `exported_at` was cleared in the re-key. */
+  analyticsOutboxReopened?: number;
   runs: number;
   workflows: number;
   notifications: number;
@@ -186,6 +226,27 @@ export function planHostExtRekey(k: string, v: string, from: string, to: string)
  */
 export function runBudgetBucketBelongsTo(bucket: string, tenantId: string): boolean {
   return bucket.startsWith(`${tenantId}:`) || bucket.startsWith(`deep:${tenantId}:`);
+}
+
+/**
+ * ADR 1185 ISO-9 — the tenant of an AUTONOMOUS `run_budget` bucket
+ * (`${tenantId}:${windowStart}`), for the conversion that fills `tenant_id` on
+ * rows written before the column existed. A tenant id may itself contain ':'
+ * (`anon:…`, `user:…`), so the tenant is everything before the LAST segment,
+ * which must be the integer window start.
+ *
+ * A DEEP bucket (`deep:${tenantId}:${conversationId}:${windowStart}`) returns
+ * `null`: both the tenant and the conversation id may contain ':', so the split
+ * is ambiguous, and a guessed tenant is worse than none. Those rows keep NULL
+ * and age out with their window (`pruneRunBudget`); new rows are stamped by the
+ * writer from the caller's tenant.
+ */
+export function runBudgetBucketTenant(bucket: string): string | null {
+  if (bucket.startsWith('deep:')) return null;
+  const cut = bucket.lastIndexOf(':');
+  if (cut <= 0) return null;
+  if (!/^\d+$/.test(bucket.slice(cut + 1))) return null;
+  return bucket.slice(0, cut);
 }
 
 /**

@@ -7,7 +7,7 @@
  * offset where each page starts; the chunker chunks page by page, so every chunk sits on
  * exactly one page.
  *
- * SECURITY (H61): the pdf.js proxy MUST come from `kbService.loadUnpdf()` — the seam that
+ * SECURITY (H61): the pdf.js proxy MUST come from `fileText/parseFileText.loadUnpdf()` — the seam that
  * hands unpdf the patched `pdfjs-dist` — and `isEvalSupported` stays false. The caller
  * passes it in, so this file cannot import `unpdf` on its own (`kb-vendored-pdfjs.test.ts`).
  */

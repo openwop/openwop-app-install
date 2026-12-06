@@ -84,6 +84,34 @@ openwop-app ships as **immutable `vX.Y.Z` releases** (the `/install/` download's
 5. **Verify:** `curl https://<host>/api/readiness` returns `200` with
    `"version": "<the version you shipped>"`, then smoke the changed surface.
 
+**Upgrade window (ADR 1201 D8).**
+
+- **Today (before 1.0):** an install on **any published release**, back to
+  v0.1.0, upgrades to the current release by following `upgrade-plan.mjs`. There
+  is no install telemetry, so no release is assumed to be unused.
+- **From 1.0:** an install on any release published in the **last 12 months**
+  upgrades directly. An older install goes through a named **upgrade stop**: a
+  release marked `requiredStop` whose reason says it is the upgrade stop for its
+  year. The release manager names one at least once every 12 months, and the
+  release notes say which it is.
+- **What is tested:** `node scripts/upgrade-plan.mjs --fixture-set` prints the
+  releases an upgrade fixture must start from, computed from `releases.json`:
+  the oldest release, every release that changed how migrations run (not
+  rolling-safe, a required stop, or `migrationRunnerChange` set), and the three
+  newest. Today: 0.1.0, 0.2.0, 0.11.0, 0.14.0, 0.21.0, 0.22.0, 0.23.0.
+- **Fixture plan:** for each release in the set, a database is built by booting
+  that tag's backend against an empty Postgres (and SQLite) and running a fixed
+  seed workload, then dumped. The fixture test restores each dump, boots the
+  current backend, and checks that it starts, migrates to the current schema
+  and app-migration versions, and reads the seeded runs back. The dumps are not
+  built yet; until they are, the promise rests on the forward-only, idempotent
+  migrations and `_legacyDbFixture.ts` (a current schema rewound to an old
+  version number), which does not reproduce an old release's real tables.
+- **When cutting a release** that changes how migrations run (the runner, its
+  lock, its version stamps), set `migrationRunnerChange` to a one-line reason.
+  The release that first ships the ADR 1163 migration lock (in `[Unreleased]`
+  today) is the next one that needs it.
+
 **Rolling (multi-instance) deploys:** a migration in a `MINOR` release MUST be safe
 for the prior binary running concurrently (additive / expand-then-contract) — old and
 new revisions briefly serve traffic together during a Cloud Run rollout. A migration
@@ -120,7 +148,8 @@ The app has two planes, and only one defaults to non-durable:
 | `OPENWOP_BYOK_KMS_KEY` | `projects/…/cryptoKeys/…` | **Mandatory in `auth`.** Signed-in tenant secrets get KMS-envelope encryption. The backend now **refuses to boot** in the `auth` posture without it — it will not silently fall back to the ephemeral/plaintext secret store. |
 | `OPENWOP_AUTHORIZATION_ENFORCEMENT` | `true` | **Required in `auth` (ADR 0981).** RFC 0049 membership enforcement on the protocol surface: shared-workspace members hold only their role's scopes. The backend **refuses to boot** in `auth` without it. Before turning it on, read `GET /host/openwop-app/operations/profile-census` (superadmin) under real traffic: it lists who enforcement would deny. Personal workspaces are unaffected. To accept the risk instead, set `OPENWOP_ALLOW_UNENFORCED_AUTHORIZATION=true`, which is also how the census gathers data before you enforce. `scripts/preflight-deploy.sh` (Gate 5c) reads the live service env and refuses the deploy **before the build** when either decision is missing, naming the variable. |
 | `OPENWOP_SUPERADMIN_REQUIRE_MFA` | `true` | **Required in `auth` whenever `OPENWOP_SUPERADMIN_TENANTS` is set (ADR 0981).** Enable TOTP on the identity project, have every listed superadmin enroll (Settings → Security) and sign in again with the factor, then set it. Break-glass stays exempt. The backend **refuses to boot** without it unless `OPENWOP_ALLOW_SUPERADMIN_WITHOUT_MFA=true` accepts the risk. |
-| `OPENWOP_BYOK_ENCRYPTION_KEY` | `printf '%s' "$(openssl rand -hex 32)"` | **Required in the `auth` posture, INCLUDING when `OPENWOP_BYOK_KMS_KEY` is set.** The two are not alternatives: KMS envelope-encrypts signed-in tenant secrets, while the local-AES path keeps its own master key and is still reached at boot. Setting only KMS fails closed with *"BYOK local-AES master key is not configured in production"* (SEC-3 refuses to mint a throwaway disk key — one generated on a fresh Cloud Run instance is unrecoverable across restarts and gives false at-rest assurance). Only `OPENWOP_BYOK_EPHEMERAL=true` deploys, like the live demo, skip it. **Never rotate it once live** — anything encrypted under it becomes unreadable. Use `printf '%s'`, not a bare pipe: see the secret-seeding note below. |
+| `OPENWOP_BYOK_ENCRYPTION_KEY` | `printf '%s' "$(openssl rand -hex 32)"` | **Required in the `auth` posture, INCLUDING when `OPENWOP_BYOK_KMS_KEY` is set.** The two are not alternatives: KMS envelope-encrypts signed-in tenant secrets, while the local-AES path keeps its own master key and is still reached at boot. Setting only KMS fails closed with *"BYOK local-AES master key is not configured in production"* (SEC-3 refuses to mint a throwaway disk key — one generated on a fresh Cloud Run instance is unrecoverable across restarts and gives false at-rest assurance). Only `OPENWOP_BYOK_EPHEMERAL=true` deploys, like the live demo, skip it. **Never change it in place once live** — anything encrypted under it becomes unreadable. To rotate, give the new key a new `OPENWOP_BYOK_ENCRYPTION_KEY_ID`, keep the old one in `OPENWOP_BYOK_ENCRYPTION_KEY_PREVIOUS` until the re-wrap job reports done, retire every older revision (no instance of a pre-rotation revision may still be running: a superseded instance outlives its traffic and its deleted revision, ADR 0802, and keeps writing under the old key after the job reports done), then remove it (ADR 1183 § Operator rotation procedure). Use `printf '%s'`, not a bare pipe: see the secret-seeding note below. |
+| `OPENWOP_BYOK_ANON_PERSIST` | `on` (default off) | **Optional, ephemeral deploys only (ADR 1202).** With `OPENWOP_BYOK_EPHEMERAL=true`, anonymous visitors' keys are stored encrypted (KMS v3 when `OPENWOP_BYOK_KMS_KEY` is set, otherwise the local key, so one of the two must be configured) with an expiry of `OPENWOP_BYOK_ANON_SECRET_TTL_HOURS` (default 24, 1..168), instead of in one instance's memory. Expired rows are unreadable at once and the retention sweep purges them; sign-in carries them to the user's account (KMS only, never over a key the user already has) or drops them. **Turn it on only after every older revision has stopped serving** (ADR 0802): an older revision's sign-in fold would move the rows unreadably. These rows are not re-wrapped on a local-key rotation: keep a retired local key for at least the TTL after rotating. |
 
 ### Sessions and sign-in (ADR 0833)
 
@@ -1266,15 +1295,53 @@ KMS-encrypted at rest.
 ### 11. Cloud SQL Postgres
 
 ```bash
-# Create a small Postgres 15 instance (~$10/mo at the cheapest tier).
+# ADR 1201 — pick the recovery tier first (deploy/RESTORE.md). It decides the
+# flags below, and the SAME tier goes on the service as OPENWOP_RECOVERY_TIER.
+#
+# small-team: zero extra spend. One zone, 7 daily backups, deletion protection.
+# Up to a day of writes can be lost; a zone outage means restoring elsewhere.
 gcloud sql instances create openwop-app-pg \
   --database-version=POSTGRES_15 \
-  --tier=db-f1-micro \
+  --tier=db-custom-1-3840 \
   --region=us-central1 \
   --storage-type=SSD \
   --storage-size=10 \
   --backup-start-time=04:00 \
-  --availability-type=ZONAL
+  --retained-backups-count=7 \
+  --availability-type=ZONAL \
+  --deletion-protection
+# Add --enable-point-in-time-recovery --retained-transaction-log-days=7 for a
+# 5-minute RPO (log storage only), and set OPENWOP_RECOVERY_PITR=true.
+
+# production: regional HA (about 2x the instance), PITR, 30 backups.
+gcloud sql instances create openwop-app-pg \
+  --database-version=POSTGRES_15 \
+  --tier=db-custom-1-3840 \
+  --region=us-central1 \
+  --storage-type=SSD \
+  --storage-size=10 \
+  --backup-start-time=04:00 \
+  --retained-backups-count=30 \
+  --enable-point-in-time-recovery \
+  --retained-transaction-log-days=7 \
+  --availability-type=REGIONAL \
+  --deletion-protection
+
+# Then declare it on the service (merge flag, never --set-env-vars):
+#   scripts/update-env.sh OPENWOP_RECOVERY_TIER=small-team    # or production
+#
+# CORRECTED 2026-11-26 (data review, DG-ARCH-2): this command used to end
+# `--availability-type=ZONAL` with no point-in-time recovery, presented as THE
+# setting. ADR 1201 (2026-11-30) keeps ZONAL as the small-team tier, by the
+# user's decision, but now names it and its limits instead of leaving them
+# implicit. `db-f1-micro` supports neither REGIONAL nor this app's connection
+# budget; use a dedicated-core tier.
+# An EXISTING instance moves to production with:
+#   gcloud sql instances patch openwop-app-pg --enable-point-in-time-recovery --retained-transaction-log-days=7
+#   gcloud sql instances patch openwop-app-pg --availability-type=REGIONAL --retained-backups-count=30
+#   gcloud sql instances patch openwop-app-pg --deletion-protection
+# Each patch can restart the instance once. Rehearse a restore afterwards with
+# scripts/restore-drill.sh --tier <tier> (deploy/RESTORE.md).
 
 # Create the application database + user.
 gcloud sql databases create openwop --instance=openwop-app-pg
@@ -1289,6 +1356,58 @@ INSTANCE_CONN=$(gcloud sql instances describe openwop-app-pg \
 DSN="postgresql://openwop_app:${DB_PASSWORD}@/openwop?host=/cloudsql/${INSTANCE_CONN}"
 printf '%s' "$DSN" | gcloud secrets create openwop-storage-dsn --data-file=-
 ```
+
+### 11b. Tenant isolation shadow (optional, off by default — ADR 1185 ISO-6)
+
+Log-only. Nothing is blocked and no query result changes. Both layers report on
+**Settings → Data health** → *Tenant isolation shadow* (`rls-shadow`) and log
+`rls_shadow_violation` (`layer: app` or `layer: db`; table, statement shape or
+transaction site, counts; no row data).
+
+| Var | Value | Effect |
+|---|---|---|
+| `OPENWOP_TENANT_SHADOW` | `log` | App layer: each query result returned to a tenant's request is checked for another tenant's rows (Postgres and SQLite). |
+| `OPENWOP_PG_RLS` | `shadow` | Database layer: on `runs`, `dispatch_outbox`, `idempotent_response`, `workspace_files`, `chat_sessions`, `ENABLE` + `FORCE ROW LEVEL SECURITY` and one permissive policy `openwop_shadow` that admits every row and `RAISE WARNING`s on a mismatch (at most 10 per transaction). `off` (the default) removes the policy, the flags and the two `openwop_rls_shadow_*` functions at the next boot. **Accepted values: unset, empty, `off`, `shadow`** (case-insensitive). Anything else **refuses to boot** with `pg_rls_mode_refused`, including `enforce` (not built yet) and a typo such as `shadw`: check the value before you roll it out. |
+| `OPENWOP_PG_RLS_TABLES` | `runs,chat_sessions` | Narrows the database layer. **Set and empty** removes it from every table: the rollback lever, no deploy. Only the five tables above are accepted in this release. |
+
+Operator notes:
+
+- **Turn it on in a quiet window.** Each table change takes an ACCESS EXCLUSIVE
+  lock. The boot reconciler waits at most 2 s per table (`lock_timeout`), never
+  blocks boot, marks a busy table *pending* (`pg_rls_shadow_pending`) and
+  retries every 3 minutes. **While a try waits, it queues every other query on
+  that table behind it**, so a busy table can stall its reads and writes for up
+  to 2 s on each try (every 3 minutes) until one succeeds. A boot with the env
+  unchanged issues no DDL.
+- **The login must own the tables** (it does when it ran the migrations).
+  Otherwise the change fails with SQLSTATE `42501` (`pg_rls_shadow_failed`,
+  Data health `failed`). A failed change is **not** retried: fix it and restart.
+- The functions are granted `EXECUTE` to `PUBLIC` in the transaction that
+  creates them, so a role that does not own the tables can still read them.
+- The database `WARNING` (`rls_shadow_violation table=… kind=… op=… row_tenant=…
+  ctx_tenant=…`) carries an 8-hex md5 prefix of each tenant id, never the id.
+- The counts on Data health are **per instance**, since it started; they are
+  not persisted. Compare the database layer with the app layer before relying
+  on either: a policy is evaluated on every row a scan visits, so a filter the
+  planner cannot push below it (`LIKE`, jsonb operators) can count rows the
+  query then discards and never returns.
+- **A superuser or `BYPASSRLS` login sees nothing**: policies never apply to
+  it. Data health then reports `not-observable`; see *Database isolation
+  posture* first.
+- **`FORCE` breaks a plain `pg_dump` for the table owner, in shadow mode too.**
+  `pg_dump` turns row security off and then refuses any table whose policies
+  apply to it ("query would be affected by row-level security policy for table
+  "runs""). Add **`--enable-row-security`** to every logical backup;
+  `scripts/restore-drill.sh` does. Under shadow an unscoped session sees every
+  row, so the dump is whole. (Under a future `enforce`, a dump must run as a
+  role whose policies admit every row, or it is silently partial: ADR 1185
+  ISO-8.) Cloud SQL's managed export runs as `cloudsqlsuperuser`, which is not
+  a true superuser: whether it is affected is **not verified** (ADR 1185 Q6),
+  so run `scripts/restore-drill.sh` after enabling shadow.
+- A shadowed table's scans run in the leader process, never in a parallel
+  worker (the warning function is `PARALLEL RESTRICTED`). Index paths are
+  unchanged for every statement shape the app issues on these tables
+  (`test/adr1185-rls-shadow-postgres-live.test.ts`).
 
 ### 12. KMS key for BYOK envelope encryption
 
@@ -1308,6 +1427,131 @@ gcloud kms keys add-iam-policy-binding dek-wrap \
   --member="serviceAccount:${RUNTIME_SA}" \
   --role=roles/cloudkms.cryptoKeyEncrypterDecrypter
 ```
+
+#### Rotating the BYOK KMS key (runbook, plan SEC-4)
+
+This covers the KMS key in `OPENWOP_BYOK_KMS_KEY`. The local master key
+(`OPENWOP_BYOK_ENCRYPTION_KEY`) rotates differently, with a re-wrap job: see
+its row in the env table above and ADR 1183.
+
+**What the key protects.** Every value below is sealed the same way
+(`backend/typescript/src/byok/kmsEncryption.ts`): a fresh data key per value,
+AES-256-GCM, and the data key wrapped by the KMS key. The stored record is
+`{ v: 3, iv, ct, tag, wrappedDek, kmsKeyName }`.
+
+- signed-in tenants' BYOK secrets, including Connections OAuth tokens
+  (`byok_secrets` rows of `user:` / `ws:` tenants);
+- webhook signing secrets (`wsec:kms:v1:` values, on the subscription and on
+  each queued delivery);
+- A2A push credentials and the conversation-tools approval ledger's sealed
+  inputs.
+
+**Three facts from the code decide the procedure.**
+
+1. **Decrypt always uses the key configured now.** The app sends the wrapped
+   data key to the key named in `OPENWOP_BYOK_KMS_KEY` at the time of the
+   read. It never reads the stored `kmsKeyName` to choose a key; that field is
+   for auditing only.
+2. **Nothing re-wraps KMS records.** There is no KMS counterpart of the local
+   key's re-wrap job. A value is wrapped again only when it is written again
+   (a secret saved, a token refreshed, a webhook secret rotated).
+3. **A failed decrypt reads as "not set".** A tenant secret that does not
+   decrypt logs `failed to KMS-decrypt tenant secret` and resolves to null, so
+   the feature behaves as if the credential was never saved. Decrypted values
+   are cached in process for 5 minutes, so a break can take up to 5 minutes,
+   or a restart, to show.
+
+So: **rotate key versions inside the same key, never switch to a different
+key, and never disable or destroy an old version.** Pointing
+`OPENWOP_BYOK_KMS_KEY` at another key (another key ring, project, account,
+vault or cloud) makes every existing value unreadable, and destroying a
+version permanently loses every value wrapped by it. Neither is recoverable
+from a database backup, which holds only the wrapped data keys.
+
+**Google Cloud KMS** (the key created in step 12). Cloud KMS records which
+version wrapped each ciphertext and decrypts with that version, so a new
+primary version is transparent to the app. No deploy and no env change:
+`OPENWOP_BYOK_KMS_KEY` names the key, not a version.
+
+```bash
+# 1. Current primary version and the automatic schedule (step 12 sets 90 days).
+gcloud kms keys describe dek-wrap \
+  --keyring=openwop-byok --location=us-central1 \
+  --format='yaml(primary.name,rotationPeriod,nextRotationTime)'
+
+# 2. Rotate now (otherwise the schedule does it). New wraps use the new version.
+gcloud kms keys versions create \
+  --key=dek-wrap --keyring=openwop-byok --location=us-central1 --primary
+
+# 3. Every older version must stay ENABLED.
+gcloud kms keys versions list \
+  --key=dek-wrap --keyring=openwop-byok --location=us-central1
+```
+
+**AWS KMS** (`aws-kms:` keys). Use automatic rotation on the same key
+(`aws kms enable-key-rotation --key-id <key-id>`); AWS keeps the earlier key
+material, so existing values still decrypt. Do not re-point an alias that
+`OPENWOP_BYOK_KMS_KEY` names at a different key, and do not schedule the key
+for deletion.
+
+**Azure Key Vault** (`azure-keyvault:` keys). The app wraps and unwraps with
+the key URL as configured. Pin a version in that URL
+(`…/keys/<key>/<version>`) and do not point it at a new version: the data
+keys already stored were wrapped by the old one, and nothing re-wraps them.
+With a URL that has no version, the client may resolve the newest version, so
+a rotation policy on the key can make stored values unreadable. Treat in-place
+rotation on Azure as unsupported until a KMS re-wrap job exists.
+Also verify, as Azure behaviour this app does not control: if a rotation
+policy sets an expiry on key versions, the pinned version should stop
+accepting `wrapKey` once it expires while `unwrapKey` keeps working. Every new
+secret write would then fail while reads still succeed. Check the version's
+expiry (`az keyvault key show --id <versioned key URL>`, `attributes.expires`)
+and keep it unset or well in the future.
+
+**Check after any rotation (every cloud):**
+
+1. Save a test secret through the app as a signed-in user and use it once
+   (for example a provider key followed by one chat turn). That proves the
+   new version wraps and unwraps.
+2. After at least 5 minutes, or after a new revision starts, confirm that
+   tenant BYOK secrets still decrypt:
+   ```bash
+   gcloud logging read 'resource.type="cloud_run_revision"
+     AND resource.labels.service_name="openwop-app-backend"
+     AND (jsonPayload.msg="failed to KMS-decrypt tenant secret"
+       OR jsonPayload.msg="kms_transient_unavailable"
+       OR jsonPayload.msg:"BYOK KMS backend cannot load")' \
+     --project=openwop-dev --freshness=1h --limit=20
+   ```
+   An empty result is the pass. A `failed to KMS-decrypt` line names the
+   tenant and credential ref (never the value). **This query covers BYOK
+   tenant secrets (and Connections tokens) only.** The other KMS consumers do
+   not log that line; check each one as follows:
+
+   | Sealed value | What a decrypt failure does | Check |
+   |---|---|---|
+   | Outbound webhook signing secrets (`host/webhookDeliveryWorker.ts`) | The delivery attempt fails, logs `webhook_signing_failed` (with `errorClass`), backs off and eventually dead-letters | No `jsonPayload.msg="webhook_signing_failed"` lines, and webhook deliveries are still arriving signed at a subscriber |
+   | Inbound trigger signing secrets (`host/triggerIngestionService.ts` `loadIngestSecret`) | The signed-ingest request throws; there is no dedicated log line | Send one signed test post to a trigger subscription and confirm it is accepted |
+   | App-builder GitHub sync webhook secret (`features/app-builder/syncWebhook.ts`) | The inbound sync webhook throws before verifying; no dedicated log line | Redeliver a push from the repository's webhook settings and confirm it is acknowledged |
+   | A2A push credentials (`host/a2aTaskStore.ts`) | The push is skipped and logs `a2a_push_delivery_failed`; the task's state is unaffected | No new `jsonPayload.msg="a2a_push_delivery_failed"` lines whose `reason` is an error class name (such as `Error`; a refused delivery logs its own reason instead) after the rotation |
+   | Conversation-tools approval ledger sealed inputs (`features/conversation-tools/approvalLedger.ts` `openSealedInput`) | Silent: the approved call is not run automatically, and the model has to repeat it | Approve one tool call in chat and confirm it runs without the model asking again |
+3. To see which key names have wrapped tenant secrets (read-only):
+   ```sql
+   SELECT encrypted_record::jsonb->>'kmsKeyName' AS kms_key, count(*)
+   FROM byok_secrets
+   WHERE encrypted_record LIKE '%"wrappedDek"%'
+   GROUP BY 1;
+   ```
+   Every row should name the key in `OPENWOP_BYOK_KMS_KEY`. On AWS and Azure
+   the stored name is that value **without** its `aws-kms:` /
+   `azure-keyvault:` prefix (`kmsBackends.ts` strips it before building the
+   client, and the client reports the stripped id). A row under any other
+   name was wrapped by a key this deploy no longer decrypts with (fact 1). It covers `byok_secrets` only, not the webhook, A2A or approval
+   stores.
+
+Not yet covered: the restore drill (`scripts/restore-drill.sh`) does not run a
+rotation. Running this runbook once against a restored copy is the drill half
+of plan SEC-4, and needs production KMS access.
 
 ### 13. Firebase Auth — providers + OAuth client redirect URIs
 
@@ -1575,13 +1819,39 @@ omit both — resolution falls back to the request origin, which is then correct
 Pinned by `backend/typescript/test/oauth-callback-base.unit.test.ts`.)
 
 Every provider registration below uses the same redirect URI shape. Register
-**both** forms — the host sends the first until OpenWOP v1 is retired and the
-second after (ADR 0806):
+**both** forms. The host sends the first (the `/v1` callback, which it still
+forwards, ADR 0806) until `OPENWOP_OAUTH_REDIRECT_UNVERSIONED=true` is set, and
+the second after:
 
 ```text
 https://app.openwop.dev/api/v1/host/openwop-app/connections/<provider-id>/callback
 https://app.openwop.dev/api/host/openwop-app/connections/<provider-id>/callback
 ```
+
+**Moving to the unversioned redirect URI (ADR 1194), per provider.** For each
+provider id `<p>` with a client configured:
+
+1. Copy both URIs from the **"OAuth client setup (operator)"** panel: *Registered
+   now* (`…/api/v1/host/openwop-app/connections/<p>/callback`) and *Add next (for
+   the v2 move)* (`…/api/host/openwop-app/connections/<p>/callback`). Copy them,
+   never type them: the host builds them from `OPENWOP_OAUTH_CALLBACK_BASE_URL`.
+2. Add the next URI **beside** the current one in the provider console. Keep
+   both. One Google client that serves several ids (`google`, `gmail`,
+   `bigquery`, `google-workspace`, …) needs both URIs **for each id** it serves.
+3. Set `OPENWOP_OAUTH_REDIRECT_UNVERSIONED=true` (`scripts/update-env.sh`, never
+   `--set-env-vars`; or upgrade to the release that makes it the default), then connect each provider once end to end.
+4. Wait at least 10 minutes (a pending consent replays the URI it started with),
+   then remove the `/v1` URI.
+
+A provider that accepts only **one** redirect URI (GitHub OAuth App, and likely
+Workday, NetSuite and Zoom's redirect URL; confirm in the console) cannot hold
+both. Swap it to the next URI immediately before step 3; a consent started in the
+last 10 minutes fails once with `redirect_uri_mismatch`. **Do not** register a
+common-parent callback (e.g. GitHub's `…/connections/` prefix match) to cover
+both: it widens a redirect match that must stay exact.
+
+On this host (MEASURED 2026-11-29, ADR 1194) only `google` and `gmail` have real
+clients, both in the Google Cloud console, which accepts several URIs.
 
 ### 1. Create the OAuth app at the provider (console-only, not scriptable)
 
@@ -1667,6 +1937,233 @@ Full steps (also in README § "Microsoft sign-in"):
 2. Complete a real consent round-trip; the row appears with status `active`.
 3. Click **Test** on the row (the `/test` health probe) → green.
 4. `DEPLOY-SMOKE.md` § OAuth connect covers the same steps against prod.
+
+## Healthy deploys and automatic migrations (ADR 1169)
+
+ADR 1169 F5 and F6 let `scripts/deploy.sh` run unattended: a deploy watches its
+own canary and rolls itself back, and a release that adds database migrations
+runs them only after three guardrails hold. Both are **on by default**. The
+user's own manual deploys may opt out by name: `--no-canary` (no canary window,
+and automatic rollback back to ADR 1198's opt-in) and
+`--no-migration-guard` (new migrations run at boot with no verified backup and no
+rehearsal; deploy.sh says so loudly).
+
+**One rollback path (reconciled with ADR 1198, 2026-12-02).** Every automatic
+rollback goes through `scripts/lib/deploy-rollback.sh` (`rollback_run`), whether a
+verify, the browser smoke or the canary failed. The canary only judges.
+`OPENWOP_DEPLOY_AUTO_ROLLBACK` is the one switch: **unset means `1` whenever the
+canary runs** (a backend deploy without `--no-canary`), and `0` otherwise; an
+explicit value wins, and `=0` leaves the canary reporting a breach without
+undoing anything. With it on, a deploy that cannot be undone or judged (split or
+tagged traffic, an unreadable Hosting channel, no runnable browser) is refused
+before anything ships (ADR 1198 D3).
+
+### The order deploy.sh now runs in (backend half)
+
+1. **Rollback target.** Before anything is built, deploy.sh reads the ONE untagged
+   revision serving now and the commit stamped on it (`rollback_record`). With
+   the canary on, a deploy that cannot name both is refused (`--no-canary` to
+   deploy anyway). It is read again right before the build, and the deploy stops
+   if it changed (the migration guard judged the first one).
+2. **Migration guard** (`scripts/migration-guard.mjs preflight`), before the hour
+   hold and the build. A refusal builds nothing and publishes a fix request.
+3. Hour hold, cut lock and build (unchanged), then the Ready + commit check on the
+   created revision (unchanged). If that revision never gets Ready **after
+   migrations ran**, it is reported as a production migration failure (below).
+4. **Deployer-role fence.** If `TRACEGATE_ROLE_EPOCH` is set (deploys started under
+   `tracegate lease --class deploy --role deployer`, ADR 1166 D10), deploy.sh runs
+   `tracegate role check deployer --epoch $TRACEGATE_ROLE_EPOCH` immediately before
+   the shift and stops if it fails. `OPENWOP_DEPLOY_ROLE` names a per-repo role.
+   If `tracegate` is not on PATH it WARNs and continues.
+5. Traffic shifts to the new revision **by name** (unchanged; never `--to-latest`).
+6. Frontend, then `verify-deploy.sh` and the browser smoke
+   (`deploy_post_ship_gate`, ADR 1198). A failure rolls back.
+7. **Canary window** (`deploy_canary_gate` → `scripts/deploy-canary.mjs watch`),
+   then the bus `set-production`, then the optional `--retire-previous` (now after
+   the canary, because the previous revision is the rollback target until then).
+
+A rollback undoes both halves this run shipped, frontend first (an old SPA on a
+new backend is the safe skew). **The backend is never rolled back across a
+migration**: if the previous and new commits differ in any migration file
+(`OPENWOP_ROLLBACK_MIGRATION_PATHS`), the backend stays on the new revision, the
+frontend still rolls back, and the deploy exits 4 for a person.
+
+### The canary (F5)
+
+The new revision is compared against the **previous revision's own baseline**
+over the same length of time **before** the shift. Metrics come from Cloud
+Monitoring through `scripts/lib/cloud-monitoring.mjs` (one small module; the test
+fake is `OPENWOP_CANARY_FAKE_METRICS=<file.json>`):
+
+| Signal | Metric | Breach (defaults) |
+|---|---|---|
+| 5xx rate | `run.googleapis.com/request_count`, `response_code_class="5xx"` | rate > max(2 × baseline, 1%) — below 20 requests, 5 or more 5xx |
+| error logs | `logging.googleapis.com/log_entry_count`, severity ERROR+ | per minute > max(2 × baseline, 1/min) |
+| p95 latency | `run.googleapis.com/request_latencies` | > 1.5 × baseline **and** > 500 ms (needs ≥ 20 requests) |
+
+Knobs (all optional, in `deploy.env` or the environment): `OPENWOP_CANARY_MIN`
+(window, default 15), `OPENWOP_CANARY_POLL_S` (interim reads, 60),
+`OPENWOP_CANARY_LAG_S` (metric ingestion wait after the window, 180),
+`OPENWOP_CANARY_5XX_RATIO` / `_5XX_FLOOR` / `_5XX_ABS` / `_MIN_REQUESTS`,
+`OPENWOP_CANARY_ERRLOG_RATIO` / `_ERRLOG_FLOOR_PER_MIN`, `OPENWOP_CANARY_P95_RATIO`
+/ `_P95_FLOOR_MS`. Interim reads stop early on a breach with enough traffic; the
+final read decides. **Unreadable metrics are not healthy**: they are a breach
+rather than a guess.
+
+On a breach (or a failed verify or smoke), `rollback_run` shifts 100% back to the
+previous revision **by name**, confirms that revision serves 100%, is Ready and
+carries the previous commit (and that `/api/readiness` reports it), re-smokes it,
+announces it with `set-production`, records the deploy unhealthy in the deploy
+ledger, publishes a bus note
+`{"kind":"note","re":"fix-request <repo> deploy <sha>","prs":[…]}` listing the PRs
+merged between the two commits, and exits 3. A rollback it cannot confirm, or one
+refused by the migration rule, says so and exits 4: look at the service by hand.
+
+A healthy canary appends a record to the **deploy ledger**
+(`<git-common-dir>/deploy-ledger/<target>.jsonl`, or `OPENWOP_DEPLOY_LEDGER`) and
+publishes a `deploy-healthy` bus event. The migration guard reads that ledger.
+
+To read the four numbers for a revision by hand (read-only):
+`node scripts/lib/cloud-monitoring.mjs stats <revision> <startEpochS> <endEpochS>`.
+
+### The migration guard (F6)
+
+When the deploy adds entries to the postgres `MIGRATIONS` map or `APP_MIGRATIONS`
+(compared with the serving commit), the guard:
+
+1. **Classifies** each entry. Postgres entries by static rules on their SQL
+   (comments stripped): CREATE TABLE, nullable ADD COLUMN (or with a DEFAULT),
+   CREATE INDEX (CONCURRENTLY; plain with a warning, its lock is bounded by the
+   rehearsal budget), DROP NOT NULL, seed INSERTs, and an UPDATE that only
+   backfills columns the same migration adds are **expand**. DROP, RENAME, ALTER
+   … TYPE, SET NOT NULL, ADD COLUMN NOT NULL without a DEFAULT, ADD CONSTRAINT,
+   CREATE UNIQUE INDEX, DELETE, TRUNCATE and any other UPDATE are **contract**.
+   Both together are **mixed**; neither is **unknown**. A release in
+   `releases.json` with `rollingSafe: false` makes its migrations contract. App
+   migrations run over the Storage API, so no SQL rule applies: they declare
+   `kind: 'expand' | 'contract'` (and `expands: 'pg:N'`). A postgres entry may
+   declare `// migration-kind: expand` (for an unknown) or
+   `// migration-kind: contract expands=pg:N`; a declaration can never call
+   contract statements an expand. `node scripts/migration-guard.mjs classify
+   --base <commit>` (or `--all`) prints the verdicts.
+2. **Refuses** mixed (split it), unknown (declare it) and mismatched entries.
+3. **Allows a contract** only when it names its expand and the deploy ledger shows
+   that expand live in healthy deploys for `OPENWOP_CONTRACT_MIN_DAYS` (7) days
+   with no unhealthy deploy since. No ledger record is unknown history: refused.
+4. **Takes a backup** and verifies it: `OPENWOP_MIGRATION_BACKUP_CMD` (exit 0 and
+   print the backup id as its last line), else `gcloud sql backups create
+   --instance=$OPENWOP_DEPLOY_SQL_INSTANCE`, then `gcloud sql backups list` polled
+   until that backup (matched by its description) is `SUCCESSFUL`. No verified
+   backup, no migration.
+5. **Rehearses**: `OPENWOP_MIGRATION_REHEARSAL_CMD` runs with `MIGRATION_BACKUP_ID`,
+   `MIGRATION_SHA`, `MIGRATION_ROOT`, `MIGRATION_BUDGET_S` and
+   `MIGRATION_SCRATCH_FILE` (the hook writes the scratch copy's name there). It must
+   exit 0 within `OPENWOP_MIGRATION_REHEARSAL_BUDGET_S` (900); over budget, the
+   process group is killed. Unset is refused.
+
+Only then does the backend build, and the migrations run at boot as they always
+have.
+
+**Local hooks** (a self-hosted Postgres, and the test suite):
+
+```bash
+OPENWOP_REHEARSAL_SOURCE_URL=postgres://me@127.0.0.1:5432/openwop \
+OPENWOP_MIGRATION_BACKUP_CMD='bash scripts/lib/migration-backup-local.sh' \
+OPENWOP_MIGRATION_REHEARSAL_CMD='bash scripts/lib/migration-rehearsal-local.sh' \
+  scripts/deploy.sh
+```
+
+`migration-backup-local.sh` is `pg_dump -Fc` verified by `pg_restore --list`.
+`migration-rehearsal-local.sh` creates `owp_rehearsal_<sha>_<ts>` on
+127.0.0.1:5432, restores the dump, runs the real `applyMigrations`
+(`scripts/lib/apply-pg-migrations.mjs`, which refuses any database not named
+`owp_rehearsal_*`), runs `scripts/check-migration-integrity.mjs`, and drops the copy
+on success or keeps it on failure.
+
+**Cloud SQL rehearsal — a command template, run by NO script.** Review it, put it
+in a hook file you own, and point `OPENWOP_MIGRATION_REHEARSAL_CMD` at it. It
+restores the backup to a **scratch instance** (which costs money while it exists);
+the guard line is what stops a typo from restoring over production:
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+PROD="$OPENWOP_DEPLOY_SQL_INSTANCE"; SCRATCH="${OPENWOP_REHEARSAL_SQL_INSTANCE:?}"   # e.g. openwop-app-pg-rehearsal
+[ -n "$SCRATCH" ] && [ "$SCRATCH" != "$PROD" ] || { echo "scratch instance must differ from production" >&2; exit 1; }
+gcloud sql backups restore "$MIGRATION_BACKUP_ID" --backup-instance="$PROD" \
+  --restore-instance="$SCRATCH" --project="$OPENWOP_DEPLOY_PROJECT" --account="$OPENWOP_DEPLOY_ACCOUNT" --quiet
+echo "$SCRATCH" > "$MIGRATION_SCRATCH_FILE"
+cloud-sql-proxy "$OPENWOP_DEPLOY_PROJECT:$OPENWOP_DEPLOY_REGION:$SCRATCH" --port 55432 & PROXY=$!
+trap 'kill $PROXY' EXIT; sleep 5
+# The restored database keeps production's name; the proxy points ONLY at the scratch instance.
+( cd "$MIGRATION_ROOT/backend/typescript" && OPENWOP_REHEARSAL_DB_PREFIX="$OPENWOP_REHEARSAL_DB_NAME" \
+    node --import tsx ../../scripts/lib/apply-pg-migrations.mjs "postgres://$OPENWOP_REHEARSAL_DB_USER@127.0.0.1:55432/$OPENWOP_REHEARSAL_DB_NAME" )
+node "$MIGRATION_ROOT/scripts/check-migration-integrity.mjs"
+```
+
+**When a migration fails on production** (the new revision never gets Ready, or
+the canary breaches after migrations ran): if the revision never got Ready,
+traffic never left the previous revision; if the canary breached, the backend is
+**not** rolled back (see above) and stays on the new revision for a person. Either
+way the scratch copy is kept for the fixer, a fix request is published, and the
+exact restore command is **printed**:
+
+```
+gcloud sql backups restore <backup-id> --restore-instance=<instance> --backup-instance=<instance> --project=<project>
+```
+
+**Restoring a backup over production is never automatic.** It loses every write
+since the backup was taken, so it is the user's decision alone, and nothing in
+deploy.sh, the guard or the canary runs it (`scripts/test-healthy-deploys.mjs` and
+`scripts/test-deploy-gates.sh` both check that).
+
+### Verified live 2026-12-01
+
+Read-only probes against openwop-dev as `deployer@openwop-dev`: Monitoring
+`timeSeries.list`, Logging reads, `gcloud run … describe/list`, `gcloud sql
+backups list` and the IAM policy. Nothing was shifted, deployed, backed up or
+granted.
+
+| Item | Result |
+|---|---|
+| p95 (`ALIGN_DELTA` + `REDUCE_PERCENTILE_95`, whole-window period) | OK. One `doubleValue` per revision: 01316-6sh 102 ms (32 req), 01317-vf6 137 ms (106 req), 15 min each side of the 07:38Z shift. |
+| `log_entry_count` labels | Labels OK: `revision_name` is a resource label, `severity` a metric label, and the `one_of(...)` filter matches (WARNING 17/h, DEFAULT 351/h). **Signal was blind:** the backend logger wrote `level`, never `severity`, so every app line was DEFAULT. Zero ERROR entries for the service in 7 days, including `log.error` on stderr. Fixed in this PR: `observability/logger.ts` now writes `severity`. Boot noise on stderr (6 ajv "unknown format" lines per instance) stays DEFAULT. |
+| Ingestion lag | OK. The newest `request_count`/`request_latencies` point closed about 47–49 s before the read, and `log_entry_count` about 1 s. 180 s leaves margin. |
+| Deploy account roles | `monitoring.viewer` and `logging.viewer` are held (`testIamPermissions`: `monitoring.timeSeries.list` yes). **No Cloud SQL role:** `cloudsql.backupRuns.create` and `.list` are both denied, and `gcloud sql backups list` answers 403. The guard therefore HOLDS every release that carries a migration until `roles/cloudsql.editor` (or a custom role with `backupRuns.create/get/list`) is granted. Live `deploy.env` also lacks `OPENWOP_DEPLOY_SQL_INSTANCE=openwop-app-pg`. |
+| `gcloud sql backups list --format=json` | Shape matches the guard: newest first; `id` (string), `status` (`SUCCESSFUL`…), `type`, `description` (on-demand only; automated rows have none, so matching on our description cannot hit them). Instance has automated backups on, 7 retained. Caveat: on a 403 gcloud still prints `[]` on stdout. |
+
+Running the PR's own reader and judge (`createMonitoringClient` +
+`judgeCanary`, defaults) on today's real deploys: 01316→01317 (15 min and 60 min)
+and 01315→01316 (15 min) all judge **HEALTHY**: zero 5xx, p95 well under the
+500 ms floor. Traffic is low, about 1–2 requests a minute outside bursts. A
+15-minute window clears `minRequests` (20) mostly because of deploy.sh's own
+verify and smoke burst (98 requests in the first minute). The canary's p95 is
+therefore mostly the smoke routes.
+
+This hold is not hypothetical. `migration-guard.mjs classify --base 7ed4fa9dd`
+(the serving commit) `--head origin/main` already finds `postgres:57` (expand),
+so the next deploy is held until both the role and the instance setting are in
+place, or it ships with `--no-migration-guard`.
+
+Still unverified, because checking it needs a write: a real `gcloud sql backups
+create` (that it blocks until done, how long it takes on this tier, and whether
+`--description` is echoed in `list`), and the rollback shift itself.
+
+### The original pre-live checklist
+
+The tests use fakes only. Check these before the first unattended night:
+
+- `request_latencies` read with `ALIGN_DELTA` + `REDUCE_PERCENTILE_95` and a
+  whole-window alignment period returns one p95 in milliseconds.
+- `logging.googleapis.com/log_entry_count` is reported for `cloud_run_revision`
+  with `revision_name` and a `severity` label.
+- Metrics are complete about 180 s after the window (`OPENWOP_CANARY_LAG_S`).
+- The deploy account can read Monitoring (`roles/monitoring.viewer`) and create
+  and list Cloud SQL backups (`roles/cloudsql.editor` or a narrower custom role).
+- `gcloud sql backups create` (without `--async`) blocks until done, and `gcloud
+  sql backups list --format=json` carries `description`, `id` and `status`.
+- Run `node scripts/lib/cloud-monitoring.mjs stats <revision> <start> <end>` and
+  `node scripts/migration-guard.mjs classify --base <serving-commit>` once by hand.
 
 ## Roll-forward a new pack version
 
@@ -1984,6 +2481,10 @@ call time (no rebuild), all merge-updatable via `--update-env-vars`:
   `OPENWOP_WEBHOOK_DELIVERY_RETENTION_DAYS` — ADR 0287 engine retention
   (whole-run cascade incl. artifacts; hourly; audit-row tombstones). LIVE in
   prod since 2026-07-15 at 30/14 days. `0`/unset = off (fail-safe default).
+  > **ADR 1172 (2026-11-27):** for `OPENWOP_RUN_RETENTION_DAYS`, *unset* now
+  > means **180 days on an install created on 0.24.0 or later** (durable
+  > storage only). Installs created earlier keep the old meaning (unset = keep
+  > forever). `0` is still off everywhere. Data Health shows which applies.
 - `OPENWOP_RETENTION_SWEEP_DRY_RUN=true` — preview before you enable any of
   the above. Each hourly tick logs `retention_dry_run` (would-delete counts
   per store, engine tables, ADR 0371 run candidates, anon-tenant candidates)

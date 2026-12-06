@@ -85,10 +85,28 @@ function mimeFromName(name: string): string {
   }
 }
 
+/** ADR 1211 D5.2 — who owns an uploaded attachment's bytes: the conversation's
+ *  client org and/or project, when it has them. Absent: the workspace root. */
+export interface UploadOwner {
+  orgId?: string;
+  ownerSubject?: { kind: 'project'; id: string };
+}
+
+/** ADR 1211 D5.2 (P1) — the owner a conversation's uploads carry. A project-owned
+ *  conversation sends only its project (the host derives the project's org); a
+ *  conversation bound to a client sends that client's org; any other sends none. */
+export function uploadOwnerOf(conversation: { client?: { orgId: string } | undefined; ownerSubject?: { kind: string; id: string } | undefined } | null | undefined): UploadOwner | undefined {
+  if (!conversation) return undefined;
+  if (conversation.ownerSubject?.kind === 'project') return { ownerSubject: { kind: 'project', id: conversation.ownerSubject.id } };
+  if (conversation.client?.orgId) return { orgId: conversation.client.orgId };
+  return undefined;
+}
+
 /** Convert a picked File to a ContentPart (inlining small files, uploading
  *  large ones). Throws with a user-facing message on rejection or upload
- *  failure — the caller surfaces it and drops the attachment. */
-export async function fileToContentPart(file: File): Promise<ContentPart> {
+ *  failure — the caller surfaces it and drops the attachment. `owner` (ADR 1211)
+ *  is sent with an upload so the bytes are read by the conversation's people. */
+export async function fileToContentPart(file: File, owner?: UploadOwner): Promise<ContentPart> {
   const reason = attachmentRejectionReason(file);
   if (reason) throw new Error(reason);
   const mimeType = mimeOf(file);
@@ -107,7 +125,11 @@ export async function fileToContentPart(file: File): Promise<ContentPart> {
     fetchOpts({
       method: 'POST',
       headers: { ...authedHeaders(), 'content-type': 'application/json' },
-      body: JSON.stringify({ contentBase64: dataBase64, contentType: mimeType, name: file.name }),
+      body: JSON.stringify({
+        contentBase64: dataBase64, contentType: mimeType, name: file.name,
+        ...(owner?.orgId ? { orgId: owner.orgId } : {}),
+        ...(owner?.ownerSubject ? { ownerSubject: owner.ownerSubject } : {}),
+      }),
     }),
   );
   if (!res.ok) {

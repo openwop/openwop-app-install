@@ -11,6 +11,7 @@
  */
 
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { onCampaignDeleted } from '../../host/campaignLifecycle.js';
 import { createLogger } from '../../observability/logger.js';
 import { emitToOrg } from './orgAlerts.js';
@@ -53,6 +54,9 @@ interface PacingMemo {
   at: string;
 }
 const memos = new DurableCollection<PacingMemo>('campaign-intel:pacing', (m) => m.key);
+declareCollection('campaign-intel:pacing', { // ADR 1169 P2
+  owner: 'campaign-intel', description: 'The last pacing alert band recorded for one campaign', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per campaign, deleted with the campaign' }, references: [{ field: 'campaignId', target: 'campaign-orchestration:campaign', onDelete: 'cascade' }],
+});
 const memoKey = (tenantId: string, campaignId: string): string => `${tenantId}::${campaignId}`;
 
 // Content-scout residue — the per-campaign anti-double-alert memo was left behind on

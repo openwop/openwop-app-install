@@ -18,6 +18,7 @@
  */
 
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { createLogger } from '../observability/logger.js';
 import { getNotificationEmitter } from '../notifications/emitter.js';
 import { runNoticeAudience } from '../notifications/runNoticeAudience.js';
@@ -56,6 +57,9 @@ const policies = new DurableCollection<ApprovalSlaPolicy>(
   undefined,
   (p) => p.tenantId,
 );
+declareCollection('approval:sla-policy', { // ADR 1169 P2
+  owner: 'host', description: 'The approval SLA ladder of a tenant: whether it is on, the remind, escalate and expire ages, and the last editor', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'tenant-only', retention: { kind: 'permanent', reason: 'one row per tenant, overwritten in place' },
+});
 
 const MIN_RUNG_MS = 60_000;          // a rung below the sweep cadence is a lie
 const MAX_RUNG_MS = 90 * 24 * 3_600_000;
@@ -121,6 +125,9 @@ const ladders = new DurableCollection<ApprovalLadderRow>(
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('approval:sla-ladder', { // ADR 1169 P2
+  owner: 'host', description: 'The rungs the tenant SLA ladder has already fired for one pending approval', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'no fixed window; the SLA sweep deletes the row once its approval is no longer pending or the policy is switched off' }, references: [{ field: 'approvalId', target: 'approval', onDelete: 'cascade' }],
+});
 
 /* ── the sweep ──────────────────────────────────────────────────────────── */
 
@@ -192,10 +199,16 @@ interface SlaLadder { remindAfterMs?: number; escalateAfterMs?: number; expireAf
 /** A PendingApproval with its own ladder: index + fire-once state in ONE row. */
 interface PerRowSlaRow { key: string; tenantId: string; approvalId: string; firedRungs: Rung[] }
 const perRowSla = new DurableCollection<PerRowSlaRow>('approval:sla-row', (r) => r.key, undefined, (r) => r.tenantId);
+declareCollection('approval:sla-row', { // ADR 1169 P2
+  owner: 'host', description: 'The rungs fired for one pending approval that carries its own SLA ladder', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'no fixed window; the SLA sweep deletes the row once its approval is gone, decided or has no ladder' }, references: [{ field: 'approvalId', target: 'approval', onDelete: 'cascade' }],
+});
 
 /** An approval INTERRUPT carrying `data.autonomy.sla` (remind / escalate; expiry is the gate's own `timeoutMs`). */
 interface InterruptSlaRow { key: string; tenantId: string; interruptId: string; firedRungs: Rung[] }
 const interruptSla = new DurableCollection<InterruptSlaRow>('autonomy:interrupt-sla', (r) => r.key, undefined, (r) => r.tenantId);
+declareCollection('autonomy:interrupt-sla', { // ADR 1169 P2
+  owner: 'host', description: 'The SLA rungs fired for one approval interrupt that carries an autonomy SLA', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'no fixed window; the SLA sweep deletes the row once its interrupt is resolved or gone' },
+});
 
 /** Register a row created WITH `policy.sla` so the sweep reaches it even in a tenant with no tenant ladder.
  *  Every creator that writes a per-row SLA calls this (today: the ADR 0942 spend chokepoint). */
@@ -489,7 +502,7 @@ export function startApprovalSlaSweep(): void {
   if (handle) return;
   const intervalMs = Number(process.env.OPENWOP_APPROVAL_SLA_SWEEP_MS) || 60_000;
   handle = setInterval(() => {
-    void runUnderWorkerContract(() => sweepApprovalSla()).catch((err) => log.warn('approval_sla_sweep_failed', { error: String(err) }));
+    void runUnderWorkerContract(() => sweepApprovalSla(), { job: 'approval-sla-sweep' }).catch((err) => log.warn('approval_sla_sweep_failed', { error: String(err) }));
   }, intervalMs);
   handle.unref?.();
 }

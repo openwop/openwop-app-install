@@ -32,7 +32,8 @@ import { randomUUID } from 'node:crypto';
 import { explicitRefNamesOtherProvider } from '../../aiProviders/credentialRefLadder.js';
 import { CREDENTIAL_PROVIDERS } from '../../aiProviders/aiProvidersHost.js';
 import { EMBEDDINGS_PROVIDERS } from '../../providers/dispatch.js';
-import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { DurableCollection, HostExtValueTooLargeError } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import type { Subject } from '../../host/subject.js';
 import { subjectReadAllowed, PREAUTHORIZED_CALLER, type SubjectCaller } from '../../host/subjectAccess.js';
 import { runOrgScopeFilter, runOrgScopeSubject } from '../../host/accessControlService.js';
@@ -54,12 +55,10 @@ export type RetrievalMode = 'dense' | 'hybrid' | 'hybrid+rerank';
 const DEFAULT_RRF_K = 60;
 const HYBRID_CANDIDATES = 24; // per-channel candidate pool before fusion/truncation
 import { resolveHeadlessAi } from '../../host/headlessAi.js';
-import type { ChatMessage, ContentPart } from '../../providers/dispatch.js';
-import { checkMediaBudget, recordMediaUsage } from '../../aiProviders/mediaBudget.js';
-import { AUDIO_TRANSCRIPTION_SYSTEM_PROMPT, AUDIO_TRANSCRIPTION_USER_PROMPT } from '../../aiProviders/mediaTranscriptionPrompts.js';
 import { createLogger } from '../../observability/logger.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { registerRetentionPurger } from '../../host/retentionPurger.js';
 import { fireKnowledgeDocumentChanged } from '../../host/knowledgeLifecycle.js';
 import { createWebResearchSurface } from '../../host/webResearchSurface.js';
@@ -102,10 +101,10 @@ import { registerJob, deleteJob } from '../../host/schedulingService.js';
 // the sentence, not the choice: stating the difference is the honest form, and
 // "we import the same file" is not by itself an anti-drift property.
 import { fenceUntrustedBlock, neutralizeUntrusted } from '../../host/untrustedContent.js';
-import { extractDocxMarkdown } from './parsers/docx.js';
-import { extractPdfPages } from './parsers/pdfPages.js';
+import { parseFileText, AUDIO_MIME, type ExtractedText, type ParseFileTextOptions } from '../../host/fileText/parseFileText.js'; // ADR 1197 P1 — the ONE extraction owner
 import { parseDocAiConfig, parseWithDocumentAi } from './parsers/documentAi.js';
 import { lexicalIndex, lexicalMaintenanceIndex } from '../../host/vector/pgLexical.js';
+import { formatEmbedderId, localEmbedderId } from '../../host/vector/embedderIdentity.js';
 import { ENRICH_DOC_CHARS, callTokens as enrichCallTokens, chunkHashOf, cachedPrefixesForCollection, llmEnrichToken, prefixesFor, purgeEnrichCacheForDoc, purgeOrphanEnrichRows, resolveLlmEnricher, type LlmEnricher, type EnrichRow, MAX_PREFIX_CHARS } from './contextualEnrichment.js';
 
 const log = createLogger('features.kb');
@@ -137,10 +136,6 @@ const MAX = {
   chunkOverlap: 150,
   chunksPerDoc: 1000,
 } as const;
-
-/** Text-like MIME types we can extract from a Media asset. Binary/complex
- *  formats (PDF/Office) are deferred (ADR open question). */
-const TEXT_MIME = /^(text\/|application\/(json|xml|x-ndjson|markdown)$)/i;
 
 /**
  * ADR 0830 D1 — the KB "org" ids that are not orgs: tenant-level namespaces a
@@ -690,6 +685,9 @@ const BM25_SATURATION_K = 10;
 const bm25Relevance = (s: number): number => (s > 0 ? clamp01(s / (s + BM25_SATURATION_K)) : 0);
 
 const collections = new DurableCollection<KnowledgeCollection>('kb:collection', (c) => `${c.tenantId}:${c.orgId}:${c.collectionId}`);
+declareCollection('kb:collection', { // ADR 1169 P2
+  owner: 'kb', description: 'A knowledge collection of an org: name, description, embedding spec and signatures, binding, document count and the creating and last editing users', tenantKey: 'id-prefix', pii: ['createdBy', 'updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the collection, which deletes its documents and derived rows' },
+});
 
 /**
  * ADR 0643 D1a R2 (review Blocker 1 / Should 4) — the ONE compare-and-swap writer for the
@@ -756,6 +754,9 @@ export function _setCollectionCasInterferenceForTest(fn: ((key: string, attempt:
   casInterferenceForTest = fn;
 }
 const documents = new DurableCollection<KnowledgeDocument>('kb:document', (d) => `${d.tenantId}:${d.orgId}:${d.documentId}`);
+declareCollection('kb:document', { // ADR 1169 P2
+  owner: 'kb', description: 'A knowledge document in a collection: title, full text, source URL, page offsets, chunk count, revision, enrichment cache and the creating user', tenantKey: 'id-prefix', pii: ['createdBy', 'text'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the document or its collection; erasure deletes subject-keyed documents and replaces the creator id elsewhere' }, references: [{ field: 'collectionId', target: 'kb:collection', onDelete: 'cascade' }],
+});
 
 function sameEnrichmentSource(a: KnowledgeDocument, b: KnowledgeDocument): boolean {
   return a.tenantId === b.tenantId && a.orgId === b.orgId && a.collectionId === b.collectionId && a.documentId === b.documentId
@@ -781,7 +782,10 @@ export async function admitEnrichmentDocument(tenantId: string, collectionId: st
   }
   const generation = randomUUID(); const next = { ...source, enrichmentGeneration: generation };
   try { return await documents.compareAndSwap(source, next) ? next : null; }
-  catch {
+  catch (err) {
+    // ADR 1180 — an over-cap refusal is not a lost race: nothing was written, and
+    // swallowing it would turn a size bug into a silent "no enrichment".
+    if (err instanceof HostExtValueTooLargeError) { log.error('kb_enrichment_value_over_cap', { tenantId, collectionId, documentId: source.documentId, bytes: err.bytes, cap: err.cap }); throw err; }
     const fresh = await documentRow(tenantId, source.orgId, collectionId, source.documentId).catch(() => null);
     return fresh && fresh.enrichmentGeneration === generation && sameEnrichmentSource(fresh, source) ? fresh : null;
   }
@@ -809,7 +813,14 @@ export async function publishEnrichmentPrefix(tenantId: string, collectionId: st
     const claim = await beginLexicalMutation(tenantId, source.orgId, collectionId, collectionNamespace(col));
     let swapped: boolean;
     try { swapped = await documents.compareAndSwap(fresh, { ...fresh, enrichmentCache: entries }); }
-    catch {
+    catch (err) {
+      // ADR 1180 — an over-cap refusal wrote nothing, so the claim has no unobserved
+      // write to wait for: release it, and fail loudly rather than return null.
+      if (err instanceof HostExtValueTooLargeError) {
+        if (claim) await claim.lex.finishMutation(tenantId, claim.owner, claim.operation);
+        log.error('kb_enrichment_value_over_cap', { tenantId, collectionId, documentId: source.documentId, bytes: err.bytes, cap: err.cap });
+        throw err;
+      }
       const seen = await documentRow(tenantId, source.orgId, collectionId, source.documentId).catch(() => null);
       const winner = seen && seen.enrichmentGeneration === source.enrichmentGeneration && sameEnrichmentSource(seen, source)
         ? seen.enrichmentCache?.find(r => samePrefixIdentity(r, row)) : undefined;
@@ -846,6 +857,9 @@ const hydrateKey = (tenantId: string, orgId: string, collectionId: string): stri
  *  rest. Keeps provider cost at ~one embed per chunk per LIFETIME, not per process. */
 interface VecCacheRow { key: string; tenantId: string; model: string; textHash: string; vector: number[]; /** ADR 0904 D2 */ embedVersion?: string }
 const vecCache = new DurableCollection<VecCacheRow>('kb:veccache', (r) => r.key);
+declareCollection('kb:veccache', { // ADR 1169 P2
+  owner: 'kb', description: 'A cached provider embedding of one document chunk: model, text hash and vector, keyed by tenant, document and chunk', tenantKey: 'id-prefix', pii: ['key', 'vector'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'deleted with its document; a tenant confidential-pii retention policy, when set, purges orphaned rows' },
+});
 // CHAN-F19 follow-up C (ADR 0464 §9) — the key holds a subject-keyed document id, the vector embeds its text; purged with the document.
 declarePiiFields('kb:veccache', ['key', 'vector'], { maskGloballyByFieldName: false });
 
@@ -864,6 +878,9 @@ async function purgeVecCacheForDoc(doc: KnowledgeDocument): Promise<void> {
  *  Correction vs the ADR's "prior row retained": recorded there. Cap 20/doc. */
 interface DocRevisionRow { key: string; tenantId: string; documentId: string; revision: number; textHash: string; title: string; changedAt: string }
 const docRevisions = new DurableCollection<DocRevisionRow>('kb:docrev', (r) => r.key);
+declareCollection('kb:docrev', { // ADR 1169 P2
+  owner: 'kb', description: 'One compact revision record of a knowledge document: text hash, title and change time', tenantKey: 'id-prefix', pii: ['documentId', 'title'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the newest 20 revisions per document are kept; deleted with the document' }, references: [{ field: 'documentId', target: 'kb:document', onDelete: 'cascade' }],
+});
 // CHAN-F19 follow-up C (ADR 0464 §9) — a subject-keyed document's id and title; purged with the document by eraseSubjectKb.
 declarePiiFields('kb:docrev', ['documentId', 'title'], { maskGloballyByFieldName: false });
 const DOC_REVISION_CAP = 20;
@@ -1115,11 +1132,34 @@ export function chunkText(text: string): string[] {
   return chunkStructured(text).map((c) => c.text);
 }
 
+/** ADR 1184 (WS13 VEC-2) — the embedder identity a provider-path namespace is stamped
+ *  and queried with. Built from the provider NAME, model and width (plus the ADR 0904 D2
+ *  `embedVersion`), never the credential. The operator arm is `host-<provider>`, as the
+ *  namespace signature tells it apart (ADR 0904 D1, architect A8). */
+function providerEmbedderId(embedder: Pick<HeadlessEmbedder, 'provider' | 'model' | 'embedVersion' | 'funding'>, dims: number): string {
+  return formatEmbedderId({
+    provider: embedder.funding === 'host' ? `host-${embedder.provider}` : embedder.provider,
+    model: embedder.model,
+    dim: dims,
+    ...(embedder.embedVersion ? { version: embedder.embedVersion } : {}),
+  });
+}
+
+/** ADR 1184 — collections whose dense query reported rows from another (or an unknown)
+ *  embedder, logged once per process so a stranded namespace does not log every search. */
+const reembedReported = new Set<string>();
+
 /** Dense vectors keep their existing owner. Lexical publication is a full,
- * generation-fenced replacement from durable documents, never a best-effort mirror. */
+ * generation-fenced replacement from durable documents, never a best-effort mirror.
+ *
+ * ADR 1184 — `upsert` and `query` REQUIRE the embedder id, so no KB write lands
+ * unstamped and no KB query compares across embedders. */
 function vectorSurface(tenantId: string) {
   const base = buildHostSurfaceBundle({ tenantId }).db.vector;
-  return { ...base, upsert: async (args: { namespace?: string; items: unknown[] }) => base.upsert({
+  return {
+    delete: base.delete,
+    query: (args: { namespace: string; vector: number[]; topK: number; embedderId: string }) => base.query(args),
+    upsert: async (args: { namespace?: string; items: unknown[]; embedderId: string }) => base.upsert({
     ...args, items: args.items.map(item => {
       if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
       const row = item as Record<string, unknown>; const metadata = row.metadata;
@@ -1130,8 +1170,8 @@ function vectorSurface(tenantId: string) {
   }) };
 }
 
-async function fullNamespaceUpsert(tenantId: string, namespace: string, rows: ChunkRow[]): Promise<void> {
-  if (rows.length > 0) await vectorSurface(tenantId).upsert({ namespace, items: rows });
+async function fullNamespaceUpsert(tenantId: string, namespace: string, rows: ChunkRow[], embedderId: string): Promise<void> {
+  if (rows.length > 0) await vectorSurface(tenantId).upsert({ namespace, items: rows, embedderId });
 }
 
 const lexicalOwner = (orgId: string, collectionId: string): string => `${orgId}/${collectionId}`;
@@ -1425,7 +1465,7 @@ async function doHydrate(tenantId: string, orgId: string, collectionId: string):
       if (col) col.chunkCount = Math.max(0, col.chunkCount + delta);
     }
     const rows = perDoc.flatMap((p) => p.rows);
-    await fullNamespaceUpsert(tenantId, ns, rows);
+    await fullNamespaceUpsert(tenantId, ns, rows, localEmbedderId(dimsLocal));
     // ADR 0643 D1a R2 — CAS, and as a DELTA. `search` has no reindex guard, so this is the
     // most reachable whole-row writer of all: a hydrate racing a cutover used to revert it.
     if (col && col.vectorSignature !== sig) {
@@ -1549,7 +1589,7 @@ async function doHydrate(tenantId: string, orgId: string, collectionId: string):
       embedded += batch.length;
     }
   }
-  await fullNamespaceUpsert(tenantId, ns, rows);
+  await fullNamespaceUpsert(tenantId, ns, rows, providerEmbedderId(embedder, dims));
   // ADR 0643 D1a R2 — CAS (see `commitCollection`); the chunkCount delta was committed
   // beside its reconcile above. This branch spans provider embeds, so its window is the
   // widest of the two — the signature lands only once the namespace is whole.
@@ -2163,7 +2203,8 @@ async function commitIngest(
     hydrated.delete(hydrateKey(tenantId, orgId, collectionId)); // next search hydrates + embeds this doc
   } else if (rows.length > 0) {
     try {
-      await vectorSurface(tenantId).upsert({ namespace: collectionNamespace(col), items: rows });
+      // `inline` is local-mode only, and `chunkRows` embeds at `effectiveEmbedDims()`.
+      await vectorSurface(tenantId).upsert({ namespace: collectionNamespace(col), items: rows, embedderId: localEmbedderId(effectiveEmbedDims()) });
     } catch (err) {
       hydrated.delete(hydrateKey(tenantId, orgId, collectionId));
       throw err;
@@ -2493,6 +2534,8 @@ export async function searchDetailed(tenantId: string, orgId: string, collection
   // Resolve the query vector per the namespace's embedder — NEVER mix models
   // (a local-hash query against provider chunk vectors is noise, not fallback).
   let queryVector: number[] | null = null;
+  // ADR 1184 — the identity of whatever produced `queryVector`; set beside it.
+  let queryEmbedderId = '';
   let embedding: EmbeddingInfo;
   if (status.embedMode === 'local' && !status.denseAvailable) {
     // ADR 0904 D7 — a local namespace whose build did not complete (an LLM-enriched build
@@ -2500,6 +2543,7 @@ export async function searchDetailed(tenantId: string, orgId: string, collection
     embedding = { mode: 'lexical-only' };
   } else if (status.embedMode === 'local') {
     queryVector = embedText(query, effectiveEmbedDims()); // KB-CODE-12 — match the namespace width
+    queryEmbedderId = localEmbedderId(effectiveEmbedDims());
     embedding = { mode: 'local', model: status.model };
   } else if (status.denseAvailable && status.embedder) {
     // ADR 0904 D1 (architect A3) — the QUERY embed is metered against the same daily cap
@@ -2512,6 +2556,7 @@ export async function searchDetailed(tenantId: string, orgId: string, collection
       try {
         // ADR 0904 D2 — embedded AS A QUERY (Google/Vertex RETRIEVAL_QUERY, Cohere search_query).
         queryVector = (await status.embedder.embed([query], 'query'))[0] ?? null;
+        queryEmbedderId = providerEmbedderId(status.embedder, effectiveEmbedDims());
         embedding = { mode: 'provider', model: status.model, provider: status.embedder.provider, funding: status.embedder.funding ?? 'byok' };
       } catch {
         queryVector = null; // provider hiccup at query time — degrade, labeled
@@ -2547,7 +2592,21 @@ export async function searchDetailed(tenantId: string, orgId: string, collection
   // Dense channel (always) — for hybrid, pull a wider candidate pool so fusion
   // has something to reorder.
   const denseK = mode === 'dense' ? topK : Math.max(topK, HYBRID_CANDIDATES);
-  const res = await vectorSurface(tenantId).query({ namespace: collectionNamespace(col), vector: queryVector, topK: denseK });
+  const res = await vectorSurface(tenantId).query({ namespace: collectionNamespace(col), vector: queryVector, topK: denseK, embedderId: queryEmbedderId });
+  // ADR 1184 — the namespace holds rows this embedder cannot vouch for (pre-1184 or
+  // another model's). They were NOT compared; a hydrate/reindex rewrites them stamped.
+  // grade-data VEC-2 — so drop this collection's hydrated marker, and the NEXT search
+  // re-hydrates (re-stamps) instead of serving a namespace this process already marked
+  // whole. Once per namespace per process, like the log: rows the hydrate does not own
+  // (another embedder's) keep raising the flag and must not re-hydrate every search.
+  if (res.reembedNeeded === true) {
+    const key = `${tenantId}:${collectionNamespace(col)}`;
+    if (!reembedReported.has(key)) {
+      reembedReported.add(key);
+      hydrated.delete(hydrateKey(tenantId, orgId, collectionId));
+      log.warn('kb_vector_reembed_needed', { tenantId, collectionId, rehydrateNextSearch: true });
+    }
+  }
   const indexedMatches = (res.matches ?? []) as Array<{ id: string; score: number; metadata?: ChunkRow['metadata'] }>;
   const canonical = await currentIndexedMetadata(tenantId, orgId, collectionId, indexedMatches);
   const matches = indexedMatches.filter((m) => canonical.has(m.id)).map((m) => ({ ...m, metadata: canonical.get(m.id)! }));
@@ -2887,7 +2946,6 @@ function clampTopK(raw: unknown): number {
   return Math.max(1, Math.min(n, MAX.topK));
 }
 
-const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
 /** Decoded-byte cap on an uploaded file before extraction — bounds the in-process
  *  parse (the 48mb body parser only bounds the request, not the decode). NOTE: this
@@ -2899,76 +2957,7 @@ const MAX_UPLOAD_DECODED_BYTES = 32 * 1024 * 1024;
  *  (dispatchGoogle) rather than inline, so they exceed the 32 MiB document cap. Still bounded
  *  (we hold the bytes to upload); matches dispatch's GEMINI_MAX_AUDIO_BYTES. */
 const MAX_AUDIO_DECODED_BYTES = 200 * 1024 * 1024;
-/** Transcription output budget (ADR 0111 review) — a long recording needs the model's full
- *  output window (~64k tokens ≈ several hours of speech); the 8k OCR default truncated it. */
-const AUDIO_MAX_OUTPUT_TOKENS = 65536;
-/** Transcription deadline (ADR 0111 review) — File-API upload + ACTIVE poll + a multi-minute
- *  generate exceeds the 120s dispatch default; give long audio room to finish. */
-const AUDIO_DISPATCH_TIMEOUT_MS = 10 * 60 * 1000;
 
-/** Formats routed to `officeparser` (lazy-imported) — PowerPoint, Excel, the
- *  OpenDocument trio, and RTF. PDF/DOCX keep their proven `unpdf`/`mammoth` paths. */
-/** Image types OCR'd via the managed vision model when OPENWOP_KB_OCR_ENABLED=true. */
-const OCR_MIME = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/bmp', 'image/tiff', 'image/gif']);
-/** AUDIO types transcribed via the managed audio model when OPENWOP_KB_TRANSCRIBE_ENABLED=true.
- *  Gemini-accepted inline formats (dispatch.ts). Video is NOT here — it 415s (extract the
- *  audio track first), since `dispatch` has no inline-video path. */
-const AUDIO_MIME = new Set(['audio/mpeg', 'audio/mp3', 'audio/mp4', 'audio/wav', 'audio/x-wav', 'audio/ogg', 'audio/flac', 'audio/aac', 'audio/aiff']);
-
-const OFFICE_MIME = new Set([
-  'application/vnd.openxmlformats-officedocument.presentationml.presentation', // .pptx
-  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',          // .xlsx
-  'application/vnd.oasis.opendocument.text',                                    // .odt
-  'application/vnd.oasis.opendocument.presentation',                            // .odp
-  'application/vnd.oasis.opendocument.spreadsheet',                             // .ods
-  'application/rtf', 'text/rtf',                                                // .rtf
-]);
-
-/**
- * The bytes an office MIME is allowed to START with (Dependabot #104, CVE-2026-16633).
- * `officeparser` does not trust the declared type: `parseOffice(buffer)` SNIFFS the
- * format from the bytes, so a PDF uploaded as `.pptx` reached its bundled pdf.js with
- * JavaScript evaluation at its default (ON) — the path H61 closed for real PDFs
- * (`isEvalSupported: false` on the `unpdf` lane) reopened one door over. A positive
- * allowlist, not a `%PDF-` denylist, so any other smuggled format is refused too:
- * every OOXML / OpenDocument file is a ZIP container, and RTF opens with `{\rtf`.
- */
-function officeBytesMatchMime(mime: string, buffer: Buffer): boolean {
-  if (mime === 'application/rtf' || mime === 'text/rtf') return buffer.subarray(0, 5).toString('latin1') === '{\\rtf';
-  return buffer.length >= 4 && buffer[0] === 0x50 && buffer[1] === 0x4b && buffer[2] === 0x03 && buffer[3] === 0x04; // "PK\x03\x04"
-}
-
-/**
- * H61 — unpdf BUNDLES pdf.js (unpdf 1.6.2 → 5.6.205; latest 1.8.1 → 6.1.200),
- * inside GHSA-hq66-cqwq-w95j (>=5.6.83 <6.2.108), and `npm audit` cannot see
- * that copy. No unpdf release bundles a fixed pdf.js, so the KB hands unpdf
- * the patched `pdfjs-dist` (a direct, exact dependency) through its own seam
- * before the first parse; the vendored copy is then never loaded. The legacy
- * build is the one that runs in Node. Pinned by `kb-vendored-pdfjs.test.ts`,
- * which reads the version unpdf actually resolved.
- */
-let unpdfReady: Promise<typeof import('unpdf')> | undefined;
-export function loadUnpdf(): Promise<typeof import('unpdf')> {
-  unpdfReady ??= (async () => {
-    const unpdf = await import('unpdf');
-    await unpdf.definePDFJSModule(() => import('pdfjs-dist/legacy/build/pdf.mjs'));
-    return unpdf;
-  })().catch((err: unknown) => { unpdfReady = undefined; throw err; });
-  return unpdfReady;
-}
-
-/**
- * Extract plain text from uploaded bytes by MIME — the SINGLE extraction owner for
- * file ingest (manual KB upload, media assets, and drive-sync). text/* + json/xml/
- * markdown decode as UTF-8; PDF via `unpdf`; DOCX via `mammoth`; PowerPoint / Excel /
- * OpenDocument / RTF via `officeparser` — all lazy-imported so the parsers stay off
- * the boot path. Anything with no extractable text (images, audio, video, archives)
- * throws 415 — honest: those don't tokenize into RAG without OCR/transcription, which
- * is a separate pipeline. A corrupt-but-right-type file throws 422 (that one ingest
- * fails; callers isolate it). Returns the extracted text (capped at MAX.text downstream).
- */
-/** ADR 0904 P2 — extracted text plus, for a PDF, where each page starts in it. */
-interface ExtractedText { text: string; pageOffsets?: number[] }
 
 /** The page offsets that still point INTO the stored (possibly `MAX.text`-truncated) text. */
 function pagesWithin(extracted: ExtractedText, stored: string): { pageOffsets?: number[] } {
@@ -2977,173 +2966,29 @@ function pagesWithin(extracted: ExtractedText, stored: string): { pageOffsets?: 
   return kept.length > 0 ? { pageOffsets: kept } : {};
 }
 
-const PPTX_MIME = 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+/** ADR 1197 P1 — the KB's call into the host parser (`host/fileText`): OCR and
+ *  transcription on the headless ladder (ADR 0110), the operator's Document AI first.
+ *  The KB also registers these as the bounded seam's defaults (ADR 1195 D3, folded):
+ *  Document AI and this AI choice are KB policy, the parser is the host's. */
+export const KB_FILE_TEXT: ParseFileTextOptions = {
+  resolveAi: (tenantId, kind) => resolveHeadlessAi(tenantId, kind, { featureId: 'kb' }),
+  layoutParser: {
+    configured: documentAiConfigured,
+    async parse(tenantId, buffer, mime, pages) {
+      const r = await parseWithDocumentAi(tenantId, buffer, mime, pages);
+      if (r.kind !== 'parsed') log.info('kb_docai_skipped', { tenantId, reason: r.reason, pages });
+      return r;
+    },
+  },
+};
 
-async function extractTextFromBytes(tenantId: string, buffer: Buffer, contentType: string): Promise<ExtractedText> {
-  // ADR 0904 P6 — the operator's Document AI Layout Parser, when configured, for PDF and
-  // PPTX. Its own layout blocks give headings/tables/pages, and a SCANNED PDF (no text
-  // layer) only yields text this way. The page count is read first so the daily page cap
-  // is checked before anything is sent; any skip or failure is the in-process parser.
-  const mime = contentType.toLowerCase().split(';')[0]!.trim();
-  if ((mime === 'application/pdf' || mime === PPTX_MIME) && documentAiConfigured()) {
-    const pages = await pageCountOf(buffer, mime).catch(() => 0);
-    const r = await parseWithDocumentAi(tenantId, buffer, mime, pages);
-    if (r.kind === 'parsed') return { text: r.text, ...(r.pageOffsets.length > 0 ? { pageOffsets: r.pageOffsets } : {}) };
-    log.info('kb_docai_skipped', { tenantId, reason: r.reason, pages });
-  }
-  return extractStructured(tenantId, buffer, contentType);
+/** File ingest (manual KB upload, media assets, and drive-sync) → text. */
+function extractTextFromBytes(tenantId: string, buffer: Buffer, contentType: string): Promise<ExtractedText> {
+  return parseFileText(tenantId, buffer, contentType, KB_FILE_TEXT);
 }
 
 function documentAiConfigured(): boolean {
   try { return parseDocAiConfig() !== null; } catch { return false; }
-}
-
-/** The file's real page count, read before any Document AI call: pdf.js (patched, eval
- *  off) for a PDF; the slide entries for a PPTX (its ZIP is checked to BE a ZIP first). */
-async function pageCountOf(buffer: Buffer, mime: string): Promise<number> {
-  if (mime === 'application/pdf') {
-    const { getDocumentProxy } = await loadUnpdf();
-    const document = await getDocumentProxy(new Uint8Array(buffer), { isEvalSupported: false });
-    try { return document.numPages; } finally { await document.loadingTask.destroy(); }
-  }
-  if (!officeBytesMatchMime(mime, buffer)) return 0;
-  const { default: JSZip } = await import('jszip');
-  const zip = await JSZip.loadAsync(buffer);
-  return Object.keys(zip.files).filter((n) => /^ppt\/slides\/slide\d+\.xml$/.test(n)).length;
-}
-
-async function extractStructured(tenantId: string, buffer: Buffer, contentType: string): Promise<ExtractedText> {
-  const plain = (text: string): ExtractedText => ({ text });
-  const mime = contentType.toLowerCase().split(';')[0]!.trim();
-  // RTF arrives as text/rtf but is NOT plain text — route it to officeparser FIRST,
-  // before the text/* catch-all below.
-  if (OFFICE_MIME.has(mime)) {
-    // Refused BEFORE officeparser is even imported — see officeBytesMatchMime. 422, the
-    // same answer a corrupt file of the right type gets: the bytes are not the declared
-    // type, so there is nothing this ingest can extract.
-    if (!officeBytesMatchMime(mime, buffer)) {
-      throw new OpenwopError(
-        'validation_error',
-        `The file's contents are not a \`${contentType}\` document.`,
-        422,
-        { contentType, reason: 'content_type_mismatch' },
-      );
-    }
-    try {
-      const { parseOffice } = await import('officeparser');
-      const parsed = await parseOffice(buffer);
-      return plain(parsed.toText());
-    } catch (err) {
-      throw new OpenwopError(
-        'validation_error',
-        `Could not extract text from the \`${contentType}\` file — it may be corrupt or password-protected.`,
-        422,
-        { contentType, reason: err instanceof Error ? err.message : String(err) },
-      );
-    }
-  }
-  if (TEXT_MIME.test(mime)) return plain(buffer.toString('utf8'));
-  if (mime === 'application/pdf') {
-    // ADR 0904 P2 — PER PAGE, so chunks carry a real `pageNumber`. The proxy still comes
-    // from `loadUnpdf()` (H61: the patched pdf.js) with eval off — see `extractPdfPages`.
-    // H61 — `isEvalSupported` defaults to TRUE in pdf.js, i.e. the parser may
-    // evaluate strings as JavaScript "to improve performance of PDF functions"
-    // (unpdf's own typings say so). The bytes here are an authenticated user's
-    // UPLOAD, and GHSA-hq66-cqwq-w95j is precisely "arbitrary JavaScript
-    // execution upon opening a malicious PDF" (CWE-79). Text extraction does
-    // not need eval, so it stays off even on the patched pdf.js (loadUnpdf).
-    // The officeparser PDF path is a second copy (pinned by its override).
-    return extractPdfPages(await loadUnpdf(), buffer);
-  }
-  if (mime === DOCX_MIME) {
-    // ADR 0904 P2 — headings, tables and lists survive as markdown (was extractRawText).
-    return plain(await extractDocxMarkdown(buffer));
-  }
-  // Image OCR + audio transcription via the MANAGED multimodal provider (ADR 0108) — each
-  // OFF by default behind its own env flag (they bill provider tokens). Off ⇒ 415 like any
-  // un-tokenizable type. See `mediaToTextViaLLM` for the replay-safety contract.
-  if (OCR_MIME.has(mime)) {
-    if (process.env.OPENWOP_KB_OCR_ENABLED !== 'true') {
-      throw new OpenwopError('validation_error', `Image OCR is not enabled on this host (\`${contentType}\`).`, 415, { contentType });
-    }
-    return plain(await mediaToTextViaLLM(tenantId, buffer, mime, 'image'));
-  }
-  if (AUDIO_MIME.has(mime)) {
-    if (process.env.OPENWOP_KB_TRANSCRIBE_ENABLED !== 'true') {
-      throw new OpenwopError('validation_error', `Audio transcription is not enabled on this host (\`${contentType}\`).`, 415, { contentType });
-    }
-    // Pre-flight the per-org STT byte budget (ADR 0106) BEFORE the paid call; record after
-    // a successful transcription. This byte budget is the PRIMARY audio cost control — the
-    // resolver (ADR 0110) may route to a BYOK provider that has no managed daily token cap.
-    // `buffer.length` IS the decoded byte count. On failure `mediaToTextViaLLM` throws, so
-    // `recordMediaUsage` below never runs — no budget is consumed for a failed transcription.
-    const budget = await checkMediaBudget(tenantId, 'stt', buffer.length);
-    if (budget.exceeded) {
-      throw new OpenwopError('rate_limited', `Daily transcription budget reached (${budget.cap} bytes; ${budget.used} used). Resets at 00:00 UTC.`, 429, { kind: 'stt', cap: budget.cap, used: budget.used });
-    }
-    const text = await mediaToTextViaLLM(tenantId, buffer, mime, 'audio');
-    await recordMediaUsage(tenantId, 'stt', buffer.length);
-    return plain(text);
-  }
-  throw new OpenwopError(
-    'validation_error',
-    `Cannot extract text from \`${contentType}\` — supported: text/*, PDF, Word, PowerPoint, Excel, OpenDocument, RTF, and (when enabled) images (vision) + audio (transcription). Video transcription (extract the audio track first) and archives are not supported.`,
-    415,
-    { contentType },
-  );
-}
-
-/** OCR an image by asking the host MANAGED provider's VISION model to read its text —
- *  in-service (like `cms/translate.ts`), so it composes the existing provider + its
- *  governance + daily usage cap (no local OCR engine). The image is fenced as untrusted
- *  later (ADR 0027); a non-vision managed model or a provider error maps to a clean 422. */
-/**
- * Turn a media file into text by asking the host MANAGED provider's multimodal model —
- * IMAGE → vision OCR, AUDIO → speech transcription — in-service (the `cms/translate.ts`
- * pattern), composing the provider + its governance + daily usage cap (no local engine).
- *
- * REPLAY-UNSAFE BY DESIGN: a live provider call is non-deterministic on `:fork`. This is
- * only sound because every caller of `extractTextFromBytes` is a NON-recorded service op
- * (KB routes + the knowledge-sync runner) — NOT a recorded workflow run. The ctx
- * workflow-surface ingest ops STRUCTURALLY reject media `contentBase64` (see
- * `notebooksService.ingestSource`), so media only ever reaches here off a service path;
- * recorded-run transcription stays on the notebooks `transcribe-source` node (`ctx.callAI`).
- */
-async function mediaToTextViaLLM(tenantId: string, buffer: Buffer, mime: string, kind: 'image' | 'audio'): Promise<string> {
-  // Audio prompt is shared with callTranscriber (RFC 0106 §B) via the core constant so
-  // the two managed-transcription paths can't drift; the OCR/image prompt stays local
-  // (only kb does OCR).
-  const system = kind === 'image'
-    ? 'You are an OCR engine. Transcribe ALL text visible in the image verbatim, preserving reading order and line/table structure. Output ONLY the transcribed text — no commentary. If there is no text, output nothing.'
-    : AUDIO_TRANSCRIPTION_SYSTEM_PROMPT;
-  const part: ContentPart = kind === 'image'
-    ? { type: 'image', mimeType: mime, dataBase64: buffer.toString('base64') }
-    : { type: 'audio', mimeType: mime, dataBase64: buffer.toString('base64') };
-  const messages: ChatMessage[] = [
-    { role: 'system', content: system },
-    { role: 'user', content: [{ type: 'text', text: kind === 'image' ? 'Transcribe the text in this image.' : AUDIO_TRANSCRIPTION_USER_PROMPT }, part] },
-  ];
-  // ADR 0110: resolve a capability-aware dispatch (managed-if-capable → tenant BYOK default
-  // → null). On the reference host the managed target is MiniMax (text-only), so media
-  // routes to the tenant's configured default AI provider; if none is capable, 422 honestly.
-  const cap = kind === 'image' ? 'vision' : 'audio';
-  const dispatch = await resolveHeadlessAi(tenantId, kind, { featureId: 'kb' });
-  if (!dispatch) {
-    throw new OpenwopError('validation_error', `No ${cap}-capable AI provider is available for \`${mime}\`. Configure a default AI provider (with a ${cap}-capable model) in BYOK settings.`, 422, { contentType: mime });
-  }
-  try {
-    // ADR 0111 review fix: a transcript can be FAR longer than OCR'd image text. An image's
-    // text fits in 8k tokens; a long recording needs the model's full output budget (~64k) or
-    // it truncates mid-transcript. Audio also runs through the File API (upload + ≤60s poll +
-    // a multi-minute generate), so it needs a generous deadline well past the 120s dispatch
-    // default — else it aborts before finishing.
-    const opts = kind === 'audio'
-      ? { maxTokens: AUDIO_MAX_OUTPUT_TOKENS, timeoutMs: AUDIO_DISPATCH_TIMEOUT_MS }
-      : { maxTokens: 8192 };
-    return await dispatch(messages, opts);
-  } catch (err) {
-    throw new OpenwopError('validation_error', `Could not ${kind === 'image' ? 'OCR' : 'transcribe'} the \`${mime}\` file.`, 422, { contentType: mime, reason: err instanceof Error ? err.message : String(err) });
-  }
 }
 
 /** Resolve the document's source text from pasted text, uploaded bytes
@@ -3330,6 +3175,9 @@ interface ReindexJob {
   gen?: number;
 }
 const reindexJobs = new DurableCollection<ReindexJob>('kb:reindex', (j) => j.key);
+declareCollection('kb:reindex', { // ADR 1169 P2
+  owner: 'kb', description: 'The reindex job of one collection: target embedding spec, signatures, staging namespace, progress, cost, status and lease generation', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per collection, replaced by the next reindex and deleted with the collection' }, references: [{ field: 'collectionId', target: 'kb:collection', onDelete: 'cascade' }],
+});
 const reindexKey = (tenantId: string, orgId: string, collectionId: string): string => `${tenantId}:${orgId}:${collectionId}`;
 
 /**
@@ -3923,7 +3771,7 @@ async function drainReindexCore(tenantId: string, orgId: string, collectionId: s
       log.warn('kb_reindex_drain_aborted', { tenantId, collectionId, current: fresh?.status ?? '(gone)', embeddedChunks: job.embeddedChunks });
       return projectJob(fresh ?? job);
     }
-    await vectorSurface(tenantId).upsert({ namespace: stagingNs, items: batch.map((b, i) => ({ id: b.id, vector: vectors[i]!, metadata: b.metadata })) });
+    await vectorSurface(tenantId).upsert({ namespace: stagingNs, items: batch.map((b, i) => ({ id: b.id, vector: vectors[i]!, metadata: b.metadata })), embedderId: providerMode ? providerEmbedderId(embedder!, dims) : localEmbedderId(dims) });
     if (providerMode) job.costSpentTokens += batchTokens;
     job.embeddedChunks += batch.length;
     processed += batch.length;
@@ -4345,3 +4193,50 @@ registerRetentionPurger({
     return purgeOrphanKbDerivedRows(tenantId, cutoffIso);
   },
 });
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectKb`, matched the SAME
+ * way (every collection in the tenant through `PREAUTHORIZED_CALLER`, the
+ * subject-keyed document ids, exact `createdBy`/`updatedBy` equality):
+ *  - `kbSubjectDocuments`: documents keyed to the person (`<key>`, `profile:<key>`,
+ *    `user:<key>`), the ones erasure deletes: title, source kind and text;
+ *  - `kbDocumentsAuthored`: other documents the person added. The header only
+ *    (id, collection, title, source kind, revision, time): the text is the org's
+ *    knowledge, which erasure keeps;
+ *  - `kbCollections`: collections the person created or last updated, the other
+ *    of the two masked as `other-participant`.
+ * Left out: source URLs, page offsets, the enrichment cache and chunk vectors.
+ * Read only.
+ */
+export async function exportSubjectKb(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const keyed = new Set(subjectKeyedDocId(subjectKey));
+  const mask = (v: string): string => (v === subjectKey ? v : 'other-participant');
+  const own: unknown[] = [];
+  const authored: unknown[] = [];
+  const cols: unknown[] = [];
+  for (const col of await listAllTenantCollections(tenantId, PREAUTHORIZED_CALLER)) {
+    if (col.tenantId !== tenantId) continue;
+    for (const doc of await docsInCollection(tenantId, col.orgId, col.collectionId)) {
+      const head = {
+        documentId: doc.documentId, collectionId: doc.collectionId, orgId: doc.orgId, title: doc.title,
+        sourceKind: doc.source.kind, revision: doc.revision ?? 1, createdAt: doc.createdAt,
+      };
+      if (keyed.has(doc.documentId)) { own.push({ ...head, createdBy: mask(doc.createdBy), text: doc.text }); continue; }
+      if (doc.createdBy === subjectKey) authored.push({ ...head, createdBy: doc.createdBy });
+    }
+    if (col.createdBy === subjectKey || col.updatedBy === subjectKey) {
+      cols.push({
+        collectionId: col.collectionId, orgId: col.orgId, name: col.name,
+        ...(col.description !== undefined ? { description: col.description } : {}),
+        createdBy: mask(col.createdBy), updatedBy: mask(col.updatedBy), createdAt: col.createdAt, updatedAt: col.updatedAt,
+      });
+    }
+  }
+  return {
+    ...(own.length ? { kbSubjectDocuments: own } : {}),
+    ...(authored.length ? { kbDocumentsAuthored: authored } : {}),
+    ...(cols.length ? { kbCollections: cols } : {}),
+  };
+}
+registerSubjectExporter(exportSubjectKb, { mirrors: ['eraseKbSubject'] });

@@ -155,7 +155,11 @@ describe('reportRetentionDryRun — every leg, read-only', () => {
 
   it('a leg whose knob is off is reported as null, not as zero', async () => {
     const r = await reportRetentionDryRun({ storage }, NOW);
-    expect(r).toEqual({ governance: [], engine: { terminalRuns: null, webhookDeliveries: null }, runRetention: null, anonTenants: null });
+    // ADR 1177 P1: the declared-class report is not a knob-gated leg; it rides
+    // every dry run (report only), so it is checked apart from the legs.
+    const { classes, ...legs } = r;
+    expect(legs).toEqual({ governance: [], engine: { terminalRuns: null, webhookDeliveries: null }, runRetention: null, anonTenants: null });
+    expect(classes === undefined || Array.isArray(classes.rows)).toBe(true);
   });
 });
 

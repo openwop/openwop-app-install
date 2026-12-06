@@ -369,7 +369,51 @@ import { featureSubjectErasers } from './featureContributions.js';
  *      toggle rows for the settle window and the next sweep, so the same ids sit in
  *      the copies. The same strip rule, by CAS per pending write.
  */
+/*
+ *  +11 (2026-11-28, ADR 1169/1170 CAT-11): catalog batch 11 found org records that
+ *  name a member and that no eraser reached. Each eraser RE-ATTRIBUTES the actor
+ *  fields to `ERASED_USER_REF` (host/subjectActorReattribution.ts) and keeps the row,
+ *  except notification preferences, which are the person's own and are deleted:
+ *    + `eraseAdvisoryBoardSubject` — `advisory:board` createdBy / livingPersonaAckBy
+ *    + `eraseAgentDeploymentPolicySubject` — `agent-deployment-policies` updatedBy
+ *    + `eraseCadMeshSubject` — `cad:mesh` createdBy
+ *    + `eraseCapabilityFirewallSubject` — `capability-firewall:rules` updatedBy
+ *    + `eraseDiscoverySubject` — `discovery:collection`, `discovery:merch-rule` createdBy
+ *    + `eraseFunnelsSubject` — `funnels:funnel` createdBy
+ *    + `erasePublishingSeoSubject` — `publishing:seo` updatedBy
+ *    + `eraseRecommendationsSubject` — `reco:placement` createdBy
+ *    + `eraseFormDefinitionsSubject` — `forms:def` createdBy (FORM-1's deferral)
+ *    + `eraseProductionSubject` — `production:vendor` createdBy + a matching contact
+ *      email; `production:plan` updatedBy
+ *    + `eraseNotificationPreferencesSubject` — `notifications:prefs` (deleted)
+ *  +3 (2026-11-28, ADR 1169/1170 CAT-9/CAT-10):
+ *    + `eraseOperatorAttributionSubject` — ten host stores that were exempted as
+ *      "operator audit attribution, purged on tenant teardown" (agent tool allowlist
+ *      overrides, governance policy, custom domains, host-event bindings, headless AI
+ *      default, A2A tasks, pack revocations, pack tombstones, site config) keep their
+ *      rows with the actor field `[erased]`; `workspaces:active-pref` (the row IS the
+ *      subject's) is deleted. Teardown never reached a person erased from a LIVE tenant.
+ *    + `eraseExperimentCreatorSubject` — `experiments:experiment.createdBy`, reached
+ *      before only through the cms eraser, so a host without cms never erased it.
+ *    + `eraseServiceDeskIntakeConfigSubject` — `service-desk:config.updatedBy`.
+ */
 export const EXPECTED_SUBJECT_ERASERS: ReadonlySet<string> = new Set([
+  // ADR 1169/1170 CAT-11
+  'eraseAdvisoryBoardSubject',
+  'eraseAgentDeploymentPolicySubject',
+  'eraseCadMeshSubject',
+  'eraseCapabilityFirewallSubject',
+  'eraseDiscoverySubject',
+  'eraseFunnelsSubject',
+  'erasePublishingSeoSubject',
+  'eraseRecommendationsSubject',
+  'eraseFormDefinitionsSubject',
+  'eraseProductionSubject',
+  'eraseNotificationPreferencesSubject',
+  // ADR 1169/1170 CAT-9/CAT-10
+  'eraseOperatorAttributionSubject',
+  'eraseExperimentCreatorSubject',
+  'eraseServiceDeskIntakeConfigSubject',
   'eraseChannelIngressSubject', // ADR 1042 D8
   'eraseRelayOwnerSubject', // ADR 1042 D8
   'eraseRelayDeliveryLogSubject', // ADR 1043 RELAY-LOG-RETENTION-1
@@ -386,6 +430,7 @@ export const EXPECTED_SUBJECT_ERASERS: ReadonlySet<string> = new Set([
   'eraseAssistantSubject',
   'eraseBuilderPairSubject',
   'eraseBrandSubject',
+  'eraseCampaignBriefSubject', // Data A+ — campaign-brief authors re-attributed
   'eraseCampaignOpsSubject',
   'eraseSocialPublishingSubject', // ADR 0953 P0
 
@@ -436,6 +481,7 @@ export const EXPECTED_SUBJECT_ERASERS: ReadonlySet<string> = new Set([
   'eraseSharingSubject',
   'eraseSharingRecipientSubject', // ADR 1141 D4 — a recipient-bound share link's recipient
   'eraseSubjectAccessControl',
+  'eraseSubjectDsarRequests', // ADR 1178 — DSAR request log (subject key dropped, row kept as proof)
   // ADR 0910 — `workspace-operator-activation` (host/operatorAccess.ts).
   'eraseSubjectOperatorActivations',
   'eraseSubjectAgentTwinLinks',
@@ -508,6 +554,7 @@ export const EXPECTED_SUBJECT_ERASERS: ReadonlySet<string> = new Set([
   'eraseTutorialProgressForSubject',
   'eraseWalkthroughProgressForSubject',
   'eraseWhatsAppSubject',
+  'eraseWhatsAppAttestationSubject', // census wave E — the member who signed the no-training attestation
   // ADR 0888 D1 — a person's opt-in to one workspace's profile directory.
   'eraseWorkspaceShare',
   'identityLinkEraser',
@@ -532,6 +579,20 @@ export const EXPECTED_SUBJECT_ERASERS: ReadonlySet<string> = new Set([
   // `ownerName` removed, so the feed omits `<itunes:owner>`). The public feed and the
   // bot prerender cache keep the old contact until they expire (stated in source).
   'erasePodcastsSubject',
+  // ADR 0464 census wave F (2026-11-27, user decisions) — campaign-brief's actors
+  // (tombstoned, rows kept); a send policy's editor (tombstoned); the CLI sign-ins a
+  // subject approved (deleted); a replay viewer's grants (deleted) and an attester
+  // (tombstoned).
+  'eraseCampaignBriefSubject',
+  'eraseJourneySendPolicySubject',
+  'eraseCliLoginSubject',
+  'eraseReplayMemberSubject',
+  // ADR 0464 census wave G (2026-11-28; reconciled 2026-11-30): the member who last
+  // saved a row, tombstoned with the row kept. Only the email settings are new here.
+  // The other stores wave G first covered are now erased by CAT-9 / CAT-11's erasers
+  // listed above. The four host-global operator stores are not erased (a tenant-scoped
+  // DSAR must not rewrite host config). env:promotion keeps its actor by design (CAT-9).
+  'eraseEmailSettingsSubject',
 ]);
 
 /** ADR 1031 P2 — the host manifest plus every composed feature's declared

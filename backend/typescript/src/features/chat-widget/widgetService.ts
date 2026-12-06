@@ -12,6 +12,7 @@
  */
 import { randomBytes, randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { isAnonHitlOnlyTool } from '../../host/agentToolProvider.js';
 import { normalizeAllowedDomain } from './originAllowlist.js';
@@ -63,6 +64,9 @@ export interface WidgetConfig {
 
 const keyOf = (w: Pick<WidgetConfig, 'tenantId' | 'orgId' | 'widgetId'>): string => `${w.tenantId}:${w.orgId}:${w.widgetId}`;
 const widgets = new DurableCollection<WidgetConfig>('chatwidget:config', keyOf);
+declareCollection('chatwidget:config', { // ADR 1169 P2
+  owner: 'chat-widget', description: 'A public chat widget of an org: agent, allowed domains, caps, anonymous tool grant, business name, privacy URL, the embed capability token, status and the creating user', tenantKey: 'id-prefix', pii: ['createdBy'], erasure: 'tenant-only', retention: { kind: 'permanent', reason: 'kept until a user deletes the widget' },
+});
 
 // PUB-6: token → widget-key secondary index, so the UNAUTHENTICATED `resolveWidgetByToken`
 // is an O(1) point lookup instead of a full `widgets.list()` scan on every public request
@@ -70,6 +74,9 @@ const widgets = new DurableCollection<WidgetConfig>('chatwidget:config', keyOf);
 // existing un-indexed widgets fall back to a one-time scan that lazily backfills the index.
 interface TokenIndexEntry { token: string; key: string }
 const tokenIndex = new DurableCollection<TokenIndexEntry>('chatwidget:tokenidx', (t) => t.token);
+declareCollection('chatwidget:tokenidx', { // ADR 1169 P2
+  owner: 'chat-widget', description: 'The lookup from a widget embed token to the widget key; it carries no tenant id and is removed with the widget or by the tenant teardown hook', tenantKey: 'host-global', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept while its widget exists; rotated or deleted with it' }, references: [{ field: 'key', target: 'chatwidget:config', onDelete: 'cascade' }],
+});
 
 const mintToken = (): string => `wgt_${randomBytes(24).toString('hex')}`;
 

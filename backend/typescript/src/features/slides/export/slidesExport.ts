@@ -13,7 +13,7 @@
 import PptxGenJS from 'pptxgenjs';
 import PDFDocument from 'pdfkit';
 import { OpenwopError } from '../../../types.js';
-import { resolveMediaAsset, storeMediaAsset } from '../../../host/inMemorySurfaces.js';
+import { resolveMediaAsset, storeMediaAsset, type MediaOwner } from '../../../host/inMemorySurfaces.js';
 import { getAppBrand } from '../../../host/systemBrand.js';
 import { SLIDE_GEOMETRY, themeOf, brandPalette, assetTokenFromUrl, type SlideLayoutId, type NormalizedBox, type SlideThemePalette } from './slideGeometry.js';
 
@@ -349,7 +349,8 @@ async function effectivePalette(deck: Deck): Promise<SlideThemePalette> {
   }
 }
 
-export async function exportSlides(tenantId: string, state: unknown, format: SlidesExportFormat): Promise<SlidesExportResult> {
+/** ADR 1211 D4 — `owner` is the source canvas's org and project (`mediaOwnerOf`). */
+export async function exportSlides(tenantId: string, state: unknown, format: SlidesExportFormat, owner: MediaOwner): Promise<SlidesExportResult> {
   const deck = (state ?? {}) as Deck;
   if (!Array.isArray(deck.slides) || deck.slides.length === 0) {
     throw new OpenwopError('validation_error', 'This canvas is not an exportable deck (needs at least one slide).', 422);
@@ -369,7 +370,7 @@ export async function exportSlides(tenantId: string, state: unknown, format: Sli
   const contentType = format === 'pptx'
     ? 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
     : 'application/pdf';
-  const stored = await storeMediaAsset(tenantId, { contentBase64: buffer.toString('base64'), contentType, ttlSeconds: EXPORT_TTL_SECONDS });
+  const stored = await storeMediaAsset(tenantId, { contentBase64: buffer.toString('base64'), contentType, ttlSeconds: EXPORT_TTL_SECONDS, owner });
   return {
     assetToken: stored.token,
     serveUrl: stored.url,

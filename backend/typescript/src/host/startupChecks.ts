@@ -13,6 +13,7 @@ import { listedSuperadminTenants, superadminMfaRequired } from './superadmin.js'
 import { oidcTrustRootStartupError } from './oidcTrustGuard.js';
 import { testAuthSeamStartupError } from '../routes/authTestSeam.js';
 import { workspaceReadinessStartupError } from './workspaceReadiness.js';
+import { recoveryTierStartupErrors } from './recoveryTier.js';
 
 /**
  * ADR 0981 D2 rows 7–8 (P3) — the two controls the strict profile added on
@@ -52,5 +53,7 @@ export function serverStartupErrors(storageDsn: string): string[] {
     testAuthSeamStartupError(),
     // ADR 0551 P2 — a required durable workspace store on a non-durable DSN.
     workspaceReadinessStartupError(storageDsn),
+    // ADR 1201 D1b — a recovery-tier typo or self-contradiction fails closed.
+    ...recoveryTierStartupErrors(storageDsn),
   ].filter((e): e is string => e !== null);
 }

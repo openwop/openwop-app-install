@@ -52,6 +52,11 @@ function writePrivate(root: string, path: string, data: string | Buffer): void {
   owned(root, path); writeFileSync(path, data, { flag: 'wx', mode: 0o600 });
   requirePrivate(path, false);
 }
+/** The cold host's boot heartbeat period, and how long the parent tolerates a boot
+ *  STAGE that does not advance before it calls the boot hung. Progress, not elapsed
+ *  time and not mere liveness: see the test's header. */
+export const BOOT_HEARTBEAT_MS = 1_000;
+export const BOOT_SILENCE_MS = 15_000;
 /** Only ordinary launch metadata crosses into the child; no credential bag. */
 export function childEnvironment(root: string): NodeJS.ProcessEnv {
   const p = layout(root);

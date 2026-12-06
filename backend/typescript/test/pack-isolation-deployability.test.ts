@@ -71,7 +71,10 @@ describe('the production IMAGE ships the isolation worker', () => {
     // on-demand bundling lane is unreachable in production. If this ever became
     // a full install, a missing build artifact would be silently papered over by
     // the dev lane and the pin above would stop meaning anything.
-    expect(dockerfile).toMatch(/^RUN npm ci --omit=dev$/m);
+    // The install line may continue (ADR 1192: the same layer drops the musl
+    // duckdb binding and smokes the engine); the install itself must still be
+    // `--omit=dev`.
+    expect(dockerfile).toMatch(/^RUN npm ci --omit=dev( \\)?$/m);
   });
 
   it('the builder stage has the sources and scripts the worker build needs', () => {

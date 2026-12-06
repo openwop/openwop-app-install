@@ -24,6 +24,7 @@
  * (gated) advertisement + the conversation-exchange wiring will build on.
  */
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { resolveSecret } from '../byok/secretResolver.js';
 import { registerCredentialRefConsumer } from './credentialRefRegistry.js';
 
@@ -62,6 +63,9 @@ export interface CompatDeclaredCapabilities {
 export const COMPAT_PROVIDER_ID = 'compat' as const;
 
 const endpoints = new DurableCollection<CompatEndpoint>('compat:endpoint', (e) => `${e.tenantId}:${e.id}`);
+declareCollection('compat:endpoint', { // ADR 1169 P2
+  owner: 'host', description: 'One OpenAI-compatible model endpoint a tenant configured: label, base URL, BYOK credential reference, declared capabilities and models', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'tenant configuration, kept until the endpoint is deleted' },
+});
 
 // ── store (tenant-scoped, mirrors the knowledge-sync SyncSource pattern) ──────
 

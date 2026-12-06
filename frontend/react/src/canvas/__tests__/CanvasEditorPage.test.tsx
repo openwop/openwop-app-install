@@ -73,6 +73,48 @@ function mount<Doc extends object, F extends FrameBase, N extends TreeNodeBase>(
   );
 }
 
+// ADR 1196 — the left-rail section slot and the selectFrame API, over the real
+// slides definition (frames trait). Sabotage: dropping the RailSection render reds
+// "renders in the left rail"; a selectFrame that does not move the strip reds
+// "selects the frame".
+describe('ADR 1196 — the rail section slot and selectFrame', () => {
+  beforeEach(() => {
+    state.record = {
+      canvasId: 'c1', canvasTypeId: 'canvas.slides', version: 3,
+      state: { title: 'Pitch', slides: [{ layout: 'title', title: 'Hello' }, { layout: 'blank' }] },
+    };
+  });
+
+  const seen: { active: string | null; result: boolean | null } = { active: null, result: null };
+  function Probe({ activeFrame, selectFrame }: import('../types.js').RailSectionProps): JSX.Element {
+    seen.active = activeFrame?.id ?? null;
+    return (
+      <div data-testid="rail-probe">
+        <button type="button" onClick={() => { seen.result = selectFrame?.(document.querySelectorAll('[role="tab"]')[1]!.id.replace(/^cv-tab-/, '')) ?? null; }}>open second</button>
+        <button type="button" onClick={() => { seen.result = selectFrame?.('no-such-frame') ?? null; }}>open missing</button>
+      </div>
+    );
+  }
+
+  it('renders in the left rail, and selects the frame by id like a tab click', async () => {
+    const { container } = mount({ ...slidesDefinition, RailSection: Probe });
+    const tabs = await screen.findAllByRole('tab');
+    const probe = screen.getByTestId('rail-probe');
+    expect(probe.closest('.cv-editor__palette'), 'inside the left rail').toBeTruthy();
+    expect(probe.closest('.cv-editor__rail-section'), 'in the slot').toBeTruthy();
+    expect(container.querySelector('.cv-editor__palette .cv-editor__rail-section')).toBe(probe.closest('.cv-editor__rail-section'));
+    expect(tabs[0]!.getAttribute('aria-selected')).toBe('true');
+    const secondId = tabs[1]!.id.replace(/^cv-tab-/, '');
+    fireEvent.click(screen.getByRole('button', { name: 'open second' }));
+    expect(seen.result).toBe(true);
+    await waitFor(() => expect(screen.getAllByRole('tab')[1]!.getAttribute('aria-selected')).toBe('true'));
+    expect(seen.active, 'the slot sees the new active frame').toBe(secondId);
+    fireEvent.click(screen.getByRole('button', { name: 'open missing' }));
+    expect(seen.result).toBe(false);
+    expect(screen.getAllByRole('tab')[1]!.getAttribute('aria-selected'), 'an unknown id changes nothing').toBe('true');
+  });
+});
+
 describe('frames mode (the real slides definition)', () => {
   beforeEach(() => {
     // Version 7 (not 1): a save that sends a hard-coded 1 must not pass.

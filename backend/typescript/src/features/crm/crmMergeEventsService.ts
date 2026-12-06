@@ -6,6 +6,7 @@
  * future `unmergeContacts` replays. Capturing it is best-effort: a snapshot failure
  * must never fail the (already-committed) merge.
  */
+import { declareCollection } from '../../host/dataCatalog.js';
 import { randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { createLogger } from '../../observability/logger.js';
@@ -33,6 +34,9 @@ export interface MergeEvent {
 const log = createLogger('features.crm.merge-events');
 
 const store = new DurableCollection<MergeEvent>('crm:merge-event', (e) => e.mergeEventId, undefined, (e) => e.tenantId);
+declareCollection('crm:merge-event', { // ADR 1169 P2
+  owner: 'crm', description: 'An audit snapshot of one contact merge: survivor, source, filled fields, absorbed identifiers, refs and the acting user', tenantKey: 'indexed', pii: ['filledFields', 'absorbedIdentifiers', 'actor'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the substrate an unmerge replays; an erasure tombstones the filled fields and identifiers' },
+});
 
 export async function recordMergeEvent(input: {
   tenantId: string; survivorId: string; sourceId: string;

@@ -10,6 +10,18 @@ set -euo pipefail
 # ADR 0991 — the scripts under test publish to the real cross-machine release
 # bus by default; a test must never write to it.
 export OPENWOP_RELEASE_BUS=off
+# 2026-12-01: a train launched with OPENWOP_TRAIN_RETRY_RED=1 leaked it into its
+# gate, and the "known-red head" case below then gated the head instead of
+# skipping it. merge-train.sh now drops it before gating; this test drops it too,
+# so a caller's value can never decide a case here. Same for the train variables.
+unset OPENWOP_TRAIN_RETRY_RED TRACEGATE_TRAIN_ID TRACEGATE_TRAIN_PRS TRACEGATE_TRAIN OPENWOP_TRAIN_VERDICT_CMD
+# ADR 1229: this file pins the bisection and verdict behaviour as it was before
+# the retry-before-bisect and one-sided bisection (both on by default), so their
+# gate counts stay exact here. scripts/test-merge-train-flaky.sh tests those two
+# (and the flaky verdict, adaptive batches and the delta re-gate, whose tools
+# this fixture does not copy, so they are inert here).
+unset OPENWOP_TRAIN_ADR1229 OPENWOP_TRAIN_FLAKY OPENWOP_TRAIN_ADAPTIVE OPENWOP_TRAIN_DELTA_REGATE OPENWOP_CI_EXTRA_SERIAL_LIST
+export OPENWOP_TRAIN_RETRY_BEFORE_BISECT=off OPENWOP_TRAIN_ONE_SIDED=off
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/mt-bisect.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
@@ -88,6 +100,7 @@ case "$1 $2" in
     esac ;;
   "pr merge")
     echo "$n" >> "$FAKE_DIR/merge-requests"
+    echo "$n $(cat "$FAKE_DIR/gates" 2>/dev/null | wc -l | tr -d ' ')" >> "$FAKE_DIR/merge-at-gate"
     [ "${FAKE_MOVE_HEAD_AT_MERGE:-0}" != 1 ] || move-head "$n"
     expected=""; shift 3
     while [ "$#" -gt 0 ]; do
@@ -115,19 +128,22 @@ FAKE
 case "$*" in
   ci*) mkdir -p node_modules; touch node_modules/.package-lock.json; echo "ci $PWD" >> "$FAKE_DIR/installs" ;;
   "run ci")
-    echo "fake gate on $(git rev-parse --short HEAD)" >> "$FAKE_DIR/gates"
+    echo "fake gate on $(git rev-parse --short HEAD): $(ls f*.txt 2>/dev/null | tr '\n' ' ')" >> "$FAKE_DIR/gates"
+    echo "retry_red=${OPENWOP_TRAIN_RETRY_RED-unset} id=${TRACEGATE_TRAIN_ID-none} prs=${TRACEGATE_TRAIN_PRS-none}" >> "$FAKE_DIR/gate-env"
     [ ! -f BREAK ] || exit 1
+    [ "${FAKE_ALWAYS_RED:-0}" = 0 ] || exit 1
+    [ -z "${FAKE_RED_FIRST_N:-}" ] || [ "$(wc -l < "$FAKE_DIR/gates" | tr -d ' ')" -gt "$FAKE_RED_FIRST_N" ] || exit 1
     [ "${FAKE_MOVE_HEAD_DURING_GATE:-0}" = 0 ] || move-head "$FAKE_MOVE_HEAD_DURING_GATE" ;;
 esac
 FAKE
   cat > "$TMP/bin/npx" <<'FAKE'
 #!/usr/bin/env bash
 case "$*" in
-  "-y hyvemind@0.2.0 gate")
+  "-y hyvemind@0.5.0 gate")
     echo gate >> "$FAKE_DIR/evidence-calls"
     npm run ci || exit $?
     git rev-parse 'HEAD^{tree}' > "$FAKE_DIR/evidence-tree" ;;
-  "-y hyvemind@0.2.0 evidence")
+  "-y hyvemind@0.5.0 evidence")
     echo evidence >> "$FAKE_DIR/evidence-calls"
     [ "${FAKE_EVIDENCE_FAIL:-0}" != 1 ] &&
       [ "$(cat "$FAKE_DIR/evidence-tree")" = "$(git rev-parse 'HEAD^{tree}')" ] ;;
@@ -135,7 +151,17 @@ case "$*" in
   *) echo "unexpected npx invocation: $*" >&2; exit 2 ;;
 esac
 FAKE
-  chmod +x "$TMP/bin/gh" "$TMP/bin/npm" "$TMP/bin/npx" "$TMP/bin/move-head"
+  # fake Tracegate verdict (OPENWOP_TRAIN_VERDICT_CMD): the Nth call answers the
+  # Nth entry of FAKE_VERDICT_SEQ (the last one repeats); logs commit, train, PRs.
+  cat > "$TMP/bin/fake-verdict" <<'FAKE'
+#!/usr/bin/env bash
+echo "$1 $2 $3" >> "$FAKE_DIR/verdicts"
+n=$(wc -l < "$FAKE_DIR/verdicts" | tr -d ' ')
+IFS=, read -r -a seq <<< "${FAKE_VERDICT_SEQ:-bisect}"
+i=$(( n - 1 )); [ "$i" -lt "${#seq[@]}" ] || i=$(( ${#seq[@]} - 1 ))
+printf '{"red":true,"verdict":"%s","reason":"fake reason %s"}\n' "${seq[$i]}" "$n"
+FAKE
+  chmod +x "$TMP/bin/gh" "$TMP/bin/npm" "$TMP/bin/npx" "$TMP/bin/move-head" "$TMP/bin/fake-verdict"
   rm -rf "$TMP/fake"; mkdir -p "$TMP/fake"
 }
 
@@ -160,6 +186,18 @@ gates=$(wc -l < "$TMP/fake/gates" | tr -d ' ')
 # Every merge kept the invariant: main's tree is the tree that was gated.
 grep -q 'is NOT the gated tree' "$TMP/out" && bad "a merge landed an ungated tree" || ok "every merge landed a gated tree"
 
+echo "▶ merge-train, a head that was already red is skipped, not re-gated"
+# 2026-11-29: #6391's red head rode five trains in a row.
+before=$(wc -l < "$TMP/fake/gates" | tr -d ' ')
+rc=$(run_train 3)
+[ "$rc" = 1 ] && grep -q 'SKIP #3: head .* was already red' "$TMP/out" && ok "the culprit's unchanged head is skipped (exit 1)" || bad "known-red head: rc $rc, $(tail -3 "$TMP/out")"
+[ "$(wc -l < "$TMP/fake/gates" | tr -d ' ')" = "$before" ] && ok "...without running a gate" || bad "a gate ran for a known-red head"
+rc=$(OPENWOP_TRAIN_RETRY_RED=1 run_train 3)
+[ "$(wc -l < "$TMP/fake/gates" | tr -d ' ')" -gt "$before" ] && ok "OPENWOP_TRAIN_RETRY_RED=1 gates it anyway" || bad "retry switch did not gate"
+( cd "$TMP/repo" && G checkout -q pr3 && G pull -q origin pr3 && G rm -q BREAK && G commit -qm fix3 && G push -q origin pr3 && G checkout -q main ) >/dev/null 2>&1
+rc=$(run_train 3)
+[ "$rc" = 0 ] && ok "a NEW head (the fix) is gated and lands" || bad "fixed head: rc $rc, $(tail -3 "$TMP/out")"
+
 echo "▶ merge-train, root dependencies (missing, unchanged, changed)"
 # The root installed only when node_modules was MISSING, so a root devDependency
 # (#5586, tracegate-ci) never reached a train worktree that already had one.
@@ -181,6 +219,109 @@ setup
 rc=$(run_train --no-bisect 1 2 3 4)
 [ "$rc" = 1 ] && ok "a red train exits 1" || bad "exit $rc"
 case "$(landed)" in *f1.txt*|*f2.txt*|*f4.txt*) bad "something landed despite --no-bisect";; *) ok "nothing landed";; esac
+
+echo "▶ merge-train, a red that is NOT a PR (every failing file passes alone)"
+# 2026-11-28/29: every openwop-app train reds on the SAME one test that passes
+# alone, and bisecting it held the machine's one slot for hours to merge nothing.
+notpr() { OPENWOP_TRAIN_RED_FILES_CMD='echo backend/typescript/test/suite-only.test.ts' OPENWOP_TRAIN_ISOLATE_CMD="${1:-exit 0}" run_train "${@:2}"; }
+setup
+rc=$(FAKE_ALWAYS_RED=1 notpr 'exit 0' 1 2 4)
+[ "$rc" = 1 ] && ok "a train red twice on a suite-only test exits 1" || bad "exit $rc (want 1): $(tail -4 "$TMP/out")"
+[ "$(wc -l < "$TMP/fake/gates" | tr -d ' ')" = 2 ] && ok "...after exactly two gates (one re-gate, no bisection)" || bad "it took $(wc -l < "$TMP/fake/gates") gates"
+case "$(landed)" in *f1.txt*|*f2.txt*|*f4.txt*) bad "something landed on a red gate";; *) ok "...and nothing landed";; esac
+grep -q 'NOT A PR, left open: #1 2 4 — fix the test first: backend/typescript/test/suite-only.test.ts' "$TMP/out" && ok "...and it names the test, not a PR" || bad "not-a-PR summary missing: $(tail -3 "$TMP/out")"
+grep -q 'RED, left open' "$TMP/out" && bad "...but it still blamed a PR" || ok "...and blames no PR"
+
+echo "▶ merge-train, a one-off red that passes alone is re-gated, then lands"
+setup
+rc=$(FAKE_RED_FIRST_N=1 notpr 'exit 0' 1 2 4)
+[ "$rc" = 0 ] && ok "a train red once on a suite-only test, green on the re-gate, exits 0" || bad "exit $rc: $(tail -4 "$TMP/out")"
+case "$(landed)" in *f1.txt*f2.txt*f4.txt*) ok "...and all three PRs landed";; *) bad "did not land: $(landed)";; esac
+[ "$(wc -l < "$TMP/fake/gates" | tr -d ' ')" = 2 ] && ok "...in two gates" || bad "it took $(wc -l < "$TMP/fake/gates") gates"
+
+echo "▶ merge-train, a failing file that ALSO fails alone still bisects to the culprit"
+setup
+rc=$(notpr 'exit 1' 1 2 3 4)
+[ "$rc" = 1 ] && grep -q 'RED, left open: #3$' "$TMP/out" && ok "a real red bisects and names #3" || bad "real red: rc $rc, $(tail -3 "$TMP/out")"
+case "$(landed)" in *f1.txt*f2.txt*f4.txt*) ok "...and the green PRs landed";; *) bad "green PRs missing: $(landed)";; esac
+grep -q 'NOT A PR' "$TMP/out" && bad "...but it called a real red not-a-PR" || ok "...and never calls it not-a-PR"
+
+echo "▶ merge-train, OPENWOP_TRAIN_FLAKE_CHECK=0 bisects as before"
+setup
+rc=$(OPENWOP_TRAIN_FLAKE_CHECK=0 FAKE_ALWAYS_RED=1 notpr 'exit 0' 1 2)
+[ "$rc" = 1 ] && grep -q 'train RED — bisecting' "$TMP/out" && ! grep -q 'NOT A PR' "$TMP/out" && ok "the check can be switched off" || bad "off switch: rc $rc, $(tail -3 "$TMP/out")"
+
+# ── 2026-12-01: Tracegate's bisect verdict (tracegate-ci 720b219) ─────────────
+# Before a red is bisected or blamed, the train asks the verdict for the gated
+# commit and this train's id. do-not-bisect:* stops it: nothing more merges, no PR
+# is blamed, no head is recorded red. `bisect` changes nothing.
+vtrain() { OPENWOP_TRAIN_VERDICT_CMD="$TMP/bin/fake-verdict \"\$@\"" run_train "$@"; }
+redheads() { cat "$TMP/repo/.git/train-red-heads.tsv" 2>/dev/null | wc -l | tr -d ' '; }
+ngates() { cat "$TMP/fake/gates" 2>/dev/null | wc -l | tr -d ' '; }
+
+echo "▶ merge-train verdict (a): do-not-bisect:environment stops the bisect, nothing blamed"
+setup
+rc=$(FAKE_ALWAYS_RED=1 FAKE_VERDICT_SEQ=bisect,do-not-bisect:environment vtrain 1 2 3 4)
+[ "$rc" = 1 ] && ok "a train whose halves are red for the environment exits 1" || bad "exit $rc (want 1): $(tail -4 "$TMP/out")"
+[ "$(ngates)" = 3 ] && ok "...after exactly three gates (the train, then both halves; no deeper bisect)" || bad "it took $(ngates) gates"
+grep -q 'STOPPED on do-not-bisect:environment .*environment/load, not a PR' "$TMP/out" && ok "...and says environment/load, not a PR" || bad "no stop line: $(tail -4 "$TMP/out")"
+grep -q 'left open: #1 2 3 4$' "$TMP/out" && ok "...leaving every PR open" || bad "open PRs not named: $(grep 'left open' "$TMP/out")"
+grep -q 'RED, left open' "$TMP/out" && bad "...but it blamed a PR" || ok "...and blames no PR"
+[ ! -e "$TMP/fake/merge-requests" ] && ok "...and merges nothing" || bad "a merge was requested: $(cat "$TMP/fake/merge-requests")"
+[ "$(redheads)" = 0 ] && ok "...and records no head in train-red-heads.tsv" || bad "red heads recorded: $(cat "$TMP/repo/.git/train-red-heads.tsv")"
+grep -q 'fake reason 2' "$TMP/out" && ok "...and prints the verdict's reason" || bad "reason not printed"
+
+echo "▶ merge-train verdict (b): do-not-bisect:load stops at the first red, nothing blamed"
+setup
+rc=$(FAKE_ALWAYS_RED=1 FAKE_VERDICT_SEQ=do-not-bisect:load vtrain 1 2 4)
+[ "$rc" = 1 ] && [ "$(ngates)" = 1 ] && ok "a load red exits 1 after ONE gate, without bisecting" || bad "load: rc $rc, $(ngates) gates"
+grep -q 'STOPPED on do-not-bisect:load .*environment/load, not a PR' "$TMP/out" && ! grep -q 'RED, left open' "$TMP/out" && ok "...and blames no PR" || bad "load stop line: $(tail -4 "$TMP/out")"
+[ ! -e "$TMP/fake/merge-requests" ] && [ "$(redheads)" = 0 ] && ok "...merges nothing and records no red head" || bad "load merged or recorded"
+setup
+rc=$(FAKE_VERDICT_SEQ=do-not-bisect:load vtrain 3)
+[ "$rc" = 1 ] && [ "$(redheads)" = 0 ] && ok "a one-PR train red for load records NO red head" || bad "one-PR load: rc $rc, $(redheads) red heads"
+before=$(ngates); rc=$(vtrain 3)
+[ "$(ngates)" -gt "$before" ] && ok "...so its unchanged head is gated again next time, not skipped" || bad "the load red head was skipped as known-red"
+
+echo "▶ merge-train verdict (c): bisect continues exactly as before"
+setup
+rc=$(FAKE_VERDICT_SEQ=bisect vtrain 1 2 3 4)
+[ "$rc" = 1 ] && grep -q 'RED, left open: #3$' "$TMP/out" && ok "bisect names #3" || bad "bisect: rc $rc, $(tail -3 "$TMP/out")"
+case "$(landed)" in *f1.txt*f2.txt*f4.txt*) ok "...and the green PRs landed";; *) bad "green PRs missing: $(landed)";; esac
+[ -s "$TMP/fake/verdicts" ] && ok "...and the verdict was asked ($(wc -l < "$TMP/fake/verdicts" | tr -d ' ') times)" || bad "the verdict was never asked"
+[ "$(redheads)" = 1 ] && ok "...and the culprit's head is recorded red" || bad "red heads: $(redheads)"
+grep -q 'is NOT the gated tree' "$TMP/out" && bad "a merge landed an ungated tree" || ok "...every merge landed a gated tree"
+ids="$(sed 's/.* id=\([^ ]*\) .*/\1/' "$TMP/fake/gate-env" | sort -u | wc -l | tr -d ' ')"
+[ "$ids" = 1 ] && ! grep -q 'id=none' "$TMP/fake/gate-env" && ok "every gate of one train got the same TRACEGATE_TRAIN_ID" || bad "train ids: $(cat "$TMP/fake/gate-env")"
+[ "$(sed -n 's/.* prs=//p' "$TMP/fake/gate-env" | paste -sd' ' -)" = "1,2,3,4 1,2 3,4 3 4" ] && ok "...and each gate its own TRACEGATE_TRAIN_PRS" || bad "train PRs: $(sed -n 's/.* prs=//p' "$TMP/fake/gate-env" | paste -sd' ' -)"
+cut -d' ' -f2 "$TMP/fake/verdicts" | sort -u | grep -qx "$(sed -n '1s/.* id=\([^ ]*\) .*/\1/p' "$TMP/fake/gate-env")" && ok "...and the verdict is asked for that train" || bad "verdict train: $(cat "$TMP/fake/verdicts")"
+setup
+rc=$(vtrain 1); first="$(sed -n '1s/.* id=\([^ ]*\) .*/\1/p' "$TMP/fake/gate-env")"
+rc=$(vtrain 2); second="$(sed -n '2s/.* id=\([^ ]*\) .*/\1/p' "$TMP/fake/gate-env")"
+[ -n "$first" ] && [ -n "$second" ] && [ "$second" != "$first" ] && ok "a new train invocation gets a new train id" || bad "train ids: $(cat "$TMP/fake/gate-env")"
+
+echo "▶ merge-train verdict (d): both halves are gated before either is acted on"
+setup
+rc=$(vtrain 1 2 3 4)
+g2="$(sed -n '2p' "$TMP/fake/gates" | sed 's/.*: //')"; g3="$(sed -n '3p' "$TMP/fake/gates" | sed 's/.*: //')"
+[ "$g2" = "f1.txt f2.txt " ] && [ "$g3" = "f3.txt f4.txt " ] && ok "gates 2 and 3 are the two halves, on the same main" || bad "gates: $(cat "$TMP/fake/gates")"
+[ "$(head -1 "$TMP/fake/merge-at-gate" | cut -d' ' -f2)" -ge 3 ] && ok "...and the first merge came only after both were gated" || bad "merge before both halves: $(cat "$TMP/fake/merge-at-gate")"
+[ "$(ngates)" -le 5 ] && ok "...in $(ngates) gates (≤ 5 for 4 PRs)" || bad "it took $(ngates) gates"
+setup
+rc=$(vtrain 3 1 2 4)
+[ "$rc" = 1 ] && grep -q 'RED, left open: #3$' "$TMP/out" && ok "a red LEFT half: the green right half merges first, the left recurses and names #3" || bad "left-red: rc $rc, $(tail -3 "$TMP/out")"
+case "$(landed)" in *f1.txt*f2.txt*f4.txt*) ok "...and #1 #2 #4 landed";; *) bad "landed: $(landed)";; esac
+grep -q 'is NOT the gated tree' "$TMP/out" && bad "a merge landed an ungated tree" || ok "...every merge with the tree check"
+setup
+rc=$(FAKE_RED_FIRST_N=1 vtrain 1 2 4)
+[ "$rc" = 0 ] && ok "both halves green: exit 0" || bad "both-green: rc $rc, $(tail -4 "$TMP/out")"
+case "$(landed)" in *f1.txt*f2.txt*f4.txt*) ok "...all three landed";; *) bad "landed: $(landed)";; esac
+grep -q 'main moved — rebuilding the train on the new main and re-gating' "$TMP/out" && [ "$(ngates)" = 4 ] && ok "...the second green half found main moved and was rebuilt and re-gated (4 gates)" || bad "no main-moved retry: $(ngates) gates"
+
+echo "▶ merge-train (e): OPENWOP_TRAIN_RETRY_RED never reaches the gate"
+setup
+rc=$(OPENWOP_TRAIN_RETRY_RED=1 run_train 1 2 4)
+[ "$rc" = 0 ] && [ -s "$TMP/fake/gate-env" ] && ! grep -qv '^retry_red=unset ' "$TMP/fake/gate-env" && ok "the gate ran with OPENWOP_TRAIN_RETRY_RED unset" || bad "the gate saw: $(cat "$TMP/fake/gate-env" 2>/dev/null) (rc $rc)"
 
 echo "▶ merge-train, all green"
 setup

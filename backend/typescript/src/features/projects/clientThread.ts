@@ -29,12 +29,14 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { getCollaborator, registerCollaboratorEraseHook, registerCollaboratorPurgeHook } from '../../host/externalCollaborators.js';
 import { registerClientProjectTool } from '../../host/clientProjectTools.js';
 import { registerSubjectDependent } from '../../host/subjectDependents.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
 import { ERASED, ERASED_USER_REF, subjectKeyForms } from '../../host/subjectErasureRedaction.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 
 export const CLIENT_MESSAGE_TOOL = 'openwop:client.project.message-send';
 export const CLIENT_MESSAGE_MAX_CHARS = 2000;
@@ -59,6 +61,9 @@ export interface ClientThreadEntry {
 }
 
 const entries = new DurableCollection<ClientThreadEntry>('projects:client-thread', (e) => e.entryId, undefined, (e) => e.tenantId);
+declareCollection('projects:client-thread', { // ADR 1169 P2
+  owner: 'projects', description: 'One message in a project thread with an outside collaborator: the collaborator, the author (the collaborator with a label, or a member user id), the text and the approval it joined through', tenantKey: 'indexed', pii: ['collaboratorId', 'author', 'text'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until its project or collaborator is deleted or erased' }, references: [{ field: 'projectId', target: 'projects:project', onDelete: 'cascade' }, { field: 'collaboratorId', target: 'extcollab:c', onDelete: 'cascade' }, { field: 'approvalId', target: 'approval', onDelete: 'keep' }],
+});
 
 /** A project's threads (one collaborator's when `collaboratorId` is given), oldest
  *  first, capped at the newest {@link CLIENT_THREAD_READ_LIMIT}. */
@@ -178,6 +183,7 @@ export function registerProjectClientThread(): void {
   });
 
   registerSubjectEraser(eraseClientThreadSubject);
+  registerSubjectExporter(exportClientThreadSubject, { mirrors: ['eraseClientThreadSubject'] });
 }
 
 /** ADR 0464 — a member's DSAR anonymizes the replies they wrote (author and text). */
@@ -192,4 +198,27 @@ export async function eraseClientThreadSubject(tenantId: string, subjectKey: str
     n += 1;
   }
   return { rowsTouched: n };
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseClientThreadSubject`, matched
+ * the SAME way (the tenant index, a `member` author whose `userId` is in
+ * `subjectKeyForms`).
+ *  - `projectClientThreadReplies`: each reply the person wrote to an outside
+ *    collaborator: project, text, when. The collaborator the thread is with is
+ *    another person, so it is `other-participant`.
+ * The collaborator's own messages are theirs (their eraser is the collaborator
+ * hook, not this one) and are left out. Read only.
+ */
+export async function exportClientThreadSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const out = (await entries.listForTenantIndexed(tenantId))
+    .filter((e) => e.tenantId === tenantId && e.author.kind === 'member' && forms.has(e.author.userId))
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.entryId.localeCompare(b.entryId))
+    .map((e) => ({
+      entryId: e.entryId, orgId: e.orgId, projectId: e.projectId, collaborator: 'other-participant',
+      author: e.author.kind === 'member' ? e.author.userId : 'other-participant', text: e.text, createdAt: e.createdAt,
+    }));
+  return out.length ? { projectClientThreadReplies: out } : {};
 }

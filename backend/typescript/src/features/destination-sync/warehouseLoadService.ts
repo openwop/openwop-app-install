@@ -30,6 +30,7 @@ import { createLogger } from '../../observability/logger.js';
 import type { Storage } from '../../storage/storage.js';
 import { brokeredPost, type BrokeredEgressDeps } from '../../host/brokeredEgress.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { actionPolicyOf } from '../../host/governanceService.js';
 import { createWarehouseLoadApproval, getApproval, resolveApproval } from '../../host/approvalService.js';
 import { canonicalize } from '../../host/canonicalJson.js';
@@ -69,6 +70,9 @@ function requireStorage(): Storage {
 // ── approval idempotency map (mirrors adsAdapter's spendApprovals) ───────────
 interface WarehouseApprovalMapRow { idemKey: string; tenantId: string; approvalId: string; }
 const warehouseApprovals = new DurableCollection<WarehouseApprovalMapRow>('cdp:warehouse-load-approval', (r) => r.idemKey);
+declareCollection('cdp:warehouse-load-approval', { // ADR 1169 P2
+  owner: 'destination-sync', description: 'The map from a hashed warehouse load batch slot or idempotency key to its pending approval id', tenantKey: 'field', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'a superseded batch row is deleted; other rows have no delete path' },
+});
 
 /** The batch SLOT: tenant + sync + destination + the pre-sync cursor MARKER. NO runId, NO
  *  random. Components are JSON-encoded before hashing so a `:` inside an id can't collide

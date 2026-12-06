@@ -28,6 +28,8 @@
  * network. This catches the mechanical mistake that actually recurs.
  */
 import { execSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 
 const PACK_GLOB = /^(examples\/workflow-chain-packs|packs)\/[^/]+\/pack\.json$/;
 
@@ -158,7 +160,38 @@ function chainOffenders(file, a, b) {
   return found;
 }
 
+/**
+ * ADR 1199 — THE MERGE TRAIN ALLOCATES. In a repo that ships
+ * `scripts/train-allocate-versions.sh`, scripts/merge-train.sh gives every pack
+ * a car changed its next free version while it builds the train, and gates the
+ * result. So on a PR branch a pack in the hook's scope (`<hook> scope` prints
+ * one path prefix per line) may keep its base version: that is PENDING, and the
+ * train allocates it. Authors stop picking numbers, and siblings stop
+ * conflicting on them.
+ *
+ * Never relaxed: in a repo without the hook, on the gated train tree
+ * (merge-train exports OPENWOP_TRAIN_GATE=1), for a pack outside the scope, for
+ * a version that went BACKWARDS, or for a chain's own version below.
+ */
+function allocatorScope() {
+  if (process.env.OPENWOP_TRAIN_GATE === '1') return [];
+  let top;
+  try { top = sh('git rev-parse --show-toplevel'); } catch { return []; }
+  const hook = join(top, 'scripts/train-allocate-versions.sh');
+  if (!existsSync(hook)) return [];
+  try {
+    return execSync(`bash "${hook}" scope`, { cwd: top, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+      .split('\n').map((l) => l.trim()).filter(Boolean);
+  } catch (err) {
+    console.error(`check-pack-version-bump: ${hook} scope failed — checking strictly (${err.message.split('\n')[0]})`);
+    return [];
+  }
+}
+const SCOPE = allocatorScope();
+const trainAllocates = (file) => SCOPE.some((prefix) => file.startsWith(prefix));
+
 const offenders = [];
+const pending = [];
 const skipped = [];
 const deleted = [];
 for (const file of changed) {
@@ -196,7 +229,8 @@ for (const file of changed) {
   offenders.push(...chainOffenders(file, a, b));
   if (contentOf(before) === contentOf(after)) continue; // only catalog copy moved
   if (a.version === b.version) {
-    offenders.push(`${file} — content changed but version stayed "${b.version}"`);
+    if (trainAllocates(file)) pending.push(`${file} — content changed at "${b.version}"; the merge train allocates its version`);
+    else offenders.push(`${file} — content changed but version stayed "${b.version}"`);
     continue;
   }
   // FORWARD, not merely different. "The version changed" is satisfied by a
@@ -234,7 +268,9 @@ if (offenders.length > 0) {
   process.exit(1);
 }
 
+for (const p of pending) console.log(`  pending: ${p}`);
 const parts = [];
+if (pending.length) parts.push(`${pending.length} left to the merge train (ADR 1199)`);
 if (skipped.length) parts.push(`${skipped.length} new`);
 if (deleted.length) parts.push(`${deleted.length} deleted`);
 const note = parts.length ? ` (${parts.join(', ')})` : '';

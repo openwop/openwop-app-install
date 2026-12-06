@@ -6,6 +6,7 @@
  */
 import { OpenwopError } from '../../types.js';
 import { DurableCollection, hostExtStorage } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { casRewrite } from './casRewrite.js';
 import { ATTRIBUTION_MODELS, isAttributionModel, type AttributionModel } from './attributionModels.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
@@ -38,6 +39,9 @@ interface SettingsRow {
 }
 
 const rows = new DurableCollection<SettingsRow>('campaign-intel:attribution-settings', (r) => `${r.tenantId}::${r.orgId}`, undefined, (r) => r.tenantId);
+declareCollection('campaign-intel:attribution-settings', { // ADR 1169 P2
+  owner: 'campaign-intel', description: 'The attribution settings of an org: lookback, half life, default model, version and the last editor', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per org, overwritten in place and never deleted' },
+});
 
 function invalid(message: string, field: string): OpenwopError {
   return new OpenwopError('validation_error', message, 400, { reason: 'attribution_settings_invalid', field });
@@ -86,6 +90,15 @@ export async function setAttributionSettings(tenantId: string, orgId: string, se
 }
 
 /** Subject erasure: the org's settings are kept; the editor is tombstoned. */
+/** ADR 1170 P2 — the read half of `eraseAttributionSettingsActors`: the orgs whose
+ *  attribution settings a form last saved, with the settings and when. */
+export async function attributionSettingsSavedBy(tenantId: string, forms: ReadonlySet<string>): Promise<Array<{ orgId: string; settings: AttributionSettings; version: number; updatedBy: string; updatedAt: string }>> {
+  return (await rows.listForTenantIndexed(tenantId))
+    .filter((r) => r.tenantId === tenantId && forms.has(r.updatedBy))
+    .sort((a, b) => a.orgId.localeCompare(b.orgId))
+    .map((r) => ({ orgId: r.orgId, settings: { ...r.settings }, version: r.version, updatedBy: r.updatedBy, updatedAt: r.updatedAt }));
+}
+
 export async function eraseAttributionSettingsActors(tenantId: string, forms: ReadonlySet<string>, tombstone: string): Promise<number> {
   let n = 0;
   for (const r of await rows.listForTenantIndexed(tenantId)) {

@@ -25,9 +25,13 @@ import { ASSET_SIGNATURE_PARAM, assetSignatureRemaining } from './assetSigning.j
 import { createLogger } from '../observability/logger.js';
 import type { Request } from 'express';
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { isMembershipRootedWorkspace, resolveEffectiveAccess, resolveTenantLevelScopes } from './accessControlService.js';
 import { callerSubject, isPersonalTenantId, personalTenantOf } from './requestSubject.js';
 import { isSuperadmin } from './superadmin.js';
+import { levelSatisfies, resolveSubjectAccess } from './subjectAccess.js';
+import { privateProjectIds } from './runProjectAccess.js';
+import type { MediaOwnerSubject, MediaScopedBy } from './inMemorySurfaces.js';
 
 const log = createLogger('host.assetAccess');
 
@@ -41,6 +45,34 @@ export function assetAccessMode(): AssetAccessMode {
   return v === 'report' || v === 'enforce' ? v : 'off';
 }
 
+/** ADR 1211 D3 — `OPENWOP_ASSET_SCOPE`, the owner-scope check on the session arm.
+ *  Same parsing as `assetAccessMode`. It only ever narrows the session arm, and is
+ *  inert while `OPENWOP_ASSET_ACCESS` is `off` (the route evaluates nothing). */
+export function assetScopeMode(): AssetAccessMode {
+  const v = process.env.OPENWOP_ASSET_SCOPE?.trim().toLowerCase();
+  return v === 'report' || v === 'enforce' ? v : 'off';
+}
+
+/** ADR 1211 D3 — the boot warnings for the two switches. Called once from `index.ts`. */
+export function assetAccessBootWarnings(env: NodeJS.ProcessEnv = process.env): string[] {
+  const access = (() => { const v = env.OPENWOP_ASSET_ACCESS?.trim().toLowerCase(); return v === 'report' || v === 'enforce' ? v : 'off'; })();
+  const scope = (() => { const v = env.OPENWOP_ASSET_SCOPE?.trim().toLowerCase(); return v === 'report' || v === 'enforce' ? v : 'off'; })();
+  const out: string[] = [];
+  if (env.NODE_ENV === 'production' && access === 'off') {
+    out.push('asset_access_off_in_production');
+    log.warn('asset_access_off_in_production', { note: 'OPENWOP_ASSET_ACCESS is off: anyone holding an asset URL reads its bytes for as long as they exist (ADR 1122, ADR 1211 D3)' });
+  }
+  if (access === 'off' && scope !== 'off') {
+    out.push('asset_scope_inert');
+    log.warn('asset_scope_inert', { scope, note: 'OPENWOP_ASSET_SCOPE has no effect while OPENWOP_ASSET_ACCESS is off (ADR 1211 D3)' });
+  }
+  if (access === 'report' && scope === 'enforce') {
+    out.push('asset_scope_enforce_under_report');
+    log.warn('asset_scope_enforce_under_report', { note: 'OPENWOP_ASSET_SCOPE=enforce under OPENWOP_ASSET_ACCESS=report: owner-scope failures are logged as asset_access_would_deny and still served (ADR 1211 D3)' });
+  }
+  return out;
+}
+
 /** D2.2 — one row per (tenant, token): which public surfaces of that tenant reference
  *  it. Keyed by BOTH, so a tenant can only ever write its own rows. Keyed by token
  *  alone (P0), a tenant that put another tenant's token on its own page could write
@@ -48,6 +80,9 @@ export function assetAccessMode(): AssetAccessMode {
 interface AssetGrant { key: string; token: string; tenantId: string; grantors: string[] }
 const grantKey = (tenantId: string, token: string): string => `${tenantId}|${token}`;
 const grants = new DurableCollection<AssetGrant>('asset:grant', (g) => g.key, undefined, (g) => g.tenantId);
+declareCollection('asset:grant', { // ADR 1169 P2
+  owner: 'host', description: 'For one (tenant, media token), the public surfaces of that tenant that show it, which makes the asset publicly readable', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept while a surface shows the token; a revoke leaves an empty set that grants nothing' }, references: [{ field: 'token', target: 'media:asset', onDelete: 'keep' }],
+});
 
 /** Apply `change` to the (tenant, token) grantor set under compare-and-swap, so two
  *  surfaces granting or revoking at once never drop each other's entry. A revoke
@@ -126,6 +161,10 @@ export interface AssetOrgResolver {
   /** The owning org, or undefined when the token is not a library asset (or is not
    *  indexed yet). A point read only: never a scan on the serve path. */
   orgOf(tenantId: string, token: string): Promise<string | undefined>;
+  /** ADR 1211 D6 — the library row's owner (org and project) for the token, the
+   *  backfill's `library` source and its repair path. Same point read as `orgOf`.
+   *  Optional so a resolver registered before ADR 1211 keeps compiling. */
+  ownerOf?(tenantId: string, token: string): Promise<{ orgId: string; ownerSubject?: MediaOwnerSubject } | undefined>;
   /** One bounded backfill step. `next` absent means the walk is complete. */
   backfillStep(cursor: string | undefined): Promise<{ next?: string }>;
 }
@@ -160,24 +199,167 @@ async function passesOrgFloor(req: Request, tenantId: string, token: string): Pr
     }
   }
   if (!orgId || orgId === tenantId) return true;
+  return callerReadsOrg(req, tenantId, orgId); // ADR 1211 D2 rule 3: the one copy of the rule
+}
+
+/** Decide one read of `token`, owned by `tenantId`. Never throws for a refusal; a
+ *  store error propagates (an unreadable member store is not "you may not").
+ *
+ *  ADR 1211 — `entry` is the byte row the route already resolved. With
+ *  `OPENWOP_ASSET_SCOPE` at `report` or `enforce` the session arm also needs
+ *  `passesOwnerScope`. Under `enforce` a failure fails the arm (the read falls
+ *  through to `public`); under `report` the arm still admits, and `scopeWouldDeny`
+ *  is set when nothing else would have admitted the read, for the route to log. */
+export async function decideAssetRead(req: Request, token: string, tenantId: string, entry?: AssetOwnerFields | null): Promise<AssetAccessDecision & { scopeWouldDeny?: ScopeRefusal }> {
+  // D2.3 / P2 — a valid signature for exactly this token admits, with no session and no
+  // store read. A bad one is ignored here, never an error: the other arms still decide.
+  const remaining = assetSignatureRemaining(token, req.query[ASSET_SIGNATURE_PARAM]);
+  if (remaining !== null) return { allowed: true, arm: 'signed', remaining };
+  if (isOperatorFor(req, tenantId)) return { allowed: true, arm: 'operator' };
+  if (await presentInTenant(req, tenantId) && (await passesOrgFloor(req, tenantId, token))) {
+    const scope = assetScopeMode();
+    if (scope === 'off' || !entry) return { allowed: true, arm: 'session' };
+    const verdict = await passesOwnerScope(req, { ...entry, tenantId });
+    if (verdict.ok) return { allowed: true, arm: 'session' };
+    const refusal: ScopeRefusal = { reason: verdict.reason, ...(entry.scopedBy ? { scopedBy: entry.scopedBy } : {}) };
+    if (scope === 'report') {
+      // Logged only when the read would actually be refused: public would not admit.
+      return (await hasPublicGrant(token, tenantId)) ? { allowed: true, arm: 'session' } : { allowed: true, arm: 'session', scopeWouldDeny: refusal };
+    }
+    // enforce: the session arm fails; public may still admit below.
+  }
+  if (await hasPublicGrant(token, tenantId)) return { allowed: true, arm: 'public' };
+  return { allowed: false, arm: null };
+}
+
+// ── ADR 1211 D2 — the owner scope on the session arm ─────────────────────────
+
+/** The byte-row fields the owner-scope check reads (`MediaAssetEntry`'s ADR 1211 stamp). */
+export interface AssetOwnerFields { tenantId: string; orgId?: string; ownerSubject?: MediaOwnerSubject; scopedBy?: MediaScopedBy }
+export interface ScopeRefusal { reason: 'org' | 'subject'; scopedBy?: MediaScopedBy }
+
+/** Run `fn`, retrying once on a throw; a second throw logs and yields `undefined`. */
+async function retryOnce<T>(tenantId: string, step: 'org' | 'subject', fn: () => Promise<T>): Promise<{ value: T } | undefined> {
+  try { return { value: await fn() }; } catch {
+    try { return { value: await fn() }; } catch (err) {
+      log.error('asset_scope_lookup_failed', { tenantId, step, error: err instanceof Error ? err.message : String(err) });
+      return undefined;
+    }
+  }
+}
+
+/**
+ * ADR 1211 D2 rule 3 / ADR 1122 P1c — may the caller read org `orgId` of `tenantId`?
+ * `workspace:read` in the org, or `host:members:manage` on the root of a
+ * membership-rooted workspace (the #5930 org-list exit). The ONE copy of that rule:
+ * `passesOrgFloor` and `passesOwnerScope` both call it, so they cannot drift. The
+ * root itself (`orgId === tenantId`) is the tenant floor, already passed.
+ */
+export async function callerReadsOrg(req: Request, tenantId: string, orgId: string): Promise<boolean> {
+  if (orgId === tenantId) return true;
   const subject = callerSubject(req);
   if (!subject) return false;
   if (isMembershipRootedWorkspace(tenantId) && (await resolveTenantLevelScopes(tenantId, subject)).scopes.includes('host:members:manage')) return true;
   return (await resolveEffectiveAccess(tenantId, { subject, orgId })).scopes.includes('workspace:read');
 }
 
-/** Decide one read of `token`, owned by `tenantId`. Never throws for a refusal; a
- *  store error propagates (an unreadable member store is not "you may not"). */
-export async function decideAssetRead(req: Request, token: string, tenantId: string): Promise<AssetAccessDecision> {
-  // D2.3 / P2 — a valid signature for exactly this token admits, with no session and no
-  // store read. A bad one is ignored here, never an error: the other arms still decide.
-  const remaining = assetSignatureRemaining(token, req.query[ASSET_SIGNATURE_PARAM]);
-  if (remaining !== null) return { allowed: true, arm: 'signed', remaining };
-  if (isOperatorFor(req, tenantId)) return { allowed: true, arm: 'operator' };
-  if (await presentInTenant(req, tenantId) && (await passesOrgFloor(req, tenantId, token))) return { allowed: true, arm: 'session' };
-  if (await hasPublicGrant(token, tenantId)) return { allowed: true, arm: 'public' };
-  return { allowed: false, arm: null };
+let warnedNoResolver = false;
+
+/**
+ * ADR 1211 D2 — the owner-scope condition of the session arm, evaluated after
+ * `presentInTenant` and `passesOrgFloor`, on the byte row's own `tenantId` (never
+ * the request's):
+ *  1. a personal tenant passes (one principal);
+ *  2. a row with no `orgId` passes: an unscoped pre-ADR row (counted, D7) or a
+ *     `system:` row;
+ *  3. org: `callerReadsOrg(tenantId, orgId)`;
+ *  4. project: `resolveSubjectAccess` + `levelSatisfies(…, 'read')`, the pair
+ *     `canReadDocument` makes. A project the private-project cache says is NOT
+ *     private was decided by rule 3, so the resolver is skipped. A `null` answer
+ *     (no resolver) FAILS CLOSED, unlike Documents: for an asset the kind is
+ *     always `project`, so `null` can only mean the resolver is missing;
+ *  5. a lookup that throws is retried once, then fails closed
+ *     (`asset_scope_lookup_failed`).
+ */
+export async function passesOwnerScope(req: Request, entry: AssetOwnerFields): Promise<{ ok: true } | { ok: false; reason: 'org' | 'subject' }> {
+  const { tenantId } = entry;
+  if (isPersonalTenantId(tenantId)) return { ok: true };
+  if (!entry.orgId) {
+    if (!entry.scopedBy) countUnscopedRead(tenantId);
+    return { ok: true };
+  }
+  const orgOk = await retryOnce(tenantId, 'org', () => callerReadsOrg(req, tenantId, entry.orgId!));
+  if (!orgOk?.value) return { ok: false, reason: 'org' };
+  const project = entry.ownerSubject;
+  if (!project) return { ok: true };
+  const readsProject = assetProjectReader(tenantId, callerSubject(req));
+  const verdict = await retryOnce(tenantId, 'subject', () => readsProject(project.id));
+  return verdict?.value ? { ok: true } : { ok: false, reason: 'subject' };
 }
+
+/**
+ * ADR 1211 D2 rule 4 / D5.1 — may `subject` read assets owned by a project of
+ * `tenantId`? The ONE copy of the asset project rule, shared by the serve route
+ * and the library's read filters (P1), so the two cannot disagree about a row:
+ *  - a project the private-project cache says is NOT private: yes (the org rule,
+ *    checked by the caller, decided);
+ *  - otherwise `resolveSubjectAccess` + `levelSatisfies(…, 'read')`, the pair
+ *    `canReadDocument` makes; a `null` (no `project` resolver) is a NO, logged
+ *    once per process (`asset_scope_no_resolver`).
+ * The private set and each project's answer are memoised for the reader's life
+ * (one request). A lookup error propagates; the caller decides how to fail.
+ */
+export function assetProjectReader(tenantId: string, subject: string | undefined): (projectId: string) => Promise<boolean> {
+  let privates: Promise<ReadonlySet<string> | null> | undefined;
+  const answers = new Map<string, Promise<boolean>>();
+  return (projectId) => {
+    let p = answers.get(projectId);
+    if (!p) {
+      p = (async () => {
+        privates ??= privateProjectIds(tenantId).catch(() => null);
+        const ids = await privates;
+        if (ids !== null && !ids.has(projectId)) return true;
+        const level = await resolveSubjectAccess(tenantId, { kind: 'project', id: projectId }, subject);
+        if (level === null) {
+          if (!warnedNoResolver) { warnedNoResolver = true; log.error('asset_scope_no_resolver', { tenantId, note: 'no `project` subject-access resolver is registered; project-owned asset reads are refused (ADR 1211 D2)' }); }
+          return false;
+        }
+        return levelSatisfies(level, 'read');
+      })();
+      // A failure is not memoised: the retry must ask again.
+      p.catch(() => { if (answers.get(projectId) === p) answers.delete(projectId); });
+      answers.set(projectId, p);
+    }
+    return p;
+  };
+}
+
+// ── ADR 1211 D7 — unscoped reads, counted per instance and per tenant ────────
+
+const UNSCOPED_FLUSH_MS = 10 * 60 * 1000;
+const unscoped = new Map<string, { reads: number; lastFlushMs: number }>();
+
+/** A session read of an unscoped row in a membership-rooted workspace. Flushed as
+ *  `asset_access_scope_unscoped {tenantId, reads}` at most once per tenant per 10
+ *  minutes (the first read of a window flushes at once). */
+function countUnscopedRead(tenantId: string): void {
+  if (!isMembershipRootedWorkspace(tenantId)) return;
+  const now = Date.now();
+  const cur = unscoped.get(tenantId) ?? { reads: 0, lastFlushMs: 0 };
+  cur.reads += 1;
+  if (now - cur.lastFlushMs >= UNSCOPED_FLUSH_MS) {
+    log.info('asset_access_scope_unscoped', { tenantId, reads: cur.reads });
+    cur.reads = 0;
+    cur.lastFlushMs = now;
+  }
+  unscoped.set(tenantId, cur);
+  if (unscoped.size > 10_000) unscoped.delete(unscoped.keys().next().value as string); // bounded
+}
+
+/** Test seam: the reads counted since the last flush, per tenant. */
+export function unscopedReadsPending(tenantId: string): number { return unscoped.get(tenantId)?.reads ?? 0; }
+/** Test seam: forget the counters so the next read flushes at once. */
+export function resetUnscopedReadCounters(): void { unscoped.clear(); }
 
 /** Where a refused read came from, for the report log: the referring origin and the
  *  fetch destination. Never the token, the path or a query. */

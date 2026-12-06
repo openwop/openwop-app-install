@@ -26,7 +26,8 @@ import type { BackendFeature } from '../types.js';
 import { STRATEGY_TOGGLE_ID } from './types.js';
 import { registerStrategyRoutes } from './routes.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
-import { eraseSubjectStrategy } from './strategyService.js';
+import { eraseSubjectStrategy, exportSubjectStrategy } from './strategyService.js';
+import { registerSubjectExporter } from '../../host/subjectExport.js';
 import { buildStrategySurface } from './surface.js';
 import { registerStrategyAgentTools } from './agentTools.js';
 import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
@@ -46,6 +47,7 @@ export const strategyFeature: BackendFeature = {
     // R2 STR2-M7 — GDPR subject erasure. Registered unconditionally: an erasure must not
     // depend on a feature toggle being on today.
     registerSubjectEraser(eraseSubjectStrategy);
+    registerSubjectExporter(exportSubjectStrategy, { mirrors: ['eraseSubjectStrategy'] });
   },
   surface: { id: 'strategy', build: buildStrategySurface },
   toggleDefault: {

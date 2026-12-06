@@ -17,9 +17,16 @@
  * row names (the same seam the pack archive uses, ADR 1014 Q3).
  */
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { registerSubjectEraser, type SubjectEraseReport } from './subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 import { ERASED, subjectKeyForms } from './subjectErasureRedaction.js';
 import type { UserAgentRecord } from '../types.js';
+import { createLogger } from '../observability/logger.js';
+import { registerDefaultWindowSweep } from './retentionPurger.js';
+import { getRetentionHold } from './retentionHold.js';
+
+const log = createLogger('host.userAgentRevisions');
 
 export const REVISION_KEEP_NEWEST = 10;
 
@@ -32,9 +39,15 @@ interface HeadRow { tenantId: string; agentId: string; revision: number; content
 const revisions = new DurableCollection<RevisionRow>(
   'user-agent-revisions', (r) => `${r.tenantId}::${r.agentId}::${r.revision}`, undefined, (r) => r.tenantId,
 );
+declareCollection('user-agent-revisions', { // ADR 1169 P2
+  owner: 'host', description: 'One revision of a user-authored agent: the full agent record (persona, prompt, tools), its content key and who authored it', tenantKey: 'indexed', pii: ['record', 'authoredBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the newest ten and every revision a deployment names are kept; deleted with the agent' }, references: [{ field: 'agentId', target: 'sql:user_agents', onDelete: 'cascade' }],
+});
 const heads = new DurableCollection<HeadRow>(
   'user-agent-revision-heads', (h) => `${h.tenantId}::${h.agentId}`, undefined, (h) => h.tenantId,
 );
+declareCollection('user-agent-revision-heads', { // ADR 1169 P2
+  owner: 'host', description: 'The current revision number and content key of one user-authored agent', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per agent, deleted with the agent' }, references: [{ field: 'agentId', target: 'sql:user_agents', onDelete: 'cascade' }],
+});
 
 type PinnedRevisions = (tenant: string, agentId: string) => Promise<ReadonlySet<string>>;
 let pinned: PinnedRevisions | undefined;
@@ -171,11 +184,91 @@ export function setUserAgentDeletedHook(fn: DeletedHook | undefined): void {
   deletedHook = fn;
 }
 
-/** ADR 1014 P5 — a deleted user agent leaves nothing runnable behind. */
-export async function onUserAgentDeleted(tenant: string, agentId: string): Promise<void> {
+/**
+ * RI-13 review — the agent-deleted cascade is DURABLE. A user agent's id is
+ * derived from its persona, so a re-created agent reuses it, and anything the
+ * cascade left behind (an open approval, a deployment row, a policy) would be
+ * inherited by the new agent. A failed run is recorded here and retried by the
+ * default-window sweep (the ADR 1161 `onOrgDeleted` ledger shape), and the
+ * create route runs the cascade again before it reuses an id
+ * ({@link prepareUserAgentIdForCreate}), so a re-created agent never starts on
+ * the old agent's rows. Ids only.
+ */
+interface UserAgentDeletedRetry { key: string; tenantId: string; agentId: string; attempts: number; firstFailedAt: string; lastFailedAt: string; gaveUp?: true }
+const deletedRetries = new DurableCollection<UserAgentDeletedRetry>(
+  'user-agent-deleted-retry', (r) => r.key, undefined, (r) => r.tenantId,
+);
+declareCollection('user-agent-deleted-retry', { // ADR 1169 P2
+  owner: 'host', description: 'One failed user-agent deleted cascade awaiting retry: tenant, agent id, attempt count and failure times', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'deleted when the cascade succeeds or the id is re-created; a row that gave up after 10 attempts is kept as the record' }, references: [{ field: 'agentId', target: 'sql:user_agents', onDelete: 'keep' }],
+});
+export const USER_AGENT_DELETED_MAX_ATTEMPTS = 10;
+const deletedRetryKey = (tenant: string, agentId: string): string => `${tenant}::${agentId}`;
+
+async function runDeletedCascade(tenant: string, agentId: string): Promise<void> {
   await purgeUserAgentRevisions(tenant, agentId);
   if (deletedHook) await deletedHook(tenant, agentId);
 }
+
+async function recordDeletedFailure(tenant: string, agentId: string, err: unknown, prior: UserAgentDeletedRetry | null): Promise<void> {
+  const now = new Date().toISOString();
+  const attempts = (prior?.attempts ?? 0) + 1;
+  const gaveUp = attempts >= USER_AGENT_DELETED_MAX_ATTEMPTS;
+  log.error('user_agent_deleted_cascade_failed', { tenantId: tenant, agentId, attempts, gaveUp, error: err instanceof Error ? err.message : String(err) });
+  await deletedRetries.put({
+    key: deletedRetryKey(tenant, agentId), tenantId: tenant, agentId, attempts,
+    firstFailedAt: prior?.firstFailedAt ?? now, lastFailedAt: now, ...(gaveUp ? { gaveUp: true as const } : {}),
+  }).catch((e: unknown) => log.error('user_agent_deleted_retry_record_failed', { tenantId: tenant, agentId, error: e instanceof Error ? e.message : String(e) }));
+}
+
+/** ADR 1014 P5 — a deleted user agent leaves nothing runnable behind. A failure is
+ *  recorded for retry, then rethrown so the caller can log it. */
+export async function onUserAgentDeleted(tenant: string, agentId: string): Promise<void> {
+  try {
+    await runDeletedCascade(tenant, agentId);
+  } catch (err) {
+    await recordDeletedFailure(tenant, agentId, err, await deletedRetries.get(deletedRetryKey(tenant, agentId)).catch(() => null));
+    throw err;
+  }
+}
+
+/** The default-window sweep: re-run each failed cascade until it succeeds or
+ *  reaches {@link USER_AGENT_DELETED_MAX_ATTEMPTS}. Skips tenants under legal hold
+ *  (ADR 0951 D3), as the org-deleted retry does. */
+export async function retryFailedUserAgentDeletedCascades(): Promise<{ deleted: number; failed: number }> {
+  let deleted = 0; let failed = 0;
+  for (const r of await deletedRetries.list()) {
+    if (r.gaveUp) continue;
+    if (await getRetentionHold(r.tenantId)) continue;
+    try {
+      await runDeletedCascade(r.tenantId, r.agentId);
+      await deletedRetries.compareAndDelete(r).catch(() => false);
+      deleted++;
+    } catch (err) {
+      await recordDeletedFailure(r.tenantId, r.agentId, err, r);
+      failed++;
+    }
+  }
+  return { deleted, failed };
+}
+registerDefaultWindowSweep({ feature: 'user-agent-deleted-retry', sweep: () => retryFailedUserAgentDeletedCascades() });
+
+/**
+ * Before the create route writes a NEW user agent under `agentId`, run the
+ * deleted cascade for that id (idempotent: nothing to do for a never-used id).
+ * It removes whatever a failed cascade left behind, and any row a concurrent
+ * approval commit wrote after the delete's cascade ran (the run is closed with a
+ * plain `updateRun`; storage has no compare-and-swap on runs). Throws when it
+ * cannot complete, so the create fails closed rather than inherit the old rows.
+ * A pending retry row for the id is cleared on success, including a given-up one.
+ */
+export async function prepareUserAgentIdForCreate(tenant: string, agentId: string): Promise<void> {
+  await runDeletedCascade(tenant, agentId);
+  const pending = await deletedRetries.get(deletedRetryKey(tenant, agentId));
+  if (pending) await deletedRetries.compareAndDelete(pending);
+}
+
+/** Test-only: the pending and given-up retry rows. */
+export async function __listUserAgentDeletedRetriesForTests(): Promise<UserAgentDeletedRetry[]> { return deletedRetries.list(); }
 
 /** ADR 1014 P5 — a deleted agent's revisions go with it (its prompts are tenant IP). */
 export async function purgeUserAgentRevisions(tenant: string, agentId: string): Promise<void> {
@@ -238,6 +331,36 @@ async function servingRevisions(tenant: string, agentId: string): Promise<Readon
 /** ADR 0464 — called from `registerHostSubjectErasers()` (one explicit boot list). */
 export function registerUserAgentRevisionErasure(): void {
   registerSubjectEraser(eraseSubjectUserAgentRevisions);
+  registerSubjectExporter(exportSubjectUserAgentRevisions, { mirrors: ['eraseSubjectUserAgentRevisions'] }); // ADR 1170 P2
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectUserAgentRevisions`,
+ * matched the SAME way (this tenant's indexed rows, `subjectKeyForms` on
+ * `authoredBy`):
+ *  - `userAgentRevisionsAuthored`: each agent revision the person's edit
+ *    produced, with the content they wrote (persona, label, description, model
+ *    class, system prompt, tools, memory shape, confidence threshold). The eraser
+ *    deletes such a revision unless a deployment still serves it, and then only
+ *    removes the author, so the export returns the content in both cases.
+ * Read only.
+ */
+export async function exportSubjectUserAgentRevisions(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const out = (await revisions.listForTenantIndexed(tenantId))
+    .filter((r) => r.tenantId === tenantId && !!r.authoredBy && forms.has(r.authoredBy))
+    .sort((a, b) => a.agentId.localeCompare(b.agentId) || a.revision - b.revision)
+    .map((r) => ({
+      agentId: r.agentId, revision: r.revision, authoredBy: r.authoredBy, createdAt: r.createdAt,
+      content: {
+        persona: r.record.persona, ...(r.record.label !== undefined ? { label: r.record.label } : {}),
+        ...(r.record.description !== undefined ? { description: r.record.description } : {}),
+        modelClass: r.record.modelClass, systemPrompt: r.record.systemPrompt, toolAllowlist: r.record.toolAllowlist,
+        memoryShape: r.record.memoryShape, ...(r.record.confidenceThreshold !== undefined ? { confidenceThreshold: r.record.confidenceThreshold } : {}),
+      },
+    }));
+  return out.length ? { userAgentRevisionsAuthored: out } : {};
 }
 
 async function pruneRevisions(tenant: string, agentId: string, newest: number): Promise<void> {

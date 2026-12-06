@@ -9,6 +9,7 @@
  * One small row per (tenant, client org). Only an org admin may change it.
  */
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { casRewrite } from './creativeBriefsService.js';
 
@@ -27,6 +28,9 @@ const settings = new DurableCollection<GroundingSettings>(
   undefined,
   (s) => s.tenantId,
 );
+declareCollection('creative-briefs:grounding-settings', { // ADR 1169 P2
+  owner: 'creative-briefs', description: 'Whether one client org has opted in to product-grounded edit mode, with who last changed it', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per client org, kept until changed' },
+});
 
 export async function getGroundingSettings(tenantId: string, orgId: string): Promise<{ editModeEnabled: boolean }> {
   const s = await settings.get(`${tenantId}::${orgId}`);
@@ -55,4 +59,10 @@ export async function assertEditModeEnabled(tenantId: string, orgId: string): Pr
   if (!s.editModeEnabled) {
     throw new OpenwopError('edit_mode_not_enabled', 'Edit mode is off for this client. An admin of the client can turn it on; composite product shots work without it.', 403, { orgId });
   }
+}
+
+/** ADR 1170 P2 — the read twin of `tombstoneGroundingActors`: the tenant's
+ *  grounding settings, over the same prefix and tenant check. Read only. */
+export async function listGroundingSettingsForSubjectExport(tenantId: string): Promise<GroundingSettings[]> {
+  return (await settings.listByPrefix(`${tenantId}::`)).filter((s) => s.tenantId === tenantId);
 }

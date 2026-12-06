@@ -47,8 +47,10 @@
  * an employer under their name without them having seen it.
  */
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { declarePiiFields } from '../../../host/dataClassification.js';
 import { registerSubjectEraser } from '../../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../../host/subjectExport.js';
 import { registerRetentionPurger, purgeRowsByAge } from '../../../host/retentionPurger.js';
 import { subjectKeyForms } from '../../../host/subjectErasureRedaction.js';
 import { resolveQuestionKey, specialCategoryKeyFor, type KeyMatch } from './questionKey.js';
@@ -80,6 +82,9 @@ const answers = new DurableCollection<Answer>(
   undefined,
   (a) => a.tenantId,
 );
+declareCollection('job-search:answer', { // ADR 1169 P2
+  owner: 'job-search', description: 'One answer a person gave or confirmed to an application form question: question text, value, source, confirmation time and use count', tenantKey: 'indexed', pii: ['subjectId', 'questionText', 'value'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it since the answer was last used or confirmed' },
+});
 
 /**
  * JS-DATA-1 — the ONE direct-row write path. The collection itself is
@@ -268,6 +273,25 @@ export async function eraseSubjectAnswers(tenantId: string, subjectKey: string):
 }
 
 registerSubjectEraser(eraseSubjectAnswers);
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectAnswers`, matched the
+ * SAME way (this tenant's prefix, `subjectId` in `subjectKeyForms`).
+ *  - `jobSearchAnswers`: each saved answer: question key and text, the value,
+ *    where it came from, when it was confirmed, how often it was used. Read only.
+ */
+export async function exportSubjectAnswers(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const out = (await answers.listByPrefix(`${tenantId}:`))
+    .filter((a) => a.tenantId === tenantId && forms.has(a.subjectId))
+    .map((a) => ({
+      subjectId: a.subjectId, questionKey: a.questionKey, questionText: a.questionText, value: a.value, source: a.source,
+      ...(a.confirmedAt ? { confirmedAt: a.confirmedAt } : {}), usageCount: a.usageCount, updatedAt: a.updatedAt,
+    }));
+  return out.length ? { jobSearchAnswers: out } : {};
+}
+registerSubjectExporter(exportSubjectAnswers, { mirrors: ['eraseSubjectAnswers'] });
 
 // Retention: an answer nobody has used or re-affirmed in a long time is stale
 // personal data being kept for no reason. The shared helper ages rows out by

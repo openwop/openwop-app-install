@@ -27,7 +27,7 @@
 import type { Attributes } from '@opentelemetry/api';
 import { addCount, recordValue, setGauge } from './metrics.js';
 import type { EffectKind } from '../host/runEffectContext.js';
-import type { IdempotentClaim, IdempotentEndpoint } from '../host/idempotentResponse.js';
+import { ledgerInsertNamespace, type IdempotentClaim, type IdempotentEndpoint } from '../host/idempotentResponse.js';
 import type { CompensationShape, CompensationState } from '../host/compensationLedger.js';
 import type { RunTerminalStatus } from '../executor/runLifecycle.js';
 import type { InterruptRecord, RunRecord } from '../types.js';
@@ -221,7 +221,9 @@ export function recordErrorCacheStamped(route: string, status: number, prior: 'n
 }
 
 /** What the ADR 0341 fast path found in the source run for a side-effecting node. */
-export type ReplayServedOutcome = 'recorded-success' | 'recorded-failure' | 'source-missing';
+/** `admission-refused` (ADR 1151 correction): a feature's pre-serve replay
+ *  admission refused, so nothing was served and the node failed closed. */
+export type ReplayServedOutcome = 'recorded-success' | 'recorded-failure' | 'source-missing' | 'admission-refused';
 
 export function recordReplayServed(outcome: ReplayServedOutcome): void {
   addCount('openwop.replay.node.served', 1, { outcome });
@@ -301,8 +303,14 @@ export function idempotencyOutcomeOf(claim: IdempotentClaim): IdempotencyOutcome
   return claim.reclaimed ? 'reclaimed' : 'claimed';
 }
 
+/**
+ * ADR 1194 I1 — callers pass the CANONICAL endpoint; the label is the namespace
+ * a new row is inserted under (`ledgerInsertNamespace`). In I1 that is still the
+ * persisted `/v1` spelling, so the label's values do not change in I1; they move
+ * to the canonical ids at I2, when the insert namespace does.
+ */
 export function recordIdempotencyClaim(endpoint: IdempotentEndpoint, outcome: IdempotencyOutcome): void {
-  addCount('openwop.idempotency.claim', 1, { endpoint, outcome });
+  addCount('openwop.idempotency.claim', 1, { endpoint: ledgerInsertNamespace(endpoint), outcome });
 }
 
 /* ── interrupts ───────────────────────────────────────────────────────────── */

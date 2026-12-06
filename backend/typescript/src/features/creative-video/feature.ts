@@ -15,7 +15,8 @@ import { registerCreativeVideoRoutes } from './routes.js';
 import { buildCreativeVideoSurface, CREATIVE_VIDEO_SURFACE_POLICY } from './surface.js';
 import { registerVideoMediaCascade } from './videoService.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
-import { eraseCreativeVideoSubject } from './erasure.js';
+import { registerSubjectExporter } from '../../host/subjectExport.js';
+import { eraseCreativeVideoSubject, exportCreativeVideoSubject } from './erasure.js';
 
 export const creativeVideoFeature: BackendFeature = {
   id: 'creative-video',
@@ -25,6 +26,7 @@ export const creativeVideoFeature: BackendFeature = {
     // reference), registered whatever the toggle says: an erasure must never
     // depend on a feature being on today (ADR 0590).
     registerSubjectEraser(eraseCreativeVideoSubject);
+    registerSubjectExporter(exportCreativeVideoSubject, { mirrors: ['eraseCreativeVideoSubject'] });
     registerCreativeVideoRoutes(deps);
   },
   surface: { id: 'creative-video', build: buildCreativeVideoSurface, orgPolicy: CREATIVE_VIDEO_SURFACE_POLICY },

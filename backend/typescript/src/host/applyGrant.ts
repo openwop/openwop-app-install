@@ -21,8 +21,10 @@
  */
 import { randomUUID } from 'node:crypto';
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { OpenwopError } from '../types.js';
 import { registerSubjectEraser } from './subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 import { appendAudit } from './auditChainService.js';
 import { subjectKeyForms } from './subjectErasureRedaction.js';
 
@@ -81,6 +83,9 @@ export const applyGrants = new DurableCollection<ApplyGrant>(
   undefined,
   (g) => g.tenantId,
 );
+declareCollection('job-search:apply-grant', { // ADR 1169 P2
+  owner: 'host', description: 'A grant letting the auto-apply agent submit applications for one person: who granted it, the campaign, submit and prepare ceilings, pace, tiers, origins, resume policy, expiry and revocation', tenantKey: 'indexed', pii: ['subjectId', 'grantedBy', 'campaignId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept as the authority record after it expires or is revoked; deleted when the subject or the grantor is erased' },
+});
 
 /** Deterministic submission claims — `(subjectId, canonicalListingId)`. CAS-claimed
  *  BEFORE the send, so a duplicate application is refused at the store rather than
@@ -100,6 +105,9 @@ export const submissionClaims = new DurableCollection<SubmissionClaim>(
   undefined,
   (c) => c.tenantId,
 );
+declareCollection('job-search:submission-claim', { // ADR 1169 P2
+  owner: 'host', description: 'A claim that one person applied to one listing under a grant, taken before the send so a duplicate application is refused', tenantKey: 'indexed', pii: ['claimKey', 'subjectId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept to refuse duplicates; released when a send fails and deleted when the subject is erased' },
+});
 
 export interface CreateApplyGrantInput {
   tenantId: string;
@@ -534,6 +542,39 @@ export async function eraseSubjectApplyGrants(tenantId: string, subjectKey: stri
  * clean erasure. Meanwhile the ADR 0464 coverage ledger claimed the two stores
  * it owns were covered BY it.
  */
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectApplyGrants`, matched the
+ * SAME way (this tenant's rows, `subjectKeyForms` on `subjectId` and `grantedBy`):
+ *  - `applyGrants`: each auto-apply grant over the person's applications, or that
+ *    they granted; the other side is `other-participant` when it is someone else.
+ *  - `applicationClaims`: each listing they applied to under a grant.
+ * Read only.
+ */
+export async function exportSubjectApplyGrants(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const grants = (await applyGrants.listByPrefix(`${tenantId}:`))
+    .filter((g) => g.tenantId === tenantId && (forms.has(g.subjectId) || forms.has(g.grantedBy)))
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.grantId.localeCompare(b.grantId))
+    .map((g) => {
+      // A grant the person only authorised is over someone else's job search: its
+      // campaign id is that applicant's (a declared PII field), so it stays out.
+      const { campaignId, ...rest } = g;
+      const theirs = forms.has(g.subjectId);
+      return {
+        ...rest, ...(theirs ? { campaignId } : {}), tiers: [...g.tiers], origins: [...g.origins],
+        subjectId: theirs ? g.subjectId : 'other-participant',
+        grantedBy: forms.has(g.grantedBy) ? g.grantedBy : 'other-participant',
+      };
+    });
+  const claims = (await submissionClaims.listByPrefix(`${tenantId}:`))
+    .filter((c) => c.tenantId === tenantId && forms.has(c.subjectId))
+    .sort((a, b) => a.claimedAt.localeCompare(b.claimedAt) || a.claimKey.localeCompare(b.claimKey))
+    .map((c) => ({ listingId: c.listingId, grantId: c.grantId, subjectId: c.subjectId, claimedAt: c.claimedAt }));
+  return { ...(grants.length ? { applyGrants: grants } : {}), ...(claims.length ? { applicationClaims: claims } : {}) };
+}
+
 export function registerApplyGrantErasure(): void {
   registerSubjectEraser(eraseSubjectApplyGrants);
+  registerSubjectExporter(exportSubjectApplyGrants, { mirrors: ['eraseSubjectApplyGrants'] }); // ADR 1170 P2
 }

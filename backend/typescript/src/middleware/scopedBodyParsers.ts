@@ -31,6 +31,12 @@ export function mountScopedBodyParsers(app: Express): void {
   app.use('/host/openwop-app/collab/grants', (req, res, next) =>
     req.method === 'POST' && /^\/[^/]+\/intakes$/.test(req.path) ? intakeJson(req, res, next) : next(),
   );
+  // ADR 1197 P2 — one chat attachment per request: ≤ 10 MiB as base64 is ~13.4 MiB
+  // of JSON. Scoped to the one upload path.
+  const attachmentJson = express.json({ limit: '15mb' });
+  app.use('/host/openwop-app/collab/grants', (req, res, next) =>
+    req.method === 'POST' && /^\/[^/]+\/attachments$/.test(req.path) ? attachmentJson(req, res, next) : next(),
+  );
   // ADR 0334 4b-3 — DOCX import carries a base64 .docx (~10mb cap enforced in the
   // route); the default 1mb parser would reject it. Scoped to document-editor so
   // the larger limit doesn't widen every route.

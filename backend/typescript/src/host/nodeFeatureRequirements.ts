@@ -47,8 +47,14 @@ export const NODE_FEATURE_REQUIREMENTS: Readonly<Record<string, NodeFeatureEntry
   'feature.campaign-channels.nodes.publish-ad-variants': { optional: ['documents', 'campaign-brief'] },
   'feature.campaign-channels.nodes.publish-creative-briefs': { required: ['documents'], optional: ['campaign-brief'] },
   'feature.campaign-channels.nodes.publish-social-posts': { required: ['documents'], optional: ['campaign-brief'] },
+  'feature.campaign-channels.nodes.record-outcome': { optional: ['campaign-orchestration'] },
   // attachAssets is best-effort.
   'feature.campaign-channels.nodes.render-concepts': { required: ['media'], optional: ['campaign-orchestration'] },
+
+  // ── feature.campaign-autopilot.nodes launch run (ADR 1154 D8): each skips cleanly
+  // (`skipped: true, reason: feature_disabled`) when its surface is absent.
+  'feature.campaign-autopilot.nodes.launch-pages': { optional: ['cms'] },
+  'feature.campaign-autopilot.nodes.launch-emails': { optional: ['email'] },
 
   // ── pack-wide, required-ness not yet reviewed per node: optional, never refuses.
   'feature.agent-knowledge.nodes.*': { optional: ['agentKnowledge'] },

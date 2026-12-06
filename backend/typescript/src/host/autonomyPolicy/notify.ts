@@ -18,6 +18,7 @@
  */
 import { createHash } from 'node:crypto';
 import { DurableCollection, hostExtStorage } from '../hostExtPersistence.js';
+import { declareCollection } from '../dataCatalog.js';
 import { getNotificationEmitter } from '../../notifications/emitter.js';
 import { resolveNotificationRecipients } from '../approverResolution.js';
 import { currentEffectContext } from '../runEffectContext.js';
@@ -47,6 +48,9 @@ interface DigestItem {
 }
 
 const digestItems = new DurableCollection<DigestItem>('autonomy:digest-item', (i) => i.key, undefined, (i) => i.tenantId);
+declareCollection('autonomy:digest-item', { // ADR 1169 P2
+  owner: 'host', description: 'One queued line of a daily campaign autonomy digest: the day, the recipient user, the action class, a summary and the campaign', tenantKey: 'indexed', pii: ['recipientUserId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'deleted when the daily digest delivers it, the day after it was queued; no age limit if the digest does not run' },
+});
 
 export async function emitAutonomyNotice(args: {
   tenantId: string; orgId?: string; notify: NotifySpec; actionClass: ActionClass; summary: string; campaignId?: string; runId?: string;
@@ -148,6 +152,15 @@ export async function ensureDigestJob(tenantId: string): Promise<void> {
 }
 
 /** Subject erasure: a person's queued digest items are theirs; they are deleted. */
+/** ADR 1170 P2 — the read half of `eraseDigestItemsFor`: the digest notices
+ *  queued for a recipient who is one of the forms. */
+export async function digestItemsFor(tenantId: string, forms: ReadonlySet<string>): Promise<Array<{ day: string; recipientUserId: string; actionClass: ActionClass; summary: string; campaignId?: string; createdAt: string }>> {
+  return (await digestItems.listForTenantIndexed(tenantId))
+    .filter((i) => i.tenantId === tenantId && forms.has(i.recipientUserId))
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.key.localeCompare(b.key))
+    .map((i) => ({ day: i.day, recipientUserId: i.recipientUserId, actionClass: i.actionClass, summary: i.summary, ...(i.campaignId !== undefined ? { campaignId: i.campaignId } : {}), createdAt: i.createdAt }));
+}
+
 export async function eraseDigestItemsFor(tenantId: string, forms: ReadonlySet<string>): Promise<number> {
   let n = 0;
   for (const item of await digestItems.listForTenantIndexed(tenantId)) {

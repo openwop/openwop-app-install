@@ -10,6 +10,8 @@
 
 import { schedulePublicAssetResync } from '../../host/assetGrants.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
+import { declarePiiFields } from '../../host/dataClassification.js';
 import { OpenwopError } from '../../types.js';
 import { contentUrl, optionalCleanContent, escapeXml } from '../../host/boundedStrings.js';
 import { getOrg } from '../../host/accessControlService.js';
@@ -33,6 +35,10 @@ import { TtlLruCache, publicListTtlMs } from './publicReadCache.js';
 import { vendorPublicBase } from '../featureRoute.js';
 import { stripHeadingEmphasis } from './headingEmphasis.js';
 import { protocolVersions } from '../../middleware/protocolVersion.js';
+import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
+import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
+import { reattributeSubjectActors, exportRowsNamingSubject } from '../../host/subjectActorReattribution.js';
 
 const log = createLogger('features.publishing');
 
@@ -66,6 +72,22 @@ export interface PageSeo {
 }
 
 const seoStore = new DurableCollection<PageSeo>('publishing:seo', (s) => `${s.tenantId}:${s.orgId}:${s.pageId}`);
+declareCollection('publishing:seo', { // ADR 1169 P2
+  owner: 'publishing', description: 'The SEO settings of one CMS page: meta and Open Graph title and description, Open Graph image serve token, canonical URL, noindex and the last editing user', tenantKey: 'id-prefix', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until its page is deleted (the cms page-lifecycle seam deletes it)' },
+  references: [{ field: 'pageId', target: 'cms:page', onDelete: 'cascade' }, { field: 'ogImageToken', target: 'media:asset', onDelete: 'keep' }],
+});
+// Census wave G — `updatedBy` is the member who last saved the page's SEO; erasePublishingSeoSubject re-attributes it.
+declarePiiFields('publishing:seo', ['updatedBy'], { maskGloballyByFieldName: false });
+
+/**
+ * RI-13 — a deleted page's SEO row goes with it. It carries `orgId`, so a row
+ * left behind kept `deleteOrg` refusing the org for good once any page that had
+ * SEO settings was deleted, and nothing could reach it (every read goes through
+ * the page). Fired from the cms page-lifecycle seam's `deleted` event. Idempotent.
+ */
+export async function deleteSeoForPage(tenantId: string, orgId: string, pageId: string): Promise<boolean> {
+  return seoStore.delete(`${tenantId}:${orgId}:${pageId}`);
+}
 
 // ─── authed SEO CRUD (composes cmsService for the page-ownership check) ───────
 
@@ -831,3 +853,27 @@ async function validateOgImageToken(raw: unknown, tenantId: string): Promise<str
 function defined<K extends string, V>(key: K, value: V | undefined): Record<K, V> | Record<string, never> {
   return value === undefined ? {} : ({ [key]: value } as Record<K, V>);
 }
+
+// ── CAT-11 (ADR 1169/1170) — subject erasure and access export ──────────────
+// A page's SEO settings are published site configuration: erasure
+// RE-ATTRIBUTES `updatedBy` to `ERASED_USER_REF` and keeps the row.
+const SEO_ACTOR_FIELDS = ['updatedBy'] as const;
+const seoIdOf = (s: PageSeo): string => `${s.tenantId}:${s.orgId}:${s.pageId}`;
+
+export async function erasePublishingSeoSubject(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
+  if (!tenantId || !subjectKey) return { rowsTouched: 0 };
+  const rows = (await seoStore.listByPrefix(`${tenantId}:`)).filter((s) => s.tenantId === tenantId);
+  return { rowsTouched: await reattributeSubjectActors(seoStore, seoIdOf, rows, SEO_ACTOR_FIELDS, subjectKeyForms(subjectKey).forms, 'publishing:seo') };
+}
+registerSubjectEraser(erasePublishingSeoSubject);
+
+/** ADR 1170 — the mirror of `erasePublishingSeoSubject`: the pages whose SEO
+ *  settings the person last saved (org, page, when). Read only. */
+export async function exportPublishingSeoSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const rows = (await seoStore.listByPrefix(`${tenantId}:`)).filter((s) => s.tenantId === tenantId);
+  const out = exportRowsNamingSubject(rows, SEO_ACTOR_FIELDS, subjectKeyForms(subjectKey).forms,
+    (s) => ({ orgId: s.orgId, pageId: s.pageId, updatedBy: s.updatedBy, updatedAt: s.updatedAt }));
+  return out.length ? { pageSeo: out } : {};
+}
+registerSubjectExporter(exportPublishingSeoSubject, { mirrors: ['erasePublishingSeoSubject'] });

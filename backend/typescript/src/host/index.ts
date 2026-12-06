@@ -1,5 +1,5 @@
 /**
- * HostAdapterSuite — the 15 host-extension slots in one factory.
+ * HostAdapterSuite — the 14 host-extension slots in one factory.
  *
  * Mirrors the MyndHyve `HostAdapterSuite` triage from
  * services/workflow-runtime/src/host/index.ts. Every slot has either a
@@ -455,8 +455,11 @@ function reportWithheldFixture(id: string, isResolvable: (typeId: string) => boo
 
 const log = createLogger('host');
 
+// The slot table in ARCHITECTURE.md is generated from this interface and the
+// factory below (`node scripts/gen-host-slot-table.mjs --write`, ADR 1200
+// SEC-8); `test/host-slot-table.test.ts` fails when they disagree.
 export interface HostAdapterSuite {
-  // Real wraps (8)
+  // Real wraps
   tenantResolver: TenantResolver;
   scopeResolver: ScopeResolver;
   workflowCatalog: WorkflowCatalog;
@@ -464,14 +467,13 @@ export interface HostAdapterSuite {
   identityResolver: IdentityResolver;
   observabilitySink: ObservabilitySink;
   auditSink: AuditSink;
-  secretResolver: SecretResolver;
 
-  // Minimal wraps (3)
+  // Minimal wraps
   artifactResolver: ArtifactResolver;
   contextProviderRegistry: ContextProviderRegistry;
   extensionManifestRegistry: ExtensionManifestRegistry;
 
-  // Throw-on-use stubs (4)
+  // Stub or real
   enterprisePolicyResolver: EnterprisePolicyResolver;
   environmentResolver: EnvironmentResolver;
   connectorInvoker: ConnectorInvoker;
@@ -512,11 +514,6 @@ export interface AuditSink {
     outcome?: 'allow' | 'deny' | 'success' | 'failure';
     payload?: Record<string, unknown>;
   }): void;
-}
-
-export interface SecretResolver {
-  /** Resolves `credentialRef` → raw secret string. Returns null when unknown. */
-  resolve(credentialRef: string, scope: { tenantId?: string; principalId?: string; runId?: string }): Promise<string | null>;
 }
 
 export interface ArtifactResolver {
@@ -806,9 +803,6 @@ export function createHostAdapterSuite(deps: { storage: Storage }): HostAdapterS
       },
     },
 
-    // ── secret resolver: in-memory map (sample only)
-    secretResolver: createInMemorySecretResolver(),
-
     // ── minimal wraps
     artifactResolver: {
       async resolve(uri) {
@@ -888,30 +882,6 @@ function parseEnvPolicy(provider: string, raw: string): AiProviderPolicy | null 
     return { provider, mode, allowedModels: models };
   }
   return { provider, mode };
-}
-
-// ── In-memory secret resolver (sample-only impl) ──
-
-function createInMemorySecretResolver(): SecretResolver {
-  // Reads OPENWOP_BOOT_SECRETS env var as JSON: {"credRef": "value", ...}
-  // and serves matching credentialRef requests. Real deployers swap for KMS.
-  // (Legacy alias OPENWOP_SAMPLE_SECRETS still honored for existing deploys.)
-  let secrets: Record<string, string> = {};
-  try {
-    const rawSecrets = process.env.OPENWOP_BOOT_SECRETS ?? process.env.OPENWOP_SAMPLE_SECRETS;
-    if (rawSecrets) {
-      secrets = JSON.parse(rawSecrets);
-    }
-  } catch (err) {
-    log.warn('OPENWOP_BOOT_SECRETS parse failed; secrets disabled', {
-      error: err instanceof Error ? err.message : String(err),
-    });
-  }
-  return {
-    async resolve(credentialRef) {
-      return secrets[credentialRef] ?? null;
-    },
-  };
 }
 
 function createInMemoryContextProviderRegistry(): ContextProviderRegistry {

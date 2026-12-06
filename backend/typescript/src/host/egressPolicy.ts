@@ -28,6 +28,7 @@
  */
 
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { isDeniedWebhookHost, webhookPrivateEgressAllowed } from './webhookEgressGuard.js';
 import { OpenwopError } from '../types.js';
 
@@ -44,6 +45,9 @@ export interface EgressRuleSet {
 const DEFAULT_RULES = (tenantId: string): EgressRuleSet => ({ tenantId, mode: 'off', hosts: [] });
 
 const rulesByTenant = new DurableCollection<EgressRuleSet>('egress-rules', (r) => r.tenantId);
+declareCollection('egress-rules', { // ADR 1169 P2
+  owner: 'host', description: 'The outbound network egress rule set of one tenant: mode and allowed or denied hosts', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per tenant, overwritten in place' },
+});
 
 function normalizeHost(h: string): string {
   return h.trim().toLowerCase().replace(/^\.+/, '').replace(/\.+$/, '');

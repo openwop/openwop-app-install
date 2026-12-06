@@ -14,6 +14,14 @@
  * A 401 is "verify again". Sabotage: `credentials: 'omit'`, a wrong hash, an
  * empty diff, 404 mapped to `failed`, 401 not mapped to `verify`, or 423 told to
  * reload (a locked link does not unlock on reload) each red a case.
+ *
+ * CORRECTED (ADR 0924 P2b, Q2 decided 2026-11-19): the client's reject is now
+ * "Request changes" and needs a comment, so the cases that pressed a bare
+ * "Reject" press "Request changes" after writing one. New: an empty request is
+ * refused on the page without a request, and an approve answered `pending` (a
+ * two-party review the agency has not approved yet) says nothing is changed
+ * yet, instead of reading as a rejection. Sabotage: send the request with no
+ * comment, or render `pending` as the rejected state, each red a case.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, cleanup, screen, fireEvent, waitFor } from '@testing-library/react';
@@ -57,14 +65,36 @@ describe('PublicApprovalView', () => {
     render(<PublicApprovalView token="tok" resource={{ kind: 'campaign_approval', state: 'stale', clientName: 'Acme' }} />);
     expect(screen.getByText('This change was updated')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Approve this change' })).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Reject' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Request changes' })).toBeNull();
   });
 
   it('a link that died meanwhile says it no longer works', async () => {
     answer(404);
     render(<PublicApprovalView token="tok" resource={pkg} />);
-    fireEvent.click(screen.getByRole('button', { name: 'Reject' }));
+    fireEvent.change(screen.getByLabelText(/Comment/), { target: { value: 'Use Friday instead' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Request changes' }));
     expect(await screen.findByText('This link no longer works')).toBeTruthy();
+  });
+
+  it('asking for changes needs a comment, and sends it with the request', async () => {
+    answer(200, { status: 'rejected' });
+    render(<PublicApprovalView token="tok" resource={pkg} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Request changes' }));
+    expect(screen.getByText('Say what you would like changed, then send it.')).toBeTruthy();
+    expect(fetchMock).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByLabelText(/Comment/), { target: { value: ' Use Friday instead ' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Request changes' }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    expect(JSON.parse(String(fetchMock.mock.calls[0]![1]!.body))).toEqual({ action: 'reject', expectedChangeSetHash: 'h-abc', comment: 'Use Friday instead' });
+    expect(await screen.findByText('Changes requested')).toBeTruthy();
+  });
+
+  it('an approve the agency still has to match says nothing has changed yet', async () => {
+    answer(200, { status: 'pending' });
+    render(<PublicApprovalView token="tok" resource={pkg} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Approve this change' }));
+    expect(await screen.findByText('The agency also approves changes for Acme. Nothing is changed until they have.')).toBeTruthy();
+    expect(screen.queryByText('Changes requested')).toBeNull();
   });
 
   it('a change updated before the decision says so and takes the buttons away', async () => {

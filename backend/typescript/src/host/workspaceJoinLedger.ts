@@ -29,10 +29,12 @@
  * would make the mechanism added to bound one scan into another.
  */
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { createLogger } from '../observability/logger.js';
 import { createMember } from './accessControlService.js';
 import { setActiveWorkspace } from './activeWorkspacePref.js';
 import { registerSubjectEraser } from './subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 import { resolveOne } from './featureToggles/service.js';
 
 const log = createLogger('host.workspaceJoinLedger');
@@ -50,6 +52,9 @@ export interface WorkspaceJoinRecord {
 const joins = new DurableCollection<WorkspaceJoinRecord>(
   'workspace-join:record', (r: WorkspaceJoinRecord) => r.id, undefined, (r: WorkspaceJoinRecord) => r.tenantId,
 );
+declareCollection('workspace-join:record', { // ADR 1169 P2
+  owner: 'host', description: 'The record that the auto-join action ran once for one subject and workspace, so an operator removal is not undone on the next sign-in', tenantKey: 'indexed', pii: ['subject', 'id'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'durable by design: removal stays removal until the record is cleared' }, references: [{ field: 'workspaceId', target: 'access-orgs', onDelete: 'keep' }],
+});
 
 const keyFor = (subject: string, workspaceId: string): string => `${subject}::${workspaceId}`;
 
@@ -224,4 +229,18 @@ async function eraseSubjectWorkspaceJoins(tenantId: string, subjectKey: string):
 /** Register the join-ledger DSAR eraser (idempotent — the seam dedupes by reference). */
 export function registerWorkspaceJoinErasure(): void {
   registerSubjectEraser(eraseSubjectWorkspaceJoins);
+  registerSubjectExporter(exportSubjectWorkspaceJoins, { mirrors: ['eraseSubjectWorkspaceJoins'] });
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectWorkspaceJoins`, read the
+ * SAME way (a point read of `${subjectKey}::${tenantId}`, the exact key, no scan).
+ *  - `workspaceAutoJoins`: the record that the person was auto-joined to this
+ *    workspace: org, when. Read only.
+ */
+export async function exportSubjectWorkspaceJoins(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const r = await joins.get(keyFor(subjectKey, tenantId));
+  if (!r || r.tenantId !== tenantId) return {};
+  return { workspaceAutoJoins: [{ subject: r.subject, workspaceId: r.workspaceId, orgId: r.orgId, joinedAt: r.joinedAt }] };
 }

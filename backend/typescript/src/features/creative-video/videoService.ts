@@ -549,7 +549,7 @@ async function storeCompletion(adapter: VideoAdapter, job: VideoJob, resultUrl: 
     if (consent) await stampLikenessConsentIfAbsent(dup, consent);
     if (animated && claimedDl.productId) await recordAnimateReview(tenantId, orgId, assetId, contentHash, claimedDl);
   } else {
-    const stored = await mediaPut(tenantId, { contentBase64: dl.value.base64, contentType: dl.value.contentType });
+    const stored = await mediaPut(tenantId, { contentBase64: dl.value.base64, contentType: dl.value.contentType, owner: { orgId } }); // ADR 1211 D4 — the library row's org
     const asset = await createAsset({
       tenantId, orgId,
       name: `video-${claimedDl.providerJobId ?? claimedDl.requestHash.slice(0, 12)}.mp4`,

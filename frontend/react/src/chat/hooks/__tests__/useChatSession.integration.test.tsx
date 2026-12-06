@@ -624,6 +624,43 @@ describe('useChatSession conversation send lifecycle (integration)', () => {
     expect(result.current.isSending).toBe(false);
   });
 
+  it(`ISS-021 (casavoga): a second agent's reply is not settled by the first agent's replayed error`, async () => {
+    // One chat: the first exchange fails async (a message-error on the stream). The
+    // errored exchange leaves the turn cursor where it was, and the next exchange's
+    // stream replays from it, so the SAME error arrived first and settled the second
+    // exchange: the reply under the second question was the first agent's failure.
+    // Red without the per-run consumed-error floor in useTurnTransport.
+    sendConversationTurnMock.mockResolvedValueOnce({ turns: [], lastSeq: 0 });
+    const { result } = renderHook(() => useChatSession());
+    const firstError = evt('openwop-app.ai.message-error', { conversationId: 'c', turnIndex: 1, code: 'internal_error', message: 'budget-analyst failed' });
+    await act(async () => {
+      const p = result.current.send('@budget-analyst question', CONFIG);
+      for (let i = 0; i < 30 && !captured; i += 1) await Promise.resolve();
+      await captured!.onEvent(firstError);
+      await p;
+    });
+    expect(result.current.session.messages.filter((m) => m.meta?.error)).toHaveLength(1);
+
+    captured = null;
+    sendConversationTurnMock.mockResolvedValueOnce({ turns: [], lastSeq: 0 });
+    fetchTurnsMock.mockResolvedValueOnce({
+      turns: [{ messageId: 'c:4:agent', role: 'agent', turnIndex: 4, from: 'decision-steward', content: 'steward reply', ts: 0 }],
+      lastSeq: 4,
+    });
+    await act(async () => {
+      const p = result.current.send('@decision-steward question', CONFIG);
+      for (let i = 0; i < 30 && !captured; i += 1) await Promise.resolve();
+      await captured!.onEvent(firstError); // the stream replays from the unchanged cursor
+      await captured!.onEvent(evt('conversation.exchanged', { turn: { role: 'agent' } }));
+      await p;
+    });
+    const msgs = result.current.session.messages;
+    const second = msgs.findIndex((m) => m.role === 'user' && m.content === '@decision-steward question');
+    const after = second >= 0 ? msgs.slice(second + 1) : msgs;
+    expect(after.filter((m) => m.meta?.error)).toEqual([]);
+    expect(msgs.some((m) => m.role === 'assistant' && m.content === 'steward reply')).toBe(true);
+  });
+
   // ADR 1003 D5 — the window's omitted-turn count, carried by its host event,
   // is stamped on THIS exchange's reply. Sabotage: dropping the stamp in
   // `mergeConversationTurns` (or not reading the event) reds it.

@@ -16,8 +16,10 @@
  */
 import { assertNotErased, isErasureTombstoned } from './consentService.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { onCrmRecordMerged } from '../../host/crmRecordLifecycle.js';
 
 export interface TopicOptOut {
@@ -28,6 +30,9 @@ export interface TopicOptOut {
 const key = (tenantId: string, orgId: string, subjectKey: string, topicId: string): string =>
   JSON.stringify([tenantId, orgId, subjectKey, topicId]);
 const optOuts = new DurableCollection<TopicOptOut>('consent:topic-optout', (r) => key(r.tenantId, r.orgId, r.subjectKey, r.topicId), undefined, (r) => r.tenantId);
+declareCollection('consent:topic-optout', { // ADR 1169 P2
+  owner: 'consent', description: 'The opt-out of one subject from one email topic in one client org', tenantKey: 'indexed', pii: ['subjectKey'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the subject opts back in, is erased, or the topic is deleted' }, references: [{ field: 'topicId', target: 'email:topic', onDelete: 'cascade' }],
+});
 declarePiiFields('consent.topic-optout', ['subjectKey'], { maskGloballyByFieldName: false });
 
 /** Is the subject opted out of this topic? A point read. */
@@ -72,9 +77,35 @@ export async function eraseTopicOptOuts(tenantId: string, subjectKey: string): P
   if (failed > 0) throw new Error(`topic opt-out erasure incomplete: ${failed} row(s) could not be deleted`);
 }
 
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseTopicOptOuts`, matched the SAME
+ * way (`subjectKey` exactly, this tenant's index).
+ *  - `topicOptOuts`: org, topic id, source and when. Read only.
+ */
+export async function exportTopicOptOuts(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const out = (await rowsForSubject(tenantId, subjectKey))
+    .map((r) => ({ orgId: r.orgId, subjectKey: r.subjectKey, topicId: r.topicId, source: r.source, at: r.at }));
+  return out.length ? { topicOptOuts: out } : {};
+}
+
+/** Topic deletion (catalog batch 8 orphan): a deleted topic's opt-outs had no
+ *  reader left and were never removed. Topic ids are random (`etopic:<uuid>`), so
+ *  no later topic can inherit them, and deleting them cannot re-subscribe anyone. */
+export async function deleteTopicOptOutsForTopic(tenantId: string, orgId: string, topicId: string): Promise<number> {
+  let n = 0;
+  for (const r of await optOuts.listForTenantIndexed(tenantId)) {
+    if (r.tenantId !== tenantId || r.orgId !== orgId || r.topicId !== topicId) continue;
+    await optOuts.delete(key(r.tenantId, r.orgId, r.subjectKey, r.topicId));
+    n += 1;
+  }
+  return n;
+}
+
 /** Registered at consent boot, toggle-independently (like the consent eraser). */
 export function registerTopicOptOutLifecycle(): void {
   registerSubjectEraser(eraseTopicOptOuts);
+  registerSubjectExporter(exportTopicOptOuts, { mirrors: ['eraseTopicOptOuts'] });
   onCrmRecordMerged('consent-topic-optout-merge', async ({ tenantId, entity, sourceId, survivorId }) => {
     if (entity !== 'contact' || !sourceId || !survivorId || sourceId === survivorId) return;
     for (const r of await rowsForSubject(tenantId, sourceId)) {

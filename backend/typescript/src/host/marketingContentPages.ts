@@ -16,6 +16,7 @@
  * follow along, per the placeholder's own "honest about planned vs shipped" note.
  */
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { createLogger } from '../observability/logger.js';
 import {
   createPage, getPage, transitionPage, updatePage, type Section,
@@ -238,6 +239,9 @@ function pages(): PageSpec[] {
 export const MARKETING_CONTENT_PAGE_SPECS: readonly PageSpec[] = [ABOUT, ROADMAP, CHANGELOG, SUPPORT, CLAUDE_CODE, WHITE_LABEL];
 
 const seedMarker = new DurableCollection<{ id: string; version: number }>('marketing-content-pages-seed', (m) => m.id);
+declareCollection('marketing-content-pages-seed', { // ADR 1169 P2
+  owner: 'host', description: 'The version marker of the built-in marketing content pages seeded into the system site, so a boot reseeds only when the copy changed', tenantKey: 'host-global', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one seed marker per page set, overwritten in place' },
+});
 
 let ensuring: Promise<void> | null = null;
 

@@ -29,6 +29,7 @@ import { resolveCallerUser } from '../../users/usersGuards.js';
 import { getRealtimeConfig, setRealtimeConfig, realtimeProvider, type SetRealtimeConfigInput } from './config.js';
 import { executeRealtimeToolCall, resolveAgentToolDecls } from './toolBridge.js';
 import { issueRealtimeSession, resolveRealtimeSession } from './sessionRegistry.js';
+import { boundConversationState } from './boundConversation.js';
 import { openSideband, resolveHeldSidebandCall, type SidebandSession } from './openaiSideband.js';
 import { buildDelegateToolDecl, buildReturnToolDecl, type DelegableAgent, type SpeakerSnapshot } from './delegation.js';
 import { listRoster } from '../../../host/rosterService.js';
@@ -135,7 +136,10 @@ async function composeRealtimeInstructions(
  *  transcript stream route enforces (IDOR-safe). The chat path gets this for
  *  free (`chatSessionId` is server-stamped from the caller's own session at run
  *  creation); voice takes a client-supplied id, so it is gated here once, at
- *  bind time. Fail-closed: unknown/invisible ⇒ the session runs unscoped. */
+ *  bind time, through the SAME helper the live call re-asks (ADR 1169 RI-12).
+ *  Unknown/invisible/channel ⇒ the session runs unscoped (ADR 0879 H3: a voice
+ *  transcript never lands in a channel). A store error ⇒ the mint is refused
+ *  (503): binding unscoped on a fault would silently drop a scope the caller asked for. */
 async function scopedConversationIdOf(
   storage: import('../../../storage/storage.js').Storage,
   tenantId: string,
@@ -143,15 +147,11 @@ async function scopedConversationIdOf(
   callerUserId: string | undefined,
 ): Promise<string | undefined> {
   if (!conversationId) return undefined;
-  const exists = await storage.getChatSession(tenantId, conversationId).catch(() => null);
-  if (!exists) return undefined;
-  const meta = await getConversationMeta(tenantId, conversationId).catch(() => null);
-  // ADR 0879 (architect H3) — a voice transcript never lands in a CHANNEL: the
-  // sideband appends outside the channel's post gate (role, announcement policy),
-  // so a Viewer could otherwise speak into a public room. Unscoped, not refused.
-  if (meta?.type === 'channel') return undefined;
-  const visible = await isVisibleToAsync(meta, tenantId, callerUserId).catch(() => false);
-  return visible ? conversationId : undefined;
+  const state = await boundConversationState(tenantId, conversationId, callerUserId, storage);
+  if (state === 'unavailable') {
+    throw new OpenwopError('service_unavailable', 'The conversation could not be checked right now; try again.', 503, { reason: 'authority_unavailable', retry: true });
+  }
+  return state === 'holds' ? conversationId : undefined;
 }
 
 /** The provider `GET …/capability` reports for this caller — the ONE reader that route

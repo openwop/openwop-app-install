@@ -462,7 +462,7 @@ describe('pptx import (ADR 0328 P7)', () => {
     const { renderDeckToPptx } = await import('../src/features/slides/export/slidesExport.js');
     const { c, orgId } = await orgOwner();
     const png = Buffer.alloc(256, 7);
-    const { url } = await storeMediaAsset('t-est', { contentBase64: png.toString('base64'), contentType: 'image/png' });
+    const { url } = await storeMediaAsset('t-est', { owner: { orgId: 't-est' }, contentBase64: png.toString('base64'), contentType: 'image/png' });
     const buf = await renderDeckToPptx({
       title: 'Pic deck',
       theme: 'default',
@@ -497,12 +497,12 @@ describe('pptx import (ADR 0328 P7)', () => {
     const { storeMediaAsset } = await import('../src/host/inMemorySurfaces.js');
     const { exportSlides } = await import('../src/features/slides/export/slidesExport.js');
     const bytes = Buffer.alloc(800 * 1024, 7);
-    const { url } = await storeMediaAsset('t-est', { contentBase64: bytes.toString('base64'), contentType: 'image/png' });
+    const { url } = await storeMediaAsset('t-est', { owner: { orgId: 't-est' }, contentBase64: bytes.toString('base64'), contentType: 'image/png' });
     const deck = {
       title: 'Heavy',
       slides: Array.from({ length: 45 }, (_, i) => ({ id: `s${i}`, name: `S${i}`, layout: 'image', title: `S${i}`, imageUrl: url })),
     };
-    const err = await exportSlides('t-est', deck, 'pptx').then(() => null, (e: unknown) => e);
+    const err = await exportSlides('t-est', deck, 'pptx', { orgId: 't-est' }).then(() => null, (e: unknown) => e);
     expect(err).toBeTruthy();
     expect((err as { httpStatus?: number }).httpStatus).toBe(413);
     expect(String((err as Error).message)).toContain('estimated');

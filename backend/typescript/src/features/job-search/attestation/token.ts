@@ -30,12 +30,15 @@
  * Recomputing at verification would let an application sent tomorrow silently
  * change a statement an employer relied on today.
  */
+import { declarePiiFields } from '../../../host/dataClassification.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { hashToken, mintToken } from '../../../host/capabilityToken.js';
 import { buildClaimSet, findAttestableApplication, type ClaimSet } from './claims.js';
 import { registerSubjectEraser } from '../../../host/subjectErasure.js';
 import { subjectKeyForms } from '../../../host/subjectErasureRedaction.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../../host/subjectExport.js';
 
 export interface AttestationRecord {
   attestationId: string;
@@ -138,6 +141,9 @@ const attestations = new DurableCollection<AttestationRecord>(
   undefined,
   (a) => a.tenantId,
 );
+declareCollection('job-search:attestation', { // ADR 1169 P2
+  owner: 'job-search', description: 'A conduct attestation issued for one job application: deal, campaign, token hash, frozen claim set, issuer and revocation', tenantKey: 'indexed', pii: ['issuedBy', 'claims', 'campaignId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'frozen evidence with no delete path; revocation keeps the row, and erasure replaces the issuer and grantor ids and revokes it, but does not scrub campaignId' }, references: [{ field: 'dealId', target: 'crm:deal', onDelete: 'keep' }],
+});
 
 /** Hash → record pointer, so verification never scans. */
 const hashIndex = new DurableCollection<{ key: string; attestationId: string; tenantId: string }>(
@@ -146,6 +152,9 @@ const hashIndex = new DurableCollection<{ key: string; attestationId: string; te
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('job-search:attestation-hashidx', { // ADR 1169 P2
+  owner: 'job-search', description: 'A pointer from an attestation token hash to its record, so verification never scans', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept after revocation so revoked stays distinct from unknown; deleted when its attestation is erased' },
+});
 
 /** Why an issuance was refused. A REASON, not a null — the caller has to be able
  *  to tell an applicant which of these it was, and none of them is a bug. */
@@ -344,6 +353,50 @@ export async function eraseSubjectAttestations(tenantId: string, subjectKey: str
 
 registerSubjectEraser(eraseSubjectAttestations);
 
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectAttestations`, matched
+ * the SAME way (this tenant's prefix; `issuedBy`, or an `authorised-by-person`
+ * claim's `grantedBy`, in `subjectKeyForms`):
+ *  - `jobSearchAttestationsIssued`: each attestation the person issued: id, deal,
+ *    campaign, the frozen claim set (a grantor who is someone else masked as
+ *    `other-participant`), issue and revocation times;
+ *  - `jobSearchAttestationsAuthorised`: each attestation someone else issued
+ *    that names the person as the authoriser: id, times, and only the claims
+ *    naming them (the rest is the issuer's conduct, not theirs).
+ * Left out: `tokenHash` (a credential digest) and the hash-index rows (a token
+ * hash and a pointer, no person). Read only.
+ */
+export async function exportSubjectAttestations(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const issued: unknown[] = [];
+  const authorised: unknown[] = [];
+  const maskClaim = (c: ClaimSet['claims'][number]): ClaimSet['claims'][number] =>
+    c.type === 'authorised-by-person' && !forms.has(c.grantedBy) ? { ...c, grantedBy: 'other-participant' } : c;
+  for (const rec of await attestations.listByPrefix(`${tenantId}:`)) {
+    if (rec.tenantId !== tenantId) continue;
+    const times = { issuedAt: rec.issuedAt, ...(rec.revokedAt ? { revokedAt: rec.revokedAt } : {}) };
+    if (forms.has(rec.issuedBy)) {
+      issued.push({
+        attestationId: rec.attestationId, dealId: rec.dealId, campaignId: rec.campaignId, issuedBy: rec.issuedBy, ...times,
+        claims: { campaignId: rec.claims.campaignId, issuedAt: rec.claims.issuedAt, claims: rec.claims.claims.map(maskClaim) },
+      });
+      continue;
+    }
+    const mine = rec.claims.claims.filter((c) => c.type === 'authorised-by-person' && forms.has(c.grantedBy));
+    if (mine.length === 0) continue;
+    authorised.push({
+      attestationId: rec.attestationId, issuedBy: 'other-participant', ...times,
+      claims: mine.map((c) => (c.type === 'authorised-by-person' ? { type: c.type, grantedBy: c.grantedBy, maxSubmits: c.maxSubmits } : c)),
+    });
+  }
+  return {
+    ...(issued.length ? { jobSearchAttestationsIssued: issued } : {}),
+    ...(authorised.length ? { jobSearchAttestationsAuthorised: authorised } : {}),
+  };
+}
+registerSubjectExporter(exportSubjectAttestations, { mirrors: ['eraseSubjectAttestations'] });
+
 /** Test-only: the tenant's hash-index row count. Revoke keeps rows (revoked
  *  must stay distinguishable from unknown); erasure deletes them — the two
  *  states are indistinguishable through `resolveAttestation` BY DESIGN, so
@@ -351,3 +404,6 @@ registerSubjectEraser(eraseSubjectAttestations);
 export async function __hashIndexCountForTest(tenantId: string): Promise<number> {
   return (await hashIndex.listForTenantIndexed(tenantId)).length;
 }
+
+// Census wave G — the issuer and grantedBy in claims; eraseSubjectAttestations redacts them.
+declarePiiFields('job-search:attestation', ['issuedBy', 'claims'], { maskGloballyByFieldName: false });

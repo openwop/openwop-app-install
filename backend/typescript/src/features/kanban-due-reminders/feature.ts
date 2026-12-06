@@ -43,7 +43,7 @@ export const kanbanDueRemindersFeature: BackendFeature = {
         .catch((err) => log.warn('due_sweep_failed', { error: err instanceof Error ? err.message : String(err) }))
         .finally(() => { running = false; });
     };
-    const timer = setInterval(() => runUnderWorkerContract(run), DUE_SWEEP_TICK_MS);
+    const timer = setInterval(() => runUnderWorkerContract(run, { job: 'kanban-due-reminders' }), DUE_SWEEP_TICK_MS);
     timer.unref?.();
     return { stop: () => clearInterval(timer) };
   },

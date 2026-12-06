@@ -21,6 +21,7 @@
  *   node scripts/upgrade-plan.mjs <from> [<to>]   # <to> defaults to `latest`
  *   node scripts/upgrade-plan.mjs <from> <to> --json
  *   node scripts/upgrade-plan.mjs --check         # validate releases.json only
+ *   node scripts/upgrade-plan.mjs --fixture-set   # the releases upgrade fixtures must cover (ADR 1201 D8)
  *
  * Exit 0 = plan printed (or manifest valid); 1 = invalid manifest; 2 = a plan
  * that cannot be made (unknown version, or a downgrade: ADR 0052 §D3 says roll
@@ -74,6 +75,21 @@ export function validateReleases(manifest) {
     if (!Number.isInteger(sv?.sqlite) || !Number.isInteger(sv?.postgres)) errs.push(`${at}: schemaVersion.{sqlite,postgres} must be integers`);
     if (!Number.isInteger(r?.appMigrationVersion)) errs.push(`${at}: appMigrationVersion must be an integer`);
     if (!Array.isArray(r?.breakingConfig)) errs.push(`${at}: breakingConfig must be an array`);
+    // ADR 1164 — optional. `backfills`: ids of the data conversions this release
+    // STARTS (they finish in the background after boot). `operatorActions`:
+    // things only the operator can do (apply a deploy-pack change, opt in to a
+    // new default). `requiresBackfills`: conversions that must be DONE before
+    // this release will boot; it then also has to follow a required stop, or an
+    // install could skip straight past the release that runs them.
+    for (const k of ['backfills', 'operatorActions', 'requiresBackfills']) {
+      if (r?.[k] !== undefined && !(Array.isArray(r[k]) && r[k].every((x) => typeof x === 'string' && x.trim()))) errs.push(`${at}: ${k} must be an array of non-empty strings when present`);
+    }
+    // ADR 1201 D8 — optional. Set when the release changes HOW migrations run
+    // (the runner, its lock, its stamps), not only what they do. Such a
+    // release joins the upgrade fixture set.
+    if (r?.migrationRunnerChange !== undefined && r.migrationRunnerChange !== null && !(typeof r.migrationRunnerChange === 'string' && r.migrationRunnerChange.trim())) {
+      errs.push(`${at}: migrationRunnerChange must be a non-empty string or null when present`);
+    }
     const prose = [...(Array.isArray(r?.breakingConfig) ? r.breakingConfig : []), r?.requiredStopReason ?? ''].join(' ');
     if (r?.rollingSafe === true && ROLLING_UNSAFE_PROSE.test(prose)) errs.push(`${at}: its notes say it is not rolling-safe, but rollingSafe is true`);
     const next = rels[i + 1];
@@ -84,6 +100,19 @@ export function validateReleases(manifest) {
         if (Number.isInteger(sv?.[k]) && Number.isInteger(next.schemaVersion?.[k]) && sv[k] < next.schemaVersion[k]) errs.push(`${at}: schemaVersion.${k} went backwards (${next.schemaVersion[k]} → ${sv[k]}); migrations are forward-only`);
       }
       if (Number.isInteger(r.appMigrationVersion) && Number.isInteger(next.appMigrationVersion) && r.appMigrationVersion < next.appMigrationVersion) errs.push(`${at}: appMigrationVersion went backwards`);
+    }
+  });
+  // A release that REQUIRES a backfill must sit above a required stop that is at
+  // or above the release that STARTS it. Otherwise `upgrade-plan` would let an
+  // install jump from before the conversion straight to the release that removes
+  // the old shape, and that release would refuse to boot.
+  rels.forEach((r, i) => {
+    for (const id of Array.isArray(r?.requiresBackfills) ? r.requiresBackfills : []) {
+      const older = rels.slice(i + 1);
+      const starter = older.findIndex((o) => Array.isArray(o?.backfills) && o.backfills.includes(id));
+      if (starter === -1) { errs.push(`releases[${i}] (${r.version}): requiresBackfills names "${id}", which no earlier release starts`); continue; }
+      const between = older.slice(0, starter + 1);
+      if (!between.some((o) => o.requiredStop === true)) errs.push(`releases[${i}] (${r.version}): requires backfill "${id}" but no release between it and ${older[starter].version} is a required stop`);
     }
   });
   if (manifest.latest !== rels[0]?.version) errs.push(`latest (${manifest.latest}) must equal the newest release (${rels[0]?.version})`);
@@ -130,7 +159,10 @@ export function planUpgrade(manifest, from, to = manifest.latest) {
           postgres: [startRel.schemaVersion.postgres, r.schemaVersion.postgres],
           app: [startRel.appMigrationVersion, r.appMigrationVersion],
         },
-        operatorActions: batch.flatMap((b) => b.breakingConfig.map((c) => `${b.version}: ${c}`)),
+        operatorActions: batch.flatMap((b) => [...b.breakingConfig, ...(b.operatorActions ?? [])].map((c) => `${b.version}: ${c}`)),
+        // ADR 1164 — data conversions that start during this hop and finish in
+        // the background. At a required stop, wait for them before continuing.
+        backfills: batch.flatMap((b) => (b.backfills ?? []).map((id) => `${b.version}: ${id}`)),
         releaseNotes: batch.map((b) => b.notes).filter(Boolean),
       });
       start = r.version;
@@ -141,6 +173,34 @@ export function planUpgrade(manifest, from, to = manifest.latest) {
 }
 
 export class PlanError extends Error {}
+
+/**
+ * ADR 1201 D8 — the releases an upgrade fixture test must start from. The
+ * promise is that every published release upgrades to the current one; these
+ * are the ones that exercise a different path:
+ *   - the oldest published release;
+ *   - every release that changed how migrations run: not rolling-safe, a
+ *     required stop, or a `migrationRunnerChange`;
+ *   - the three newest.
+ * Computed from the manifest, so the fixture plan cannot drift from it.
+ * Oldest first, each with why it is in the set.
+ * @param {any} manifest
+ * @returns {{ version: string, reasons: string[] }[]}
+ */
+export function fixtureSet(manifest) {
+  const rels = [...manifest.releases].sort((a, b) => compareVersions(a.version, b.version));
+  /** @type {Map<string, string[]>} */
+  const why = new Map();
+  const add = (v, reason) => why.set(v, [...(why.get(v) ?? []), reason]);
+  if (rels.length > 0) add(rels[0].version, 'oldest published release');
+  for (const r of rels) {
+    if (r.rollingSafe === false) add(r.version, 'not rolling-safe');
+    if (r.requiredStop === true) add(r.version, 'required stop');
+    if (typeof r.migrationRunnerChange === 'string' && r.migrationRunnerChange.trim()) add(r.version, `migration runner changed: ${r.migrationRunnerChange}`);
+  }
+  for (const r of rels.slice(-3)) add(r.version, 'one of the three newest');
+  return rels.filter((r) => why.has(r.version)).map((r) => ({ version: r.version, reasons: why.get(r.version) ?? [] }));
+}
 
 /** @param {ReturnType<typeof planUpgrade>} plan */
 export function formatPlan(plan) {
@@ -157,6 +217,12 @@ export function formatPlan(plan) {
     if (s.operatorActions.length) out.push('  3. Configure the upgrade before starting the new version:', ...s.operatorActions.map((a) => `       - ${a}`));
     out.push(`  ${s.operatorActions.length ? 4 : 3}. Start ${s.to}. Migrations replay on boot: sqlite ${s.schema.sqlite.join(' → ')}, postgres ${s.schema.postgres.join(' → ')}, app ${s.schema.app.join(' → ')}.`);
     out.push(`  ${s.operatorActions.length ? 5 : 4}. Check /readiness reports version ${s.to}.`);
+    if (s.backfills.length) {
+      out.push(`  ${s.operatorActions.length ? 6 : 5}. Data conversions start in the background and keep running until done:`, ...s.backfills.map((b) => `       - ${b}`));
+      out.push(s.requiredStop
+        ? '     WAIT here until the Data Health page (or `node scripts/doctor.mjs`) shows every one complete. The next step refuses to start otherwise.'
+        : '     The app is fully usable while they run. Progress is on the Data Health page.');
+    }
   });
   return out.join('\n');
 }
@@ -173,13 +239,18 @@ if (isEntryModule(import.meta.url)) {
     console.error(`releases.json is invalid (ADR 0052 §D2a):\n${errs.map((e) => `  - ${e}`).join('\n')}`);
     process.exit(1);
   }
+  if (args.includes('--fixture-set')) {
+    const set = fixtureSet(manifest);
+    console.log(args.includes('--json') ? JSON.stringify(set, null, 2) : set.map((f) => `${f.version.padEnd(8)} ${f.reasons.join('; ')}`).join('\n'));
+    process.exit(0);
+  }
   if (args.includes('--check')) {
     console.log(`releases.json OK (${manifest.releases.length} releases, latest ${manifest.latest}).`);
     process.exit(0);
   }
   const [from, to] = args.filter((a) => !a.startsWith('--'));
   if (!from) {
-    console.error('usage: node scripts/upgrade-plan.mjs <from> [<to>] [--json] | --check');
+    console.error('usage: node scripts/upgrade-plan.mjs <from> [<to>] [--json] | --check | --fixture-set [--json]');
     process.exit(2);
   }
   try {

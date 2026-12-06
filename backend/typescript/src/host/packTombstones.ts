@@ -30,6 +30,9 @@
 
 import { packNameForms, packStorageName } from '../executor/agentIdAliases.js';
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
+import { ERASED } from './subjectErasureRedaction.js';
+import { rewriteRowsWithCas } from './subjectActorReattribution.js';
 
 export interface PackTombstone {
   /** Pack name — the deterministic row key (idempotent tombstone/restore). */
@@ -41,6 +44,9 @@ export interface PackTombstone {
 // ADR 0763 — keyed by the storage spelling so a renamed agent pack shares one
 // tombstone with its pre-rename name.
 const store = new DurableCollection<PackTombstone>('pack-tombstone', (r) => packStorageName(r.packName));
+declareCollection('pack-tombstone', { // ADR 1169 P2
+  owner: 'host', description: 'One removed pack name, who removed it and when, so the pack stays removed across instances and boots', tenantKey: 'host-global', pii: ['tombstonedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'host pack list, kept until the pack is restored' },
+});
 
 /** In-process cache so sync surfaces (catalog scan, packPresence) can consult
  *  tombstones without an await. Loaded at boot; refreshed on every mutation. */
@@ -78,6 +84,22 @@ export async function restorePack(packName: string): Promise<boolean> {
 }
 
 /** Test-only: clear tombstones + cache. */
+/** ADR 1169/1170 CAT-10 — DSAR erasure: the tombstone is KEPT (the pack stays
+ *  removed); a `tombstonedBy` naming the subject becomes `[erased]`. Host-global,
+ *  matched by key forms alone. The tombstoned SET is unchanged, so no reload. */
+export async function erasePackTombstoneSubject(forms: ReadonlySet<string>): Promise<number> {
+  // Compare-and-swap: a restore (or re-tombstone) between the read and the write
+  // must win, never be undone by re-writing the stale row (CAT-10 review).
+  return rewriteRowsWithCas(store, (r) => packStorageName(r.packName), (await store.list()).filter((r) => forms.has(r.tombstonedBy)),
+    (cur) => (forms.has(cur.tombstonedBy) ? { ...cur, tombstonedBy: ERASED } : null), 'pack-tombstone erasure');
+}
+
+/** ADR 1170 — the read twin of `erasePackTombstoneSubject`. Read only. */
+export async function listPackTombstonesForSubjectExport(forms: ReadonlySet<string>): Promise<unknown[]> {
+  return (await store.list()).filter((r) => forms.has(r.tombstonedBy))
+    .map((r) => ({ packName: r.packName, tombstonedBy: r.tombstonedBy, tombstonedAt: r.tombstonedAt }));
+}
+
 export async function __clearPackTombstones(): Promise<void> {
   await store.__clear();
   cached = new Set();

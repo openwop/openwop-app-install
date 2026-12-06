@@ -70,6 +70,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import type { Request } from 'express';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { registerKvAgeOut } from '../../host/kvAgeOut.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
 import { clientIp } from '../../host/clientIp.js';
 
@@ -92,6 +93,9 @@ interface DailySalt {
 // ride a tenant index, teardown walk, or per-tenant export. Index-free is also
 // what the kvAgeOut lane prefers (no `hostextidx:` marker to strand).
 const salts = new DurableCollection<DailySalt>('analytics:visitor-salt', (s) => s.day);
+declareCollection('analytics:visitor-salt', { // ADR 1169 P2
+  owner: 'analytics', description: 'The random salt of one UTC day for the cookieless visitor hash, discarded when the day ends', tenantKey: 'host-global', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'scratch', hours: 24 },
+});
 
 /**
  * ADR 0569 decision 2's "(a) the TTL" — before ANL-1 that phrase named nothing.

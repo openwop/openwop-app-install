@@ -15,7 +15,15 @@ repo. Good for a hobby/eval deploy with almost no infra work.
    Either move/symlink it to the root, or paste its contents when creating the
    Blueprint. (Kept here so all packs live under `deploy/`.)
 3. Render creates `openwop-db`, `openwop-backend`, `openwop-frontend` and
-   generates `OPENWOP_SESSION_SECRET` + `OPENWOP_BYOK_ENCRYPTION_KEY`.
+   generates `OPENWOP_SESSION_SECRET`. It asks you for
+   `OPENWOP_BYOK_ENCRYPTION_KEY` (the Blueprint marks it `sync: false`):
+   generate it with `openssl rand -hex 32` (64 hex characters) and **keep a copy
+   outside Render**, with your database backups. It wraps every stored
+   credential, so a restored database without it cannot open any of them
+   (deploy/RESTORE.md).
+   The `small-team` recovery tier needs a Postgres plan that keeps at least 7
+   days of backups (ADR 1201 D2); `production` needs high availability and
+   point-in-time recovery.
 4. **Manual wiring after the first deploy** (the two service URLs aren't known
    until they exist, and Render's `fromService` doesn't expose a ready-made full
    URL):
@@ -37,8 +45,9 @@ Railway has no blueprint equivalent here, but the same image deploys cleanly:
 2. Add a **Postgres** plugin; Railway injects `DATABASE_URL` — map it to
    `OPENWOP_STORAGE_DSN`.
 3. Set variables: `NODE_ENV=production`, `OPENWOP_DEPLOY_POSTURE=cookie-per-visitor`,
-   `OPENWOP_SURFACE_BACKEND=durable`, `OPENWOP_SESSION_SECRET` and
-   `OPENWOP_BYOK_ENCRYPTION_KEY` (`openssl rand -base64 32` each).
+   `OPENWOP_SURFACE_BACKEND=durable`, `OPENWOP_SESSION_SECRET`
+   (`openssl rand -base64 32`) and `OPENWOP_BYOK_ENCRYPTION_KEY`
+   (`openssl rand -hex 32`: the key must be 64 hex characters).
 4. Deploy the SPA as a second service (static) or via the compose nginx image,
    pointing `VITE_OPENWOP_BASE_URL` at the backend service URL.
 
@@ -66,3 +75,21 @@ surface ephemeral.
 | BYOK secret wrap | local-AES (default) or cross-cloud KMS |
 | Identity | anon cookie, or any OIDC issuer |
 | Edge / SPA / SSE | platform edge (non-buffering); SPA static, CORS-allowed |
+
+## Backup and restore
+
+Set the recovery tier with `OPENWOP_RECOVERY_TIER` (in `render.yaml`; ADR 1201,
+[`../RESTORE.md`](../RESTORE.md)). It defaults to `small-team`.
+
+- **`small-team`** works on any plan with daily backups. Targets: lose at most
+  24 hours (5 minutes with point-in-time recovery, then also set
+  `OPENWOP_RECOVERY_PITR=true`), serve again within 4 hours.
+- **`production`** needs a Render Postgres plan with a high-availability
+  standby and point-in-time recovery. Targets: lose at most 5 minutes, serve
+  again within 60 minutes.
+
+This project has not verified what each Render plan includes, so check the
+platform's documentation, then prove it: run
+`scripts/restore-drill.sh --tier <your tier>`. This pack counts as certified for
+the production tier only after that drill passes against the production
+targets (ADR 1201 D9).

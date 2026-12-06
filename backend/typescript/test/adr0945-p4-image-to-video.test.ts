@@ -70,7 +70,7 @@ beforeEach(async () => {
 
 async function still(opts: { grounding?: unknown } = {}) {
   const b64 = Buffer.concat([Buffer.from(PNG, 'base64'), Buffer.from(`#${++n}`)]).toString('base64');
-  const s = await mediaStorage.put(T, { contentBase64: b64, contentType: 'image/png' });
+  const s = await mediaStorage.put(T, { owner: { orgId: T }, contentBase64: b64, contentType: 'image/png' });
   const sha = createHash('sha256').update(Buffer.from(b64, 'base64')).digest('hex');
   return { asset: await createAsset({ tenantId: T, orgId: ORG, name: 's.png', contentType: 'image/png', sizeBytes: s.sizeBytes, storageRef: s.storageRef, serveToken: s.serveToken, uploadedBy: 'u', contentHash: sha, ...(opts.grounding ? { lineage: { generatedBy: 'ai' }, grounding: opts.grounding } : {}) }), sha };
 }

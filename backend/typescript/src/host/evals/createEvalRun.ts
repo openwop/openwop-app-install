@@ -44,7 +44,7 @@ import { dropFrozenFixtures, freezeRecordedFixtures, type FrozenFixtureSet } fro
 /** taskId → source run of each frozen set (the run metadata keeps only these ids). */
 const storedSources = (sets: Record<string, FrozenFixtureSet>): Record<string, string> =>
   Object.fromEntries(Object.entries(sets).map(([taskId, f]) => [taskId, f.sourceRunId]));
-import { canonicalRequestDigest, idempotencyLeaseMs, RUNS_IDEMPOTENT_ENDPOINT, type IdempotentEndpoint } from '../idempotentResponse.js';
+import { claimIdempotentLedger, RUNS_IDEMPOTENT_ENDPOINT, type IdempotentEndpoint } from '../idempotentResponse.js';
 import { runWireUrls } from '../runWireUrls.js';
 import { getAgentRegistry } from '../../executor/agentRegistry.js';
 
@@ -96,7 +96,8 @@ export interface CreateEvalRunInput {
   wireMajor?: 1 | 2;
   /** The `/runs` handler's claim; `endpoint` is ITS ledger literal, so a key replayed
    *  across the workflow and eval branches is one claim, not two. */
-  idempotency?: { key: string; claimToken: string; endpoint: IdempotentEndpoint };
+  /** `endpoint` is the claim's `claimedAs` (ADR 1194 I1): the namespace the held row lives in. */
+  idempotency?: { key: string; claimToken: string; endpoint: string };
   /** ADR 0987 D2 — concurrency admission counted inside the run insert (the
    *  `/runs` handler passes the caller's scope; in-host callers omit it). A full
    *  scope throws `AdmissionRefusedError` and nothing is written. */
@@ -392,21 +393,17 @@ export async function createAgentEvalRunOnce(
   const { dedupeKey, ...rest } = input;
   if (!dedupeKey) return createAgentEvalRun(rest);
   const key = `eval-once:${dedupeKey}`;
-  const claim = await rest.storage.claimIdempotentResponse({
-    tenantId: rest.tenantId, endpoint: RUNS_ENDPOINT, key,
-    requestDigest: canonicalRequestDigest(rest.body, RUNS_ENDPOINT),
-    createdAt: new Date().toISOString(), leaseMs: idempotencyLeaseMs(),
-  });
+  const claim = await claimIdempotentLedger(rest.storage, { tenantId: rest.tenantId, endpoint: RUNS_ENDPOINT, key, body: rest.body });
   if (claim.outcome === 'replay') return { ...(JSON.parse(claim.responseBody) as CreateEvalRunResponse), replayed: true };
   if (claim.outcome === 'in-flight') throw new OpenwopError('conflict', 'This eval run is already being started; read it again shortly.', 409, { reason: 'in_flight' });
   if (claim.outcome === 'mismatch') throw new OpenwopError('idempotency_key_mismatch', 'A different eval run was already started under this key.', 409, {});
   let held: string | undefined = claim.claimToken;
   try {
-    const created = await createAgentEvalRun({ ...rest, idempotency: { key, claimToken: claim.claimToken, endpoint: RUNS_ENDPOINT } });
+    const created = await createAgentEvalRun({ ...rest, idempotency: { key, claimToken: claim.claimToken, endpoint: claim.claimedAs } });
     held = undefined; // committed in the run-insert transaction
     return created;
   } finally {
-    if (held) await rest.storage.releaseIdempotentResponse({ tenantId: rest.tenantId, endpoint: RUNS_ENDPOINT, key, claimToken: held }).catch(() => undefined);
+    if (held) await rest.storage.releaseIdempotentResponse({ tenantId: rest.tenantId, endpoint: claim.claimedAs, key, claimToken: held }).catch(() => undefined);
   }
 }
 

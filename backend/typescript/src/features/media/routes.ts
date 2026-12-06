@@ -8,7 +8,13 @@
  *   POST   /assets                      upload an asset                [workspace:write]
  *   GET    /assets[?collectionId|q|tag] list / search                  [workspace:read]
  *   GET    /assets/:assetId             one asset (+ serve url)        [workspace:read]
- *   PATCH  /assets/:assetId             rename / tag / move / alt-text  [workspace:write]
+ *   PATCH  /assets/:assetId             rename / tag / move / alt-text / ownerSubject  [workspace:write]
+ *
+ * ADR 1211 D5.1 — `POST /assets` and `/assets/bulk` take an optional
+ * `ownerSubject: {kind:'project', id}` (a project of THIS org the caller can
+ * write), stamped on the library row and the bytes. An asset owned by a private
+ * project the caller cannot read is absent from every route here (dropped from
+ * lists, 404 by id), by the serve route's own rule (`assetProjectReader`).
  *   DELETE /assets/:assetId             delete (frees bytes)           [workspace:write]
  *   POST   /assets/:assetId/use         mark used (usage tracking)     [workspace:write]
  *   POST   /assets/:assetId/alt-text    AI alt-text proposal (ADR 0363; +`accessibility` toggle) [workspace:write]
@@ -56,7 +62,13 @@ import {
   markUsed,
   updateAsset,
   viewAsset,
+  resolveAssetOwnerSubject,
+  setAssetOwnerSubject,
+  assetReadFilter,
+  filterReadableAssets,
+  type MediaAsset,
 } from './mediaService.js';
+import { callerSubject } from '../../host/requestSubject.js';
 
 const log = createLogger('features.media.routes');
 
@@ -103,6 +115,17 @@ function validateUpload(contentBase64: string, declaredType: string): { decodedB
  *  can use; every other org goes through the shared `requireOrgScope`. */
 const authorize = (req: Request, scope: Scope): Promise<CmsScopeCtx> =>
   requireCmsScope(req, scope);
+
+/** ADR 1211 D5.1 — the request's project filter for library reads (the serve
+ *  route's rule), so a list or get never hands out a URL the serve route refuses. */
+const readFilterOf = (req: Request, tenantId: string): ((a: MediaAsset) => Promise<boolean>) => assetReadFilter(tenantId, callerSubject(req));
+
+/** Get one asset the caller may read, else the uniform 404. */
+async function getReadableAsset(req: Request, tenantId: string, orgId: string, assetId: string): Promise<MediaAsset> {
+  const asset = await getAsset(tenantId, orgId, assetId);
+  if (!asset || !(await readFilterOf(req, tenantId)(asset))) throw new OpenwopError('not_found', 'Asset not found.', 404, { assetId });
+  return asset;
+}
 
 /** #5928 — the opt-in page of a list route: present only when `limit` or `cursor` is. */
 function pagingOf(req: Request): { limit?: number; cursor?: string } | null {
@@ -158,9 +181,11 @@ export function registerMediaRoutes(deps: RouteDeps): void {
   app.post(`${BASE}/assets`, async (req, res, next) => {
     try {
       const { user, orgId, tenantId } = await authorize(req, 'workspace:write');
-      const body = (req.body ?? {}) as { contentBase64?: unknown; contentType?: unknown; name?: unknown; collectionId?: unknown; tags?: unknown; lineage?: unknown; marketing?: unknown };
+      const body = (req.body ?? {}) as { contentBase64?: unknown; contentType?: unknown; name?: unknown; collectionId?: unknown; tags?: unknown; lineage?: unknown; marketing?: unknown; ownerSubject?: unknown };
       const contentBase64 = requireString(body.contentBase64, 'contentBase64');
       const name = requireString(body.name, 'name');
+      // ADR 1211 D5.1 — an optional owning project, validated before anything is stored.
+      const ownerSubject = await resolveAssetOwnerSubject(tenantId, orgId, body.ownerSubject, { subject: user.userId });
       // Validate bytes + MIME, then check the org has capacity — BOTH before
       // storing, so a rejected upload never orphans bytes.
       const { decodedBytes, contentType } = validateUpload(contentBase64, requireString(body.contentType, 'contentType'));
@@ -168,7 +193,7 @@ export function registerMediaRoutes(deps: RouteDeps): void {
       // existing asset (200 + deduplicated) instead of a copy. Hash the decoded
       // bytes so re-encoding differences can't defeat it.
       const contentHash = createHash('sha256').update(Buffer.from(contentBase64, 'base64')).digest('hex');
-      const existing = await findAssetByContentHash(tenantId, orgId, contentHash, optString(body.collectionId));
+      const existing = await findAssetByContentHash(tenantId, orgId, contentHash, optString(body.collectionId), ownerSubject);
       if (existing) {
         // MEDIA-CODE-5 / CS-DATA-8 — a dedup hit merges the caller's NEW tags +
         // missing marketing-facet fields into the existing row (existing values
@@ -178,11 +203,12 @@ export function registerMediaRoutes(deps: RouteDeps): void {
         return;
       }
       const asset = await withOrgCapacity(tenantId, orgId, decodedBytes, async () => {
-        const stored = await mediaStorage.put(tenantId, { contentBase64, contentType });
+        const stored = await mediaStorage.put(tenantId, { contentBase64, contentType, owner: { orgId, ...(ownerSubject ? { ownerSubject } : {}) } }); // ADR 1211 D4/D5.1
         return createAsset({
           tenantId,
           orgId,
           ...(optString(body.collectionId) ? { collectionId: optString(body.collectionId) } : {}),
+          ...(ownerSubject ? { ownerSubject } : {}),
           name,
           contentType,
           sizeBytes: stored.sizeBytes,
@@ -211,8 +237,10 @@ export function registerMediaRoutes(deps: RouteDeps): void {
   app.post(`${BASE}/assets/bulk`, async (req, res, next) => {
     try {
       const { user, orgId, tenantId } = await authorize(req, 'workspace:write');
-      const body = (req.body ?? {}) as { items?: unknown; collectionId?: unknown };
+      const body = (req.body ?? {}) as { items?: unknown; collectionId?: unknown; ownerSubject?: unknown };
       const items = Array.isArray(body.items) ? body.items : [];
+      // ADR 1211 D5.1 — one owning project for every item, validated once, up front.
+      const ownerSubject = await resolveAssetOwnerSubject(tenantId, orgId, body.ownerSubject, { subject: user.userId });
       if (items.length === 0 || items.length > 20) {
         throw new OpenwopError('validation_error', '`items` MUST hold 1–20 uploads.', 400, { field: 'items' });
       }
@@ -224,7 +252,7 @@ export function registerMediaRoutes(deps: RouteDeps): void {
           const name = requireString(it.name, 'name');
           const { decodedBytes, contentType } = validateUpload(contentBase64, requireString(it.contentType, 'contentType'));
           const contentHash = createHash('sha256').update(Buffer.from(contentBase64, 'base64')).digest('hex');
-          const existing = await findAssetByContentHash(tenantId, orgId, contentHash, optString(body.collectionId));
+          const existing = await findAssetByContentHash(tenantId, orgId, contentHash, optString(body.collectionId), ownerSubject);
           if (existing) {
             // MEDIA-CODE-5 — merge the item's EXPLICIT tags into the existing row.
             const merged = await mergeAssetMetadataOnDedup(existing, { tags: it.tags });
@@ -234,10 +262,11 @@ export function registerMediaRoutes(deps: RouteDeps): void {
           const fileTags = parseFilenameTags(name);
           const givenTags = Array.isArray(it.tags) ? it.tags.filter((t): t is string => typeof t === 'string') : [];
           const asset = await withOrgCapacity(tenantId, orgId, decodedBytes, async () => {
-            const stored = await mediaStorage.put(tenantId, { contentBase64, contentType });
+            const stored = await mediaStorage.put(tenantId, { contentBase64, contentType, owner: { orgId, ...(ownerSubject ? { ownerSubject } : {}) } }); // ADR 1211 D4/D5.1
             return createAsset({
               tenantId, orgId,
               ...(optString(body.collectionId) ? { collectionId: optString(body.collectionId) } : {}),
+              ...(ownerSubject ? { ownerSubject } : {}),
               name, contentType,
               sizeBytes: stored.sizeBytes, storageRef: stored.storageRef, serveToken: stored.serveToken,
               tags: [...givenTags, ...fileTags],
@@ -269,7 +298,7 @@ export function registerMediaRoutes(deps: RouteDeps): void {
         ...(Array.isArray(body.personaIds) ? { personaIds: body.personaIds.filter((x): x is string => typeof x === 'string') } : {}),
         ...(optString(body.collectionId) ? { collectionId: optString(body.collectionId) } : {}),
         ...(typeof body.limit === 'number' ? { limit: body.limit } : {}),
-      });
+      }, readFilterOf(req, tenantId)); // ADR 1211 D5.1
       res.json(result);
     } catch (err) {
       next(err);
@@ -291,10 +320,10 @@ export function registerMediaRoutes(deps: RouteDeps): void {
       const paging = pagingOf(req);
       if (paging) {
         const page = await listAssetsPage(tenantId, orgId, { ...filter, ...paging });
-        res.json({ ...page, assets: page.assets.map(viewAsset) });
+        res.json({ ...page, assets: (await filterReadableAssets(page.assets, readFilterOf(req, tenantId))).map(viewAsset) }); // ADR 1211 D5.1
         return;
       }
-      res.json({ assets: (await listAssets(tenantId, orgId, filter)).map(viewAsset) });
+      res.json({ assets: (await filterReadableAssets(await listAssets(tenantId, orgId, filter), readFilterOf(req, tenantId))).map(viewAsset) }); // ADR 1211 D5.1
     } catch (err) {
       next(err);
     }
@@ -303,9 +332,7 @@ export function registerMediaRoutes(deps: RouteDeps): void {
   app.get(`${BASE}/assets/:assetId`, async (req, res, next) => {
     try {
       const { orgId, tenantId } = await authorize(req, 'workspace:read');
-      const asset = await getAsset(tenantId, orgId, req.params.assetId);
-      if (!asset) throw new OpenwopError('not_found', 'Asset not found.', 404, { assetId: req.params.assetId });
-      res.json(viewAsset(asset));
+      res.json(viewAsset(await getReadableAsset(req, tenantId, orgId, req.params.assetId))); // ADR 1211 D5.1
     } catch (err) {
       next(err);
     }
@@ -313,8 +340,16 @@ export function registerMediaRoutes(deps: RouteDeps): void {
 
   app.patch(`${BASE}/assets/:assetId`, async (req, res, next) => {
     try {
-      const { orgId, tenantId } = await authorize(req, 'workspace:write');
-      const body = (req.body ?? {}) as { name?: unknown; tags?: unknown; collectionId?: unknown; lineage?: unknown; marketing?: unknown; renditions?: unknown; altText?: unknown; altTextSource?: unknown };
+      const { user, orgId, tenantId } = await authorize(req, 'workspace:write');
+      const body = (req.body ?? {}) as { name?: unknown; tags?: unknown; collectionId?: unknown; lineage?: unknown; marketing?: unknown; renditions?: unknown; altText?: unknown; altTextSource?: unknown; ownerSubject?: unknown };
+      // ADR 1211 D5.1 — a project asset the caller cannot read is absent to every verb.
+      await getReadableAsset(req, tenantId, orgId, req.params.assetId);
+      // ADR 1211 D5.1 — `ownerSubject` (an object, or null to clear) re-points the
+      // asset and re-stamps its bytes; write on both the old and the new project.
+      if ('ownerSubject' in body) {
+        const moved = await setAssetOwnerSubject(tenantId, orgId, req.params.assetId, body.ownerSubject, { subject: user.userId });
+        if (!moved) throw new OpenwopError('not_found', 'Asset not found.', 404, { assetId: req.params.assetId });
+      }
       const patch: { name?: string; tags?: unknown; collectionId?: string | null; lineage?: unknown; marketing?: unknown; renditions?: unknown; altText?: string | null; altTextSource?: unknown } = {};
       if (typeof body.name === 'string') patch.name = body.name;
       if (body.tags !== undefined) patch.tags = body.tags;
@@ -335,6 +370,7 @@ export function registerMediaRoutes(deps: RouteDeps): void {
   app.delete(`${BASE}/assets/:assetId`, async (req, res, next) => {
     try {
       const { orgId, tenantId } = await authorize(req, 'workspace:write');
+      await getReadableAsset(req, tenantId, orgId, req.params.assetId); // ADR 1211 D5.1
       const ok = await deleteAsset(tenantId, orgId, req.params.assetId);
       if (!ok) throw new OpenwopError('not_found', 'Asset not found.', 404, { assetId: req.params.assetId });
       res.status(204).end();
@@ -347,6 +383,7 @@ export function registerMediaRoutes(deps: RouteDeps): void {
   app.post(`${BASE}/assets/:assetId/autotag`, async (req, res, next) => {
     try {
       const { orgId, tenantId } = await authorize(req, 'workspace:write');
+      await getReadableAsset(req, tenantId, orgId, req.params.assetId); // ADR 1211 D5.1
       const proposal = await autotagAsset(tenantId, orgId, req.params.assetId);
       res.json({ proposal });
     } catch (err) {
@@ -362,6 +399,7 @@ export function registerMediaRoutes(deps: RouteDeps): void {
     try {
       await requireFeatureEnabled(req, 'accessibility', 'Accessibility');
       const { user, orgId, tenantId } = await authorize(req, 'workspace:write');
+      await getReadableAsset(req, tenantId, orgId, req.params.assetId); // ADR 1211 D5.1
       const proposal = await generateAltText(tenantId, orgId, req.params.assetId, { actingSubject: user.userId });
       res.json({ proposal });
     } catch (err) {
@@ -372,6 +410,7 @@ export function registerMediaRoutes(deps: RouteDeps): void {
   app.post(`${BASE}/assets/:assetId/use`, async (req, res, next) => {
     try {
       const { orgId, tenantId } = await authorize(req, 'workspace:write');
+      await getReadableAsset(req, tenantId, orgId, req.params.assetId); // ADR 1211 D5.1
       const updated = await markUsed(tenantId, orgId, req.params.assetId);
       if (!updated) throw new OpenwopError('not_found', 'Asset not found.', 404, { assetId: req.params.assetId });
       res.json(viewAsset(updated));
@@ -389,12 +428,13 @@ export function registerMediaRoutes(deps: RouteDeps): void {
   app.get(`${BASE}/assets/:assetId/provenance`, async (req, res, next) => {
     try {
       const { orgId, tenantId } = await authorize(req, 'workspace:read');
-      const asset = await getAsset(tenantId, orgId, req.params.assetId);
-      if (!asset) throw new OpenwopError('not_found', 'Asset not found.', 404, { assetId: req.params.assetId });
+      const readable = readFilterOf(req, tenantId);
+      const asset = await getReadableAsset(req, tenantId, orgId, req.params.assetId); // ADR 1211 D5.1
       const g = asset.lineage?.grounding;
       const verdict = g?.fidelity ? await getVerdict(tenantId, orgId, g.fidelity.verdictId).catch(() => null) : null;
       const sources = await Promise.all((g?.sources ?? []).map(async (src) => {
-        const a = await getAsset(tenantId, orgId, src.assetId);
+        const found = await getAsset(tenantId, orgId, src.assetId);
+        const a = found && (await readable(found)) ? found : null; // ADR 1211 D5.1 — an unreadable source reads `present:false`
         return a && (!a.contentHash || a.contentHash === src.sha256) // rows predating the hash facet carry none
           ? { assetId: src.assetId, sha256: src.sha256, present: true, name: a.name, contentType: a.contentType, serveUrl: viewAsset(a).serveUrl }
           : { assetId: src.assetId, sha256: src.sha256, present: false };
@@ -416,6 +456,7 @@ export function registerMediaRoutes(deps: RouteDeps): void {
   app.get(`${BASE}/assets/:assetId/usage`, async (req, res, next) => {
     try {
       const { orgId, tenantId } = await authorize(req, 'workspace:read');
+      await getReadableAsset(req, tenantId, orgId, req.params.assetId); // ADR 1211 D5.1
       const usage = await listUsageForAsset(tenantId, orgId, req.params.assetId);
       if (!usage) throw new OpenwopError('not_found', 'Asset not found.', 404, { assetId: req.params.assetId });
       res.json({ usage });

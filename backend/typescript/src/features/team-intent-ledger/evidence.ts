@@ -9,6 +9,7 @@
  */
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { usageEvidenceStore } from '../../host/usageEvidence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { requireSuperadmin } from '../../host/superadmin.js';
 import { vendorPath } from '../../middleware/protocolVersion.js';
 
@@ -16,6 +17,9 @@ import { vendorPath } from '../../middleware/protocolVersion.js';
 export const TEAM_LEDGER_STAMP_SHAPE = 1;
 
 export const ledgerEvidence = usageEvidenceStore('team-ledger:evidence');
+declareCollection('team-ledger:evidence', { // ADR 1169 P2
+  owner: 'team-intent-ledger', description: 'Usage evidence for the ledger protocol tripwire: per project, the first and last stamped run, the distinct days and the ledger versions seen', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'counts and dates kept as tripwire evidence; no delete path' },
+});
 
 export function registerLedgerEvidenceRoute(deps: RouteDeps): void {
   deps.app.get(vendorPath('/team-ledger/evidence'), async (req, res, next) => {

@@ -25,6 +25,8 @@ import { emitCost } from '../observability/costEmitter.js';
 import { createLogger } from '../observability/logger.js';
 import { registerCallAiFixtureNode } from './conformanceCallAiFixture.js';
 import { DurableCollection } from '../host/hostExtPersistence.js';
+import { declareCollection } from '../host/dataCatalog.js';
+import { registerKvAgeOut } from '../host/kvAgeOut.js';
 import { invokeWithConnectionPrompt, resolveCapabilityWithPrompt } from '../host/connectionInterrupt.js';
 import { priorSend, recordSend } from '../host/emailSentLedger.js';
 import { refuseUnknownRejectionPolicy } from '../host/reviewDecisionLedger.js';
@@ -75,6 +77,7 @@ import { registerConformanceMcpInvokeNode } from './conformanceMcpInvokeNode.js'
 import { enterprisePosture } from '../host/deployPosture.js';
 import { diagnoseEmptyCompletion } from './emptyCompletionDiagnostic.js';
 import { storeMediaAsset, resolveMediaAsset, writeMemoryEntryRedacted, MEMORY_DEMO_REF } from '../host/inMemorySurfaces.js';
+import { ownerFromRun } from '../host/assetOwnerOfRun.js';
 import { tryDurableStorage } from '../host/durable/durableStore.js';
 import { runOwner } from '../host/runOwner.js';
 import { ALLOWED_UPLOAD_MIME, isAllowedUploadMime } from '../host/allowedUploadMime.js';
@@ -2518,7 +2521,7 @@ const imageEmitNode: NodeModule = {
       return { status: 'failure', error: { code: 'validation_error', message: `mimeType must be an image type the host serves (${[...ALLOWED_UPLOAD_MIME].filter((m) => m.startsWith('image/')).join(', ')}).` } };
     }
 
-    const stored = await storeMediaAsset(ctx.tenantId, { contentBase64, contentType: mimeType });
+    const stored = await storeMediaAsset(ctx.tenantId, { contentBase64, contentType: mimeType, owner: await ownerFromRun(ctx.tenantId, ctx.runId) }); // ADR 1211 D4
 
     // RFC 0055 §C rule 1 + 3: reference the asset by its tenant-scoped URL,
     // never inline the binary. Payload conforms to the media.image schema
@@ -3597,26 +3600,67 @@ async function ticketingContext(ctx: NodeContext): Promise<{ provider: string; b
   return { provider, builder: TICKET_BUILDERS[provider]!, baseUrl, authScheme, fields };
 }
 
-// Fork-stable idempotency for ticket CREATE (mirrors ctx.ads dispatch): a create is
-// NOT idempotent (running twice = two tickets), so a :fork/retry must not duplicate.
-// Keyed on tenant + provider + baseUrl + summary + description; a prior record for the
-// tenant short-circuits with the recorded id/key. (Transition is a PATCH — idempotent —
-// so it needs no record.)
-interface TicketRecord { idemKey: string; tenantId: string; provider: string; id: string; key: string }
-const ticketsCreated = new DurableCollection<TicketRecord>('tickets:created', (r) => r.idemKey);
-function ticketIdemKey(tenantId: string, provider: string, baseUrl: string, summary: string, description: string): string {
-  return `ticket:${createHash('sha256').update(JSON.stringify([tenantId, provider, baseUrl, summary, description])).digest('hex')}`;
+/**
+ * The once-only key for a non-idempotent connector write (ticket create, time-off
+ * submit, ERP post). What the ledger is FOR: a `config.retry` re-attempt, or a
+ * same-runId recovery, of the SAME node execution must not write twice.
+ *
+ * Two shapes, and the order matters:
+ *
+ *  - `businessId` given (an invoice number, an external request id): the key is
+ *    tenant + `scope` + that id, with NO run. The caller has named the operation, so a
+ *    second run carrying the same id is the same operation and is reused.
+ *  - otherwise: tenant + run + node + loopback round + `scope`. A retry keeps all of
+ *    those (`attempt` is deliberately excluded), so it collides; a different run, or the
+ *    next round of a loop, is a different operation and writes.
+ *
+ * The data-catalog audit found the old keys were `scope` alone, kept forever: a
+ * second real bill to the same vendor for the same amount came back `reused` and was
+ * never posted, and a resubmitted time-off request or an identical new ticket was
+ * swallowed.
+ *
+ * Replay is NOT this ledger's job. The three nodes are classified side-effecting
+ * (ADR 0341), so a `replay` fork serves the source run's recorded outcome and never
+ * executes them. A `branch` fork re-executes live by design (a new decision point,
+ * like `core.email.send`): it writes again unless the caller supplied a business id.
+ */
+function connectorWriteKey(ns: string, ctx: NodeContext, scope: readonly unknown[], businessId: string): string {
+  const basis = businessId
+    ? ['id', ctx.tenantId, ...scope, businessId]
+    : ['run', ctx.tenantId, ctx.runId, ctx.nodeId, ctx.loopback?.round ?? 0, ...scope];
+  return `${ns}:${createHash('sha256').update(JSON.stringify(basis)).digest('hex')}`;
 }
+/** Bounded retention for the three ledgers (ADR 0380 kv age-out). A run's retries
+ *  land within minutes, so the TTL only bounds how long a caller-supplied business id
+ *  keeps deduping across runs. Rows written before `createdAt` existed carry the old
+ *  content-only keys, which no new write can match; they are stamped on first sight
+ *  and age out from then. */
+const CONNECTOR_LEDGER_TTL_DAYS = { erp: 400, hris: 180, tickets: 180 } as const;
+
+// Ticket CREATE is not idempotent (running twice = two tickets): keyed by
+// `connectorWriteKey` (business id `externalId`). A prior record for the tenant
+// short-circuits with the recorded id/key. (Transition is a PATCH — idempotent — so it
+// needs no record.)
+interface TicketRecord { idemKey: string; tenantId: string; provider: string; id: string; key: string; runId?: string; createdAt?: string }
+const ticketsCreated = new DurableCollection<TicketRecord>('tickets:created', (r) => r.idemKey);
+declareCollection('tickets:created', { // ADR 1169 P2
+  owner: 'host', description: 'The once-only record of one ticket created through a ticketing connector: a hash of tenant and the caller external id, or of run, node and loopback round plus provider, base URL, summary and description; the created ticket id and key', tenantKey: 'field', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 180 },
+});
+registerKvAgeOut({ id: 'tickets:created', prefix: 'hostext:tickets:created:', ttlDays: CONNECTOR_LEDGER_TTL_DAYS.tickets, timestampField: 'createdAt', stampMissingTimestamp: true });
 
 const ticketCreateNode: NodeModule = {
   typeId: 'core.openwop.connectors.ticket-create',
   version: '1.0.0',
+  // A replay serves the recorded outcome; the run-scoped ledger key cannot (see
+  // `connectorWriteKey`). Without this a replay fork would reach `brokeredFetch`'s
+  // backstop and throw.
+  sideEffecting: true,
   async execute(ctx) {
     if (!ctx.connectors) return { status: 'failure', error: { code: 'host_capability_missing', message: 'host.connectors surface is not available.' } };
     const t = await ticketingContext(ctx);
     if (!t || !t.fields.summary) return { status: 'success', outputs: { connected: false, created: false } };
     // Idempotency: a prior create for this key (same tenant) is reused, never re-created.
-    const idemKey = ticketIdemKey(ctx.tenantId, t.provider, t.baseUrl, t.fields.summary, t.fields.description ?? '');
+    const idemKey = connectorWriteKey('ticket', ctx, [t.provider, t.baseUrl, t.fields.summary, t.fields.description ?? ''], t.fields.externalId || '');
     const prior = await ticketsCreated.get(idemKey).catch(() => undefined);
     if (prior && prior.tenantId === ctx.tenantId) {
       return { status: 'success', outputs: { connected: true, created: true, reused: true, provider: prior.provider, id: prior.id, key: prior.key } };
@@ -3625,10 +3669,10 @@ const ticketCreateNode: NodeModule = {
     const r = await ctx.connectors.invoke(t.provider, { url: req.url, method: req.method, body: req.body, contentType: 'application/json', authScheme: t.authScheme });
     if (!r.ok) return { status: 'failure', error: { code: r.error ?? 'connector_request_failed', message: `Ticket create failed (${r.error ?? `HTTP ${r.status ?? '?'}`}).` } };
     const created = t.builder.createResult(r.data);
-    // Persist the fork-stable record so a retry/fork short-circuits (best-effort; the
+    // Persist the run-scoped record so a retry / same-run recovery short-circuits (best-effort; the
     // ticket already exists, so a storage hiccup must not fail the node — log instead).
-    try { await ticketsCreated.put({ idemKey, tenantId: ctx.tenantId, provider: t.provider, id: created.id, key: created.key }); }
-    catch (e) { hostLog.warn('ticket idempotency record write failed — a retry/fork may duplicate this ticket', { idemKey, error: e instanceof Error ? e.message : String(e) }); }
+    try { await ticketsCreated.put({ idemKey, tenantId: ctx.tenantId, provider: t.provider, id: created.id, key: created.key, runId: ctx.runId, createdAt: new Date().toISOString() }); }
+    catch (e) { hostLog.warn('ticket idempotency record write failed — a retry / same-run recovery may duplicate this ticket', { idemKey, error: e instanceof Error ? e.message : String(e) }); }
     return { status: 'success', outputs: { connected: true, created: true, reused: false, provider: t.provider, ...created } };
   },
 };
@@ -3661,12 +3705,18 @@ const ticketTransitionNode: NodeModule = {
  * they REMAIN recommend-only even with `dryRun:false` (reported honestly). Fails SAFE.
  */
 const HRIS_ACTIONS = new Set(['create-worker', 'terminate-worker', 'submit-time-off']);
-interface TimeOffRecord { idemKey: string; tenantId: string }
+interface TimeOffRecord { idemKey: string; tenantId: string; runId?: string; createdAt?: string }
 const timeOffSubmitted = new DurableCollection<TimeOffRecord>('hris:timeoff', (r) => r.idemKey);
+declareCollection('hris:timeoff', { // ADR 1169 P2
+  owner: 'host', description: 'The once-only record of one time-off request submitted to an HRIS: a hash of tenant and the caller request id, or of run, node and loopback round plus worker, base URL, date and type', tenantKey: 'field', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 180 },
+});
+registerKvAgeOut({ id: 'hris:timeoff', prefix: 'hostext:hris:timeoff:', ttlDays: CONNECTOR_LEDGER_TTL_DAYS.hris, timestampField: 'createdAt', stampMissingTimestamp: true });
 
 const hrisActionNode: NodeModule = {
   typeId: 'core.openwop.connectors.hris-action',
   version: '1.0.0',
+  // Replay serves the recorded outcome (see `connectorWriteKey`).
+  sideEffecting: true,
   async execute(ctx) {
     const cfg = (ctx.config ?? {}) as Record<string, unknown>;
     const inputs = (ctx.inputs ?? {}) as Record<string, unknown>;
@@ -3700,9 +3750,9 @@ const hrisActionNode: NodeModule = {
       return recommend();
     }
 
-    // Idempotent submit (a time-off request is not idempotent — a fork/retry must not
-    // double-submit). Keyed on tenant + worker + baseUrl + date + type.
-    const idemKey = `hris:timeoff:${createHash('sha256').update(JSON.stringify([ctx.tenantId, workerId, baseUrl, fields.date, fields.timeOffType ?? ''])).digest('hex')}`;
+    // Idempotent submit (a time-off request is not idempotent — a retry must not
+    // double-submit). `connectorWriteKey`: business id `requestId` / `externalId`.
+    const idemKey = connectorWriteKey('hris:timeoff', ctx, [workerId, baseUrl, fields.date, fields.timeOffType ?? ''], fields.requestId || fields.externalId || '');
     const prior = await timeOffSubmitted.get(idemKey).catch(() => undefined);
     if (prior && prior.tenantId === ctx.tenantId) {
       return { status: 'success', outputs: { connected: true, applied: true, reused: true, provider, planned: { action, fields } } };
@@ -3711,8 +3761,8 @@ const hrisActionNode: NodeModule = {
     const body = JSON.stringify({ days: [{ date: fields.date, dailyQuantity: fields.dailyQuantity || '8', ...(fields.timeOffType ? { timeOffType: { id: fields.timeOffType } } : {}), ...(fields.reason ? { reason: fields.reason } : {}) }] });
     const r = await ctx.connectors.invoke(provider, { url: `${baseUrl}/workers/${encodeURIComponent(workerId)}/requestTimeOff`, method: 'POST', body, contentType: 'application/json', authScheme: 'bearer' });
     if (!r.ok) return { status: 'failure', error: { code: r.error ?? 'connector_request_failed', message: `Time-off submit failed (${r.error ?? `HTTP ${r.status ?? '?'}`}).` } };
-    try { await timeOffSubmitted.put({ idemKey, tenantId: ctx.tenantId }); }
-    catch (e) { hostLog.warn('hris time-off idempotency record write failed — a retry/fork may double-submit', { idemKey, error: e instanceof Error ? e.message : String(e) }); }
+    try { await timeOffSubmitted.put({ idemKey, tenantId: ctx.tenantId, runId: ctx.runId, createdAt: new Date().toISOString() }); }
+    catch (e) { hostLog.warn('hris time-off idempotency record write failed — a retry / same-run recovery may double-submit', { idemKey, error: e instanceof Error ? e.message : String(e) }); }
     return { status: 'success', outputs: { connected: true, applied: true, reused: false, provider, planned: { action, fields } } };
   },
 };
@@ -3776,12 +3826,19 @@ const ERP_READ_BUILDERS: Record<string, Record<string, (f: Record<string, string
     },
   },
 };
-interface ErpPostRecord { idemKey: string; tenantId: string; recordId: string }
+interface ErpPostRecord { idemKey: string; tenantId: string; recordId: string; runId?: string; createdAt?: string }
 const erpPosted = new DurableCollection<ErpPostRecord>('erp:posted', (r) => r.idemKey);
+declareCollection('erp:posted', { // ADR 1169 P2
+  owner: 'host', description: 'The once-only record of one bill or expense report posted to an ERP: a hash of tenant, vendor or employee and the invoice or external id, or of run, node and loopback round plus the content; the ERP record id it created', tenantKey: 'field', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 400 },
+});
+registerKvAgeOut({ id: 'erp:posted', prefix: 'hostext:erp:posted:', ttlDays: CONNECTOR_LEDGER_TTL_DAYS.erp, timestampField: 'createdAt', stampMissingTimestamp: true });
 
 const erpActionNode: NodeModule = {
   typeId: 'core.openwop.connectors.erp-action',
   version: '1.0.0',
+  // Money-posting writes: a replay serves the recorded outcome (see
+  // `connectorWriteKey`). Reads are served too, which only reproduces the source rows.
+  sideEffecting: true,
   async execute(ctx) {
     const cfg = (ctx.config ?? {}) as Record<string, unknown>;
     const inputs = (ctx.inputs ?? {}) as Record<string, unknown>;
@@ -3827,12 +3884,16 @@ const erpActionNode: NodeModule = {
       return { status: 'success', outputs: { connected: true, applied: false, dispatched: true, provider, action, result } };
     }
 
-    // WRITE dispatch (money-posting). Idempotent (a vendor bill / expense report is not
-    // idempotent — a fork/retry must not double-post). Keyed on tenant + provider +
-    // baseUrl + action + the money fields.
+    // WRITE dispatch (money-posting). A vendor bill / expense report is not idempotent —
+    // a retry must not double-post. `connectorWriteKey`: business id `invoiceNumber` /
+    // `externalId`, scoped to the party (two vendors may both send invoice 1001). The
+    // amount is in the run-scoped key only: one invoice number re-sent with a corrected
+    // amount is still that invoice.
     const build = writeBuild;
     if (!build) return recommend(); // unreachable (guard above ensures a builder), narrows the type
-    const idemKey = `erp:${createHash('sha256').update(JSON.stringify([ctx.tenantId, provider, baseUrl, action, fields.vendorId ?? fields.employeeId ?? '', fields.amount ?? ''])).digest('hex')}`;
+    const party = fields.vendorId ?? fields.employeeId ?? '';
+    const businessId = fields.invoiceNumber || fields.externalId || '';
+    const idemKey = connectorWriteKey('erp', ctx, businessId ? [provider, baseUrl, action, party] : [provider, baseUrl, action, party, fields.amount ?? ''], businessId);
     const prior = await erpPosted.get(idemKey).catch(() => undefined);
     if (prior && prior.tenantId === ctx.tenantId) {
       return { status: 'success', outputs: { connected: true, applied: true, reused: true, provider, recordId: prior.recordId, planned: { action, fields } } };
@@ -3841,8 +3902,8 @@ const erpActionNode: NodeModule = {
     const r = await ctx.connectors.invoke(provider!, { url: req.url, method: 'POST', body: req.body, contentType: 'application/json', authScheme: 'bearer' });
     if (!r.ok) return { status: 'failure', error: { code: r.error ?? 'connector_request_failed', message: `ERP ${action} failed (${r.error ?? `HTTP ${r.status ?? '?'}`}).` } };
     const recordId = s((r.data as { id?: string })?.id);
-    try { await erpPosted.put({ idemKey, tenantId: ctx.tenantId, recordId }); }
-    catch (e) { hostLog.warn('erp idempotency record write failed — a retry/fork may double-post', { idemKey, error: e instanceof Error ? e.message : String(e) }); }
+    try { await erpPosted.put({ idemKey, tenantId: ctx.tenantId, recordId, runId: ctx.runId, createdAt: new Date().toISOString() }); }
+    catch (e) { hostLog.warn('erp idempotency record write failed — a retry / same-run recovery may double-post', { idemKey, error: e instanceof Error ? e.message : String(e) }); }
     return { status: 'success', outputs: { connected: true, applied: true, reused: false, provider, recordId, planned: { action, fields } } };
   },
 };

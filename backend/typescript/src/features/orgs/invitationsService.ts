@@ -24,14 +24,16 @@
 import { randomUUID } from 'node:crypto';
 import { createLogger } from '../../observability/logger.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { hashToken, mintToken } from '../../host/capabilityToken.js';
 import { registerKvAgeOut } from '../../host/kvAgeOut.js';
-import { createMember, getOrg, isBuiltInRoleId, listMembers, type OrgMember } from '../../host/accessControlService.js';
+import { createMember, getOrg, isBuiltInRoleId, listMembers, onOrgDeleted, type OrgMember } from '../../host/accessControlService.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
 import { OpenwopError } from '../../types.js';
 import type { Storage } from '../../storage/storage.js';
 import type { HostEventOrigin } from '../../host/hostEventDispatcher.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { getEmailSettings } from '../email/emailService.js';
 import { isEmailVouched, type User } from '../users/usersService.js';
 import { deliverInviteEmail, type InviteDeliveryOutcome } from './inviteDelivery.js';
@@ -82,6 +84,9 @@ export type InvitationStatus = 'pending' | 'declined';
 export const invitationStatusOf = (inv: Pick<OrgInvitation, 'status'>): InvitationStatus => inv.status ?? 'pending';
 
 const invites = new DurableCollection<OrgInvitation>('orgs:invite', (i) => i.inviteId);
+declareCollection('orgs:invite', { // ADR 1169 P2
+  owner: 'orgs', description: 'One email invitation to join an org: recipient email, role, token hash, expiry, status and the inviter', tenantKey: 'field', pii: ['email', 'createdBy', 'createdByName'], erasure: 'eraser', retention: { kind: 'operational', days: 30 }, references: [{ field: 'orgId', target: 'access-orgs', onDelete: 'cascade' }],
+});
 /** grade-data (ADR 0448 §8) — hash→inviteId index so `acceptInvitation` is a
  *  point-get, honoring the capability-token "verify = hash then point-get"
  *  contract instead of a cross-tenant full scan on a PUBLIC accept path.
@@ -91,6 +96,9 @@ const invites = new DurableCollection<OrgInvitation>('orgs:invite', (i) => i.inv
  *  reclaims these rows via the content `tenantId` field (`purgeTenantRows`'s
  *  `jsonTenantId` probe — the same path the primary `orgs:invite` rides). */
 const inviteHashIndex = new DurableCollection<{ key: string; inviteId: string; tenantId: string; expiresAt: string }>('orgs:invite-hashidx', (r) => r.key);
+declareCollection('orgs:invite-hashidx', { // ADR 1169 P2
+  owner: 'orgs', description: 'The token hash of one invitation pointing at its invite id, with the tenant and expiry', tenantKey: 'field', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 30 }, references: [{ field: 'inviteId', target: 'orgs:invite', onDelete: 'cascade' }],
+});
 
 // Retention (IDN-3) — an EXPIRED invite is definitionally dead: `acceptInvitation`
 // rejects it (`expiresAt < now` → invalid) and an accepted invite is deleted at accept
@@ -383,6 +391,26 @@ export async function revokePendingInvitesBy(
   }
   return n;
 }
+
+/**
+ * RI-11 (ADR 1161) — an org's invitations go with the org. `deleteOrg`'s
+ * refuse-while-populated guard excludes `orgs:invite*` from its business-row
+ * count, so without this every pending or declined invite of a deleted org
+ * (and its hash-index row) stayed until the 30-day age-out. Row then index,
+ * `revokeInvitation`'s order. Idempotent; returns rows removed.
+ */
+export async function deleteOrgInvitations(tenantId: string, orgId: string): Promise<number> {
+  let n = 0;
+  for (const inv of await invites.list()) {
+    if (inv.tenantId !== tenantId || inv.orgId !== orgId) continue;
+    if (await invites.delete(inv.inviteId)) n += 1;
+    await inviteHashIndex.delete(inv.tokenHash);
+  }
+  return n;
+}
+// ADR 1191 review M4 — the token-hash index rows carry no `orgId`: each is reached
+// through its invite, so it is covered by key, not by a catalog reference.
+onOrgDeleted('orgs.invitations', (d) => deleteOrgInvitations(d.tenantId, d.orgId), { collections: ['orgs:invite', 'orgs:invite-hashidx'], keyedByOrg: ['orgs:invite-hashidx'] });
 
 /** What a token-holder is shown BEFORE they accept (UX_UPGRADE-invitations
  *  IN-G1). Deliberately small: the org they'd be joining, the role they'd get,
@@ -721,3 +749,40 @@ export async function __resetOrgInvites(): Promise<void> {
   await invites.__clear();
   await inviteHashIndex.__clear();
 }
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseOrgInvitationsSubject`, matched
+ * the SAME way (a lower-cased email key against `email`; the exact key against
+ * `createdBy`):
+ *  - `orgInvitationsReceived`: invitations sent to the person's address (org,
+ *    role, status, times). The inviter becomes `other-participant` and their
+ *    display name is left out;
+ *  - `orgInvitationsSent`: invitations the person sent (org, role, status,
+ *    times, their own display name). The recipient's address is someone else's
+ *    and becomes `other-participant`.
+ * Left out: the token hash and the claim mark. Read only.
+ */
+export async function exportOrgInvitationsSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const email = subjectKey.includes('@') ? subjectKey.trim().toLowerCase() : null;
+  const received: unknown[] = [];
+  const sent: unknown[] = [];
+  for (const inv of (await invites.list()).filter((i) => i.tenantId === tenantId)) {
+    const base = {
+      inviteId: inv.inviteId, orgId: inv.orgId, role: inv.role, status: inv.status ?? 'pending',
+      createdAt: inv.createdAt, expiresAt: inv.expiresAt, ...(inv.declinedAt !== undefined ? { declinedAt: inv.declinedAt } : {}),
+    };
+    if (email !== null && inv.email === email) {
+      received.push({ ...base, email: inv.email, ...(inv.createdBy !== undefined ? { createdBy: inv.createdBy === subjectKey ? inv.createdBy : 'other-participant' } : {}) });
+      continue;
+    }
+    if (inv.createdBy === subjectKey) {
+      sent.push({ ...base, email: 'other-participant', createdBy: inv.createdBy, ...(inv.createdByName !== undefined ? { createdByName: inv.createdByName } : {}) });
+    }
+  }
+  return {
+    ...(received.length ? { orgInvitationsReceived: received } : {}),
+    ...(sent.length ? { orgInvitationsSent: sent } : {}),
+  };
+}
+registerSubjectExporter(exportOrgInvitationsSubject, { mirrors: ['eraseOrgInvitationsSubject'] });

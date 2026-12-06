@@ -36,7 +36,7 @@ interface Body {
   sessions?: Array<{ sessionKey: string; messageCount: number }>; peerId?: string;
   connectorId?: string; enabled?: boolean; liveRelayDevices?: number; detail?: string; connectors?: unknown[];
   dmPolicy?: string; groupPolicy?: string; requireMention?: boolean; warning?: string;
-  ruleId?: string; rules?: Array<{ workflowId?: string }>; deleted?: boolean;
+  ruleId?: string; rules?: Array<{ workflowId?: string; agentId?: string }>; deleted?: boolean;
   identityId?: string; peers?: unknown[]; identities?: unknown[];
   entries?: Array<{ direction?: string; status?: string; peerId?: string; conversationId?: string }>;
   notifyId?: string; status?: string; components?: unknown[];
@@ -344,6 +344,18 @@ describe('messaging relay-gateway — routing rules', () => {
 
     const miss = await del('/routing/route_missing', OP);
     expect(miss.status).toBe(404);
+  });
+
+  it('stores an agent-only rule (ADR 1200 SEC-7 finding: workflow_id was NOT NULL)', async () => {
+    // Before sqlite mig 61 this POST answered 500 (NOT NULL constraint failed:
+    // messaging_routing_rules.workflow_id). The pg-mem twin is in
+    // messaging-agent-only-routing-rule.test.ts.
+    const r = await post('/routing', OP, { pattern: '*', agentId: 'core.openwop.agents.assistant', priority: 3 });
+    expect(r.status).toBe(201);
+    const rules = (await get('/routing', OP)).body.rules ?? [];
+    expect(rules).toHaveLength(1);
+    expect(rules[0]).toMatchObject({ agentId: 'core.openwop.agents.assistant' });
+    expect(rules[0]).not.toHaveProperty('workflowId');
   });
 
   it('rejects an unknown channel and a missing workflowId', async () => {

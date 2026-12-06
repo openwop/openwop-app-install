@@ -30,7 +30,7 @@ import type { EffectiveAccess } from './accessControlService.js';
 import { isTerminalRunStatus } from '@openwop/openwop';
 import { getApproval, listApprovals, getAssistantActionProjector, type PendingApproval, type ApprovalStatus } from './approvalService.js';
 import { getArtifact, getArtifactRevision } from './artifactProjection.js';
-import { tallyDecisions } from './reviewDecisionLedger.js';
+import { tallyDecisions, type DecisionTally } from './reviewDecisionLedger.js';
 import { getRegisteredWorkflowAsync } from './workflowsRegistry.js';
 import { definitionHashOf } from './definitionHash.js';
 import { staticCostFloor } from './workflowCostEstimate.js';
@@ -149,7 +149,13 @@ export interface ReviewRequest extends FeatureReviewFields {
    *  arms this projection does not re-derive, so it does not guess. */
   canDecide?: boolean;
   /** Multi-approver / quorum progress (ADR 0070), present only for a quorum gate. */
-  policy?: { requiredApprovals: number; approvals: number; rejections: number; rejectionPolicy?: string };
+  policy?: {
+    requiredApprovals: number; approvals: number; rejections: number; rejectionPolicy?: string;
+    /** ADR 0924 P2b (review L2) — a per-party gate's progress by party, so "2 of 2"
+     *  is never shown for two agency votes: each party's approvals against its own
+     *  minimum, from the party recorded on each vote. */
+    parties?: Array<{ party: 'agency' | 'client'; min: number; approvals: number }>;
+  };
   /** A human-readable one-liner for the card (the approval proposal / interrupt prompt). */
   summary?: string;
   /** ADR 0478 §3 — the proposing AGENT'S stated reasoning (attributed claim). */
@@ -525,13 +531,22 @@ async function withQuorumPolicy(review: ReviewRequest, it: InterruptRecord): Pro
   };
 }
 
+/** ADR 0924 P2b (review L2) — each listed party's approvals, or nothing for a gate without parties. */
+export function partyProgress(
+  perParty: ReadonlyArray<{ party: 'agency' | 'client'; min: number }> | undefined,
+  tally: Pick<DecisionTally, 'acceptsByParty'>,
+): { parties?: Array<{ party: 'agency' | 'client'; min: number; approvals: number }> } {
+  if (!perParty?.length) return {};
+  return { parties: perParty.map((p) => ({ party: p.party, min: p.min, approvals: tally.acceptsByParty?.[p.party]?.length ?? 0 })) };
+}
+
 /** Enrich an approval review with live quorum progress (ADR 0070) from the
  *  durable decision ledger, when the approval carries a multi-approver policy. */
 async function withApprovalQuorumPolicy(review: ReviewRequest, a: PendingApproval): Promise<ReviewRequest> {
   const required = a.policy && a.policy.requiredApprovals > 1 ? a.policy.requiredApprovals : 0;
   if (required === 0) return review;
   const tally = await tallyDecisions(a.approvalId);
-  return { ...review, policy: { requiredApprovals: required, approvals: tally.accepts.length, rejections: tally.rejects.length } };
+  return { ...review, policy: { requiredApprovals: required, approvals: tally.accepts.length, rejections: tally.rejects.length, ...partyProgress(a.policy?.perParty, tally) } };
 }
 
 /** Enrich a review's artifact-bound assets so a media asset (a generated

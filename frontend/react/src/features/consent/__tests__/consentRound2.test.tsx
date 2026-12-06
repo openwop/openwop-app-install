@@ -28,6 +28,7 @@ const getSubject = vi.fn();
 import { makeFeatureAccess } from '../../../featureToggles/__testing__/makeFeatureAccess.js';
 vi.mock('../consentClient.js', async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
+  listDsarRequests: vi.fn(async () => []),
   getPolicy: (...a: unknown[]) => getPolicy(...a),
   getAccess: vi.fn(async () => ({ canManage: true })), // ADR 0849 D1 — an admin by default
   setPolicy: (...a: unknown[]) => setPolicy(...a),
@@ -102,7 +103,7 @@ describe('CN-RACE-1 — an edit during load cannot be silently reverted', () => 
     // own `role="status"` skeleton (CN2UX-8), and `getByRole('status')` below found TWO
     // under some orders (/grade-tests w9 shuffle seed 1 — pre-existing on origin/main).
     // The policy read is still held, so the only status left is the policy card's.
-    await screen.findByLabelText(/subject key/i);
+    (await screen.findAllByLabelText(/subject key/i))[0]!;
 
     // While the policy is in flight there is NO editable default-mode control —
     // the page does not assert a value it does not have.
@@ -230,8 +231,8 @@ describe('CN-SP-5/6 — receipt lifecycle + named failures', () => {
       erasure: { total: 5, failed: 2, keysResolved: 1, resolverFailures: 1, failedFeatures: ['eraseSubjectKanban', 'identity-link-resolution'] },
     });
     renderPage();
-    await screen.findByLabelText(/subject key/i);
-    fireEvent.change(screen.getByLabelText(/subject key/i), { target: { value: 'user:x' } });
+    (await screen.findAllByLabelText(/subject key/i))[0]!;
+    fireEvent.change(screen.getAllByLabelText(/subject key/i)[0]!, { target: { value: 'user:x' } });
     fireEvent.click(screen.getByRole('button', { name: /erase/i }));
     await waitFor(() => expect(deleteSubject).toHaveBeenCalled());
     await screen.findByText(/eraseSubjectKanban, identity-link-resolution/);

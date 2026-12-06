@@ -17,8 +17,10 @@
  * grant cannot be written (ADR 0657 D10).
  */
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { onCrmRecordMerged } from '../../host/crmRecordLifecycle.js';
 import { OpenwopError } from '../../types.js';
 
@@ -32,6 +34,9 @@ export interface ClientChannelGrant {
 const key = (tenantId: string, orgId: string, subjectKey: string, channel: ClientConsentChannel): string =>
   JSON.stringify([tenantId, orgId, subjectKey, channel]);
 const grants = new DurableCollection<ClientChannelGrant>('consent:client-channel', (r) => key(r.tenantId, r.orgId, r.subjectKey, r.channel), undefined, (r) => r.tenantId);
+declareCollection('consent:client-channel', { // ADR 1169 P2
+  owner: 'consent', description: 'The SMS consent grant or withdrawal a client org recorded for one subject', tenantKey: 'indexed', pii: ['subjectKey'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until changed or the subject is erased' },
+});
 declarePiiFields('consent.client-channel', ['subjectKey'], { maskGloballyByFieldName: false });
 
 /** The client's grant for this subject and channel, or null. A point read. */
@@ -69,9 +74,25 @@ export async function eraseClientChannelGrants(tenantId: string, subjectKey: str
   if (failed > 0) throw new Error(`client channel grant erasure incomplete: ${failed} row(s) could not be deleted`);
 }
 
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseClientChannelGrants`, matched
+ * the SAME way (the tenant index, `subjectKey` equal to the key, exactly).
+ *  - `clientChannelConsent`: each per-client channel consent recorded for the
+ *    person: the client org, the channel, granted or withdrawn, the source, when.
+ * Read only.
+ */
+export async function exportClientChannelGrants(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const out = (await rowsForSubject(tenantId, subjectKey))
+    .sort((a, b) => a.orgId.localeCompare(b.orgId) || a.channel.localeCompare(b.channel))
+    .map((r) => ({ orgId: r.orgId, subjectKey: r.subjectKey, channel: r.channel, granted: r.granted, source: r.source, at: r.at }));
+  return out.length ? { clientChannelConsent: out } : {};
+}
+
 /** Registered at consent boot, toggle-independently (like the consent eraser). */
 export function registerClientChannelConsentLifecycle(): void {
   registerSubjectEraser(eraseClientChannelGrants);
+  registerSubjectExporter(exportClientChannelGrants, { mirrors: ['eraseClientChannelGrants'] });
   onCrmRecordMerged('consent-client-channel-merge', async ({ tenantId, entity, sourceId, survivorId }) => {
     if (entity !== 'contact' || !sourceId || !survivorId || sourceId === survivorId) return;
     for (const r of await rowsForSubject(tenantId, sourceId)) {

@@ -9,6 +9,22 @@ PR's own checks. Full gates, merge trains and deploys move to one nightly releas
 with an on-demand lane for urgent work. No cloud CI is adopted; the cost analysis below is
 for a later budget decision. Process and tooling only: no wire change, no RFC.
 
+> **CORRECTED 2026-11-30 (user decisions, given first-hand in openwop-app-14's session
+> ~01:30Z): the night-only schedule is RETIRED for trains, merges and deploys.** The user's
+> words: "a full lights-out software factory" with "little to no HITL". MEASURED the week
+> this ADR ran: openwop-app merged 2–22 PRs/day against 40–70 in mid-November, with 114
+> ready, mergeable PRs open, while the heavy slot sat free all day. Three decisions:
+> 1. **Trains and merges run whenever the heavy slot is free, day and night.** D2's per-PR
+>    bar still decides what is READY; only *when* changes.
+> 2. **Unattended deploys for all six repos.** The user creates
+>    `~/.config/openwop/approvals/<repo>` himself (an agent never writes it); while it exists,
+>    a green, verified train deploys at any hour.
+> 3. **No go-ahead for per-PR checks from anyone**, the release manager and casavoga-b0
+>    included. `scripts/heavy.sh` is the only arbiter. Review stays (casavoga-b0 reviews
+>    CasaVoga PRs); a slot GO does not.
+> The heavy slot, the swap floor, one release manager, the advisory-only rule and the
+> approval rule are unchanged. Operational detail: `docs/steward/RELEASE-MANAGER-RUNBOOK.md`.
+
 ## Context
 
 All gating runs locally on one MacBook Air (8 cores, 16 GB, swap often under 1 GB free). A
@@ -113,6 +129,13 @@ on the machine that holds the deployment role (D10; by default the build machine
    > night left". On an overfull night that lets one risky batch starve every other repo. The
    > order is now **short and safe first, risky last**: the docs-only and small batches ship
    > for certain, and a bisect late in the night delays only the repo that caused it.
+   >
+   > **CROSS-REFERENCE 2026-12-03 (ADR 1228):** docs-only PRs no longer ride a batch at all.
+   > A PR whose every path is an added or modified `docs/**/*.md` or the root `STATUS.md`
+   > merges through `scripts/docs-lane.sh` on a small exact gate (the static checks plus the
+   > tests whose Tracegate footprint reads those docs), and a train whose `main` moved only
+   > by such merges lands without a re-gate when no test of it can see them. The train
+   > remains the route for everything else.
 2. Cap each repo's batch at **8 PRs**, so one culprit costs at most about 4 sub-gates.
 3. On red, `merge-train.sh` bisects, merges the green halves and leaves the culprit open.
 4. Deploy each repo's gated tip (D5), verify each live site (`verify-deploy.sh` or the repo's
@@ -306,6 +329,20 @@ Expired sign-ins blocked two deploys for hours on 2026-11-27. On an unattended m
    point 5; tracegate-ci ships `examples/preflight-signins.sh`). It checks Google Cloud
    (`gcloud auth print-access-token`), Firebase (`firebase projects:list`) and GitHub
    (`gh auth status`), and posts a bus note naming any that failed.
+> **Correction (2026-11-28, Phase 1 of D11).** For the LAPTOP fleet this section's
+> hand-renewal is superseded: each app now has its own service account, a key minted
+> per machine (`~/.config/openwop/deploy/<project>.json`, mode 600), and a named
+> gcloud configuration, so the deploy path never uses a user token at all. Measured
+> cause: a user token expired overnight and the release bus went
+> `unavailable (Reauthentication failed)` while the keys sat unused — the keys only
+> covered deploys, not the bus. Implemented by `scripts/lib/firebase-identity.sh`
+> (firebase resolves `--account <sa>` against its own user store and refuses; a
+> signed-in user beats ADC), `scripts/setup-release-machine.sh` (writes and verifies
+> `release.env`, the repo list, approvals dir and the 23:00 timer) and
+> `scripts/night-run.sh` (D9's window, as a script — the night of 11-27/28 ran
+> nothing because no mechanism existed). Hand renewal below still applies to a
+> machine that cannot hold a key.
+
 2. **Renew from the Mac, headless.** Connect over Tailscale SSH, then on the deployment machine:
    - **Firebase:** `firebase login --reauth --no-localhost`. Open the printed link on the Mac,
      sign in, and paste the code back.
@@ -321,10 +358,10 @@ Expired sign-ins blocked two deploys for hours on 2026-11-27. On an unattended m
 
 ## Proposed amendments (review, 2026-11-27; each needs the user's yes)
 
-A review of D1–D11 found five gaps an unattended night exposes. Each is **Proposed** until the
-user accepts it.
+A review of D1–D11 found five gaps an unattended night exposes. The user accepted four and
+ADR 1169 superseded the fifth (2026-11-27).
 
-### D12. Verify or roll back (Proposed)
+### D12. Verify or roll back (Accepted 2026-11-27; implemented by ADR 1169 F5)
 
 A night deploy has no one watching. If its verify step fails (the commit stamp, readiness, the
 site bundle's content types), the deployer shifts traffic back **by name** to the kept previous
@@ -332,26 +369,26 @@ revision at once (`update-traffic --to-revisions <previous>=100`), confirms the 
 serving, and reports. It never retries a failed deploy in the same night. Today's deploys
 already keep the previous revision, so this adds a rule, not a mechanism.
 
-### D13. A deploy cutoff (Proposed)
+### D13. A deploy cutoff (Accepted 2026-11-27)
 
 No production deploy **starts** after 05:00 ET. A deploy needs about 30 minutes to build,
 shift and verify, and a problem found at 05:55 would sit unnoticed until the user wakes. A
 batch that merges after the cutoff deploys the next night, or on request.
 
-### D14. Migrations need their own yes (Proposed)
+### D14. Migrations need their own yes (Superseded 2026-11-27 by ADR 1169 F6: automatic migrations under expand/contract, a verified backup and a rehearsal)
 
 A deploy that runs a schema or app migration, or any other irreversible data change, is never
 covered by a standing nightly approval. It needs the user's yes for that deploy, naming the
 migration, and a database backup first. Rollback (D12) cannot undo a migration, which is why.
 
-### D15. The morning report reaches the user (Proposed)
+### D15. The morning report reaches the user (Accepted 2026-11-27; contents extended by ADR 1169 F7)
 
 A bus note is invisible to the user. At 06:00 ET the deployment-role holder writes the morning
 report to the shared release page: per repo, what merged (PR, sha), what deployed (revision,
 verified), what was pulled and why, what spilled to the next night, and what needs the user. It
 also sends one phone notification with the headline. The bus keeps the machine-readable copy.
 
-### D16. One automatic rerun for an infrastructure-shaped red (Proposed)
+### D16. One automatic rerun for an infrastructure-shaped red (Accepted 2026-11-27; used by ADR 1169 F3)
 
 A red whose failing files pass when run alone at the same tree, and whose output shows a timeout
 or a memory or worker error (the tracegate recheck already classifies this), gets **one**
@@ -437,4 +474,4 @@ Build fits only as overflow.
 - [ ] One service account per app project for the PC's deploys, or the user's own sign-in.
 - [ ] DeckTalk's Cloud Build spend until it has a home machine (D8).
 - [ ] A budget for a dedicated runner (D7, P6). Likely moot: the AMD PC is that runner.
-- [ ] D12–D16, the review's proposed amendments.
+- [x] D12, D13, D15, D16 accepted; D14 superseded by ADR 1169 (user, 2026-11-27: "yes to the open questions").

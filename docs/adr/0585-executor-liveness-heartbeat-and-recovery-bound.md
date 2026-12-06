@@ -498,3 +498,63 @@ precondition stops the next reader from looking at all.
 **P1 remains blocked** and is untouched by this. P2 was never downstream of it
 (§"P2 (advertise the recovery bound) is unaffected in principle"), which is why
 it could land while P1 waits on effect fencing.
+
+### Proposed correction — 2026-11-22: preserve and prioritize known lease loss
+
+The P0b quiet-abandon contract above remains the authority. Source review of the
+landing CMS guard found two signal boundaries that could erase its existing
+LeaseLostError: the publisher mapped it to publish_failed, and the normal pack
+loader mapped every non-suspend throw to a node failure. The bounded proposal
+transports the original no-code CMS candidate without changing its identity;
+the host loader alone authenticates instanceof LeaseLostError, matching runId
+and the existing hasLostDispatchLease flag. A name/shape is never authority.
+No public error code, NodeContext field, wire flag or second lease store is added.
+
+A further ordering defect remains even after signal preservation: the old loop
+can inspect a drained running snapshot and finalize failure before reaching its
+prelaunch lost-lease check. This proposal checks known loss before deadline
+handling, immediately after async renewal before another await, after the
+persisted-pause read before pause/disposition, and after a wait/race before
+timeout breach. The existing prelaunch check stays.
+All reuse hasLostDispatchLease and abandonLostLease; unaffected pause, duration,
+normal disposition, claims and retry policies are unchanged.
+
+Prospective real app/SQLite/normal-loader/executor witnesses cover a losing node
+that is the only terminal and one with a pending tail. An actual earlier CMS
+write mints a real compensation obligation; controlled markDispatchLeaseLost
+then reaches the actual CMS guard. Original-object identity, allowed-write count,
+actual node-task settlement, abandon result, no losing-owner terminal, unchanged
+CMS rows/obligation and no inverse invocation must agree. A non-lost failure
+positive must actually drive that inverse, so no-compensation is not a dead stub.
+This is a controlled signal, not a real two-instance claim/reclaim or fault proof.
+
+The in-process class-identity boundary is explicit. Current isolated broker
+responses serialize code/message and reconstruct a worker Error; they do not
+preserve this host class, so isolated lease-control handling remains a separate
+unresolved design/qualification frontier. The ordering fix covers already-known
+loss, not atomic fencing of an unobserved concurrent loss or universal closure
+of in-flight pure nodes. All new native and causal cases are UNRUN; this note
+preserves historical status and does not mark any new phase implemented.
+
+##### R2 bounded source addendum — 2026-11-22: isolated parent known-loss truth
+
+The in-process-only frontier in the preceding proposed correction is now
+addressed at SOURCE PROPOSAL level by the existing isolated parent dispatcher,
+not by transporting a class across the worker ABI. At dispatch entry before
+ordinary adapter admission, after awaited recorded/minted authority before
+issue, in the adapter catch before generic failure folding, and after adapter
+success before submitResult/write-behind, read this ctx.runId's existing host
+hasLostDispatchLease. When true, throw the real host LeaseLostError for the
+parent dispatch boundary. Retain issued-record cancel/release in finally.
+A worker name, code, error, or another run's flag has no abandonment authority.
+This check neither asserts an escaped dispatch effect nor changes replay policy,
+protocol fields, grants, token checks, adapter guarantees or variable-write rules.
+
+Eight prospective actual-parent/registry/submit witnesses use controlled adapter
+leaves; they are not real child workers or proof of brokered pending-call drain.
+A real-child host-call refusal/caught-success and pending-call rendezvous, actual
+child closure, natural heartbeat/reclaim/CAS-false, runtime fit and whole-mode
+qualification remain UNRUN. Known loss at these boundaries is not an atomic
+lease-conditioned durable transaction and cannot undo an undetected concurrent
+loss or settle an already-started host call. No callback or second loss store is
+added. This dated proposal preserves original status and implementation history.

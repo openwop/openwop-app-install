@@ -21,13 +21,18 @@ import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 
-export interface Res<T = any> { status: number; body: T }
+/**
+ * A response. The body is `unknown` unless the caller names its shape at the call
+ * site (`await c.get<{ items: Item[] }>(…)`). The default used to be `any`, so an
+ * untyped `.body.x` read typechecked silently (TST-OAS-1 / TST-OAW-3).
+ */
+export interface Res<T = unknown> { status: number; body: T }
 export interface Client {
-  get: (p: string) => Promise<Res>;
-  post: (p: string, b?: unknown) => Promise<Res>;
-  patch: (p: string, b?: unknown) => Promise<Res>;
-  put: (p: string, b?: unknown) => Promise<Res>;
-  del: (p: string) => Promise<Res>;
+  get: <T = unknown>(p: string) => Promise<Res<T>>;
+  post: <T = unknown>(p: string, b?: unknown) => Promise<Res<T>>;
+  patch: <T = unknown>(p: string, b?: unknown) => Promise<Res<T>>;
+  put: <T = unknown>(p: string, b?: unknown) => Promise<Res<T>>;
+  del: <T = unknown>(p: string) => Promise<Res<T>>;
 }
 
 /**
@@ -51,13 +56,20 @@ export async function bootPlanningApp(): Promise<{ base: string; close: () => Pr
  */
 export function makeClient(getBase: () => string): Client {
   let cookie = '';
-  const call = async (method: string, path: string, body?: unknown): Promise<Res> => {
+  // The one place a JSON body meets its declared shape: the caller names it.
+  const call = async <T>(method: string, path: string, body?: unknown): Promise<Res<T>> => {
     const res = await fetch(`${getBase()}${path}`, { method, headers: { 'content-type': 'application/json', ...(cookie ? { cookie } : {}) }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
     for (const ck of getSetCookies(res.headers) as string[]) { const m = /(__session=[^;]+)/.exec(ck); if (m) cookie = m[1]; }
     const out = res.status === 204 ? undefined : await res.json().catch(() => undefined);
-    return { status: res.status, body: out };
+    return { status: res.status, body: out as T };
   };
-  return { get: (p) => call('GET', p), post: (p, b) => call('POST', p, b), patch: (p, b) => call('PATCH', p, b), put: (p, b) => call('PUT', p, b), del: (p) => call('DELETE', p) };
+  return {
+    get: <T>(p: string) => call<T>('GET', p),
+    post: <T>(p: string, b?: unknown) => call<T>('POST', p, b),
+    patch: <T>(p: string, b?: unknown) => call<T>('PATCH', p, b),
+    put: <T>(p: string, b?: unknown) => call<T>('PUT', p, b),
+    del: <T>(p: string) => call<T>('DELETE', p),
+  };
 }
 
 /** Flip a feature toggle on/off by its registry id (no-op if the id is unknown). */

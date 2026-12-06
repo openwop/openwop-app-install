@@ -6,7 +6,7 @@
  */
 import type { BackendFeature } from '../types.js';
 import { registerServiceDeskRoutes } from './routes.js';
-import { registerServiceDeskIntake } from './intake.js';
+import { registerServiceDeskIntake, registerServiceDeskIntakeConfigErasure } from './intake.js';
 import { registerServiceDeskAgentTools } from './agentTools.js';
 import { buildServiceDeskSurface } from './surface.js';
 import { startSlaSweep } from './sla.js';
@@ -22,6 +22,7 @@ export const serviceDeskFeature: BackendFeature = {
     startSlaSweep(); // P4 — bounded timer-row sweep (never a ticket scan)
     registerServiceDeskWidgetRoutes(deps); // P5 — the public widget lane (double-toggle fail-closed)
     registerServiceDeskErasure(); // D8 (chat-first port) — DSAR redacts requester/customer PII in place
+    registerServiceDeskIntakeConfigErasure(); // ADR 1169/1170 CAT-9 — intake config `updatedBy`
   },
   surface: { id: 'service-desk', build: buildServiceDeskSurface },
   requiredPacks: [

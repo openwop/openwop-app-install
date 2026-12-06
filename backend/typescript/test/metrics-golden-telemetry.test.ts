@@ -41,7 +41,7 @@ import {
   type MetricEmission,
 } from '../src/observability/metrics.js';
 import { _resetRunStartsForTest, recordRunStarted, recordRunTerminal } from '../src/observability/metricSeams.js';
-import { canonicalRequestDigest } from '../src/host/idempotentResponse.js';
+import { claimIdempotentLedger, RUNS_IDEMPOTENT_ENDPOINT } from '../src/host/idempotentResponse.js';
 import type { Storage } from '../src/storage/storage.js';
 
 let app: Express;
@@ -259,6 +259,8 @@ describe('ADR 0556 P1 — RETRY: the same Idempotency-Key twice', () => {
     const retry = await startRun('adr0556.retry', { 'idempotency-key': key });
     expect(retry.status).toBe(201);
 
+    // ADR 1194 I1 — the label is the namespace a new row is INSERTED under, which
+    // is still the persisted spelling in I1; it moves to `POST:/runs` only at I2.
     expect(attrsOf('openwop.idempotency.claim')).toEqual([
       { endpoint: 'POST:/v1/runs', outcome: 'claimed' },
       { endpoint: 'POST:/v1/runs', outcome: 'replay' },
@@ -361,11 +363,11 @@ describe('ADR 0556 P1 — RECOVERY: a dead holder is reclaimed', () => {
     const body = { workflowId: 'adr0556.recover', inputs: {}, tenantId: '_anon' };
     // A claim that is ALREADY expired: a zero lease means `claim_expires_at`
     // equals a `createdAt` in the past, so the next claim sees a dead holder.
-    const seeded = await storage.claimIdempotentResponse({
+    const seeded = await claimIdempotentLedger(storage, {
       tenantId,
-      endpoint: 'POST:/v1/runs',
+      endpoint: RUNS_IDEMPOTENT_ENDPOINT,
       key,
-      requestDigest: canonicalRequestDigest(body, 'POST:/v1/runs'),
+      body,
       createdAt: new Date(Date.now() - 600_000).toISOString(),
       leaseMs: 0,
     });

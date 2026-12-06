@@ -24,8 +24,10 @@
  * that costs an offer.
  */
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { declarePiiFields } from '../../../host/dataClassification.js';
 import { registerSubjectEraser } from '../../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../../host/subjectExport.js';
 import { registerRetentionPurger, purgeRowsByAge } from '../../../host/retentionPurger.js';
 import { subjectKeyForms } from '../../../host/subjectErasureRedaction.js';
 
@@ -71,6 +73,9 @@ export const followUps = new DurableCollection<FollowUp>(
   undefined,
   (f) => f.tenantId,
 );
+declareCollection('job-search:followup', { // ADR 1169 P2
+  owner: 'job-search', description: 'One scheduled follow-up for one person\'s application at one pipeline stage: due time and completion', tenantKey: 'indexed', pii: ['subjectId', 'dealId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it' }, references: [{ field: 'dealId', target: 'crm:deal', onDelete: 'cascade' }],
+});
 
 declarePiiFields('job-search.followup', ['dealId']);
 
@@ -174,3 +179,18 @@ registerRetentionPurger({
       (id) => followUps.delete(id),
     ),
 });
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectFollowUps`, matched the
+ * SAME way (`subjectKeyForms` against `subjectId`, the tenant's prefix):
+ * `jobSearchFollowUps`, the person's follow-ups (deal, stage, due, done). Read only.
+ */
+export async function exportSubjectFollowUps(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const out = (await followUps.listByPrefix(`${tenantId}:`))
+    .filter((row) => row.tenantId === tenantId && forms.has(row.subjectId))
+    .map((row) => ({ dealId: row.dealId, stage: row.stage, subjectId: row.subjectId, dueAt: row.dueAt, createdAt: row.createdAt, ...(row.completedAt !== undefined ? { completedAt: row.completedAt } : {}) }));
+  return out.length ? { jobSearchFollowUps: out } : {};
+}
+registerSubjectExporter(exportSubjectFollowUps, { mirrors: ['eraseSubjectFollowUps'] });

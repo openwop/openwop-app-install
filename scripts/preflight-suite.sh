@@ -387,6 +387,24 @@ in_scope() {
   done
   return 1
 }
+# ADR 1166 D2: a full backend vitest takes the heavy slot in its globalSetup
+# (test/setup/queueBehindGate.ts), so until it holds the slot it is a `vitest run`
+# process PARKED on a heavy.sh child that is still waiting. Counting it would
+# deadlock a gate that holds the slot on a suite waiting for that very slot.
+# Parked = it has a heavy.sh child that is not the slot's owner.
+heavy_parked() {
+  local c owner
+  owner="$(sed -n 's/^pid=//p' "${OPENWOP_HEAVY_SLOT_DIR:-$HOME/.openwop-heavy-slot}/owner" 2>/dev/null | head -1)"
+  for c in $(pgrep -P "$1" 2>/dev/null); do
+    ps -ww -o command= -p "$c" 2>/dev/null | grep -qE '(scripts|probes)/heavy\.sh( |$)' || continue
+    [ "$c" = "$owner" ] || return 0
+  done
+  return 1
+}
+# A heavy.sh process (and any shell wrapping one) is a WAITER or a holder, never the
+# suite: its argv merely names the command it will run. Counting it deadlocked a
+# train that held the slot on waiters queued for that slot (2026-11-30, 40+ min).
+# While a holder runs, its child `node … vitest.mjs run` is matched on its own.
 scan_same_repo() {
   local pid cwd wt_root
   # shellcheck disable=SC2009  # pgrep -f would match this script's own argv
@@ -399,9 +417,11 @@ scan_same_repo() {
   ps -ww -Ao pid=,command= 2>/dev/null \
     | grep -E "$COMPETITOR_ARGV" \
     | grep -vE '^ *[0-9]+ +(/[^ ]*/)?grep( |$)' \
+    | grep -vE '(scripts|probes)/heavy\.sh( |$)' \
     | awk '{print $1}' \
     | while read -r pid; do
         in_scope "$pid" || continue
+        heavy_parked "$pid" && continue
         cwd=$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | tail -1)
         [ -n "$cwd" ] || continue
         wt_root=$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null) || continue
@@ -456,6 +476,7 @@ find_foreign() {
     | awk '{print $1}' \
     | while read -r pid; do
         in_scope "$pid" || continue
+        heavy_parked "$pid" && continue
         cwd=$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | tail -1)
         [ -n "$cwd" ] || continue
         [ -n "$MY_REPO" ] && [ "$(repo_id "$cwd")" = "$MY_REPO" ] && continue   # this repo: find_competitors' job
@@ -641,6 +662,7 @@ unclaimed_gates() {
   ps -ww -Ao pid=,etime=,command= 2>/dev/null \
     | grep -E 'scripts/ci\.sh( |$)' \
     | grep -vE '^ *[0-9]+ +[^ ]+ +(/[^ ]*/)?grep( |$)' \
+    | grep -vE '(scripts|probes)/heavy\.sh( |$)' \
     | awk '{print $1 "\t" $2}' \
     | while IFS=$'\t' read -r pid et; do
         in_scope "$pid" || continue

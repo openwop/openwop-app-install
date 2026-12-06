@@ -18,7 +18,10 @@
  */
 
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 
 export type TileSize = 'half' | 'full';
 
@@ -43,6 +46,9 @@ export interface DashboardLayout {
 export const MAX_TILES = 100;
 
 const layouts = new DurableCollection<DashboardLayout>('dashboardlayout', (l) => `${l.tenantId}:${l.subject}`);
+declareCollection('dashboardlayout', { // ADR 1169 P2
+  owner: 'dashboard', description: 'One user\'s dashboard layout in one workspace: which tiles are enabled, their order and size', tenantKey: 'id-prefix', pii: ['subject'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per user per workspace, overwritten on save and deleted on subject erasure' },
+});
 
 /** The caller's layout, or null when they have none yet (⇒ the FE derives
  *  defaults from the current registry — zero-write first paint). */
@@ -75,6 +81,9 @@ export interface DashboardNote {
 export const MAX_NOTE_CHARS = 4000;
 
 const notes = new DurableCollection<DashboardNote>('dashboardnote', (n) => `${n.tenantId}:${n.subject}`);
+declareCollection('dashboardnote', { // ADR 1169 P2
+  owner: 'dashboard', description: 'One user\'s personal dashboard note text in one workspace', tenantKey: 'id-prefix', pii: ['subject', 'text'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per user per workspace, overwritten on save and deleted on subject erasure' },
+});
 
 export async function getNote(tenantId: string, subject: string): Promise<DashboardNote | null> {
   return (await notes.get(`${tenantId}:${subject}`)) ?? null;
@@ -100,6 +109,9 @@ export interface DashboardBriefingConfig {
 }
 
 const briefings = new DurableCollection<DashboardBriefingConfig>('dashboardbriefing', (b) => `${b.tenantId}:${b.subject}`);
+declareCollection('dashboardbriefing', { // ADR 1169 P2
+  owner: 'dashboard', description: 'Which conversation one user\'s AI briefing tile shows in one workspace', tenantKey: 'id-prefix', pii: ['subject'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per user per workspace, overwritten on save and deleted on subject erasure' }, references: [{ field: 'conversationId', target: 'chat:conversation', onDelete: 'keep' }],
+});
 
 export async function getBriefingConfig(tenantId: string, subject: string): Promise<DashboardBriefingConfig | null> {
   return (await briefings.get(`${tenantId}:${subject}`)) ?? null;
@@ -116,10 +128,47 @@ export async function putBriefingConfig(tenantId: string, subject: string, conve
 // own CONTENT — a DSAR erasure must reach them. Same seam + semantics as the
 // comments eraser (DSAR subjectKey = the opaque userId): deterministic point
 // deletes, no scan. Idempotent (deleting absent rows is a no-op).
+// CAT-11 (ADR 1169/1170) — every spelling of the key: a row written under
+// `user:<id>` (or `user:user:<hash>`) is the same person's, and the exact-key
+// delete missed it.
 export async function eraseDashboardSubject(tenantId: string, subjectKey: string): Promise<void> {
-  if (!subjectKey) return; // fail-closed on a falsy subject
-  await layouts.delete(`${tenantId}:${subjectKey}`);
-  await notes.delete(`${tenantId}:${subjectKey}`);
-  await briefings.delete(`${tenantId}:${subjectKey}`);
+  if (!tenantId || !subjectKey) return; // fail-closed on a falsy tenant or subject
+  for (const form of subjectKeyForms(subjectKey).forms) {
+    await layouts.delete(`${tenantId}:${form}`);
+    await notes.delete(`${tenantId}:${form}`);
+    await briefings.delete(`${tenantId}:${form}`);
+  }
 }
 registerSubjectEraser(async function eraseDashboard(tenantId, subjectKey) { await eraseDashboardSubject(tenantId, subjectKey); });
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseDashboard`, read the SAME way
+ * (point reads of `${tenantId}:${form}` for every key form, no scan; a row whose stored
+ * tenant or subject differs is not returned).
+ *  - `dashboardLayout`: the person's tile layout in this workspace.
+ *  - `dashboardNote`: their personal note text.
+ *  - `dashboardBriefing`: which conversation their briefing tile shows.
+ * Read only.
+ */
+export async function exportDashboardSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const layoutRows: unknown[] = [];
+  const noteRows: unknown[] = [];
+  const briefingRows: unknown[] = [];
+  for (const form of subjectKeyForms(subjectKey).forms) {
+    const id = `${tenantId}:${form}`;
+    const mine = <T extends { tenantId: string; subject: string }>(r: T | null | undefined): r is T => !!r && r.tenantId === tenantId && r.subject === form;
+    const layout = await layouts.get(id);
+    const note = await notes.get(id);
+    const briefing = await briefings.get(id);
+    if (mine(layout)) layoutRows.push({ subject: layout.subject, tiles: layout.tiles, updatedAt: layout.updatedAt });
+    if (mine(note)) noteRows.push({ subject: note.subject, text: note.text, updatedAt: note.updatedAt });
+    if (mine(briefing)) briefingRows.push({ subject: briefing.subject, conversationId: briefing.conversationId, updatedAt: briefing.updatedAt });
+  }
+  return {
+    ...(layoutRows.length ? { dashboardLayout: layoutRows } : {}),
+    ...(noteRows.length ? { dashboardNote: noteRows } : {}),
+    ...(briefingRows.length ? { dashboardBriefing: briefingRows } : {}),
+  };
+}
+registerSubjectExporter(exportDashboardSubject, { mirrors: ['eraseDashboard'] });

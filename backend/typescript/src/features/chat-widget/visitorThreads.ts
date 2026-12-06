@@ -33,6 +33,7 @@
  */
 import { createHash } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { registerKvAgeOut } from '../../host/kvAgeOut.js';
 import { sanitizeFreeText } from '../../byok/textRedaction.js';
 import { fenceUntrustedBlock } from '../../host/untrustedContent.js';
@@ -68,11 +69,17 @@ export interface ThreadSummary { threadId: string; startedAt: string; updatedAt:
 
 const keyOf = (t: Pick<VisitorThread, 'tenantId' | 'orgId' | 'widgetId' | 'threadId'>): string => `${t.tenantId}:${t.orgId}:${t.widgetId}:${t.threadId}`;
 const threads = new DurableCollection<VisitorThread>('chatwidget:thread', keyOf);
+declareCollection('chatwidget:thread', { // ADR 1169 P2
+  owner: 'chat-widget', description: 'The stored conversation of one anonymous visitor on a public chat widget: the last 20 visitor and agent messages, keyed by a hash of the session id', tenantKey: 'id-prefix', pii: ['messages'], erasure: 'tenant-only', retention: { kind: 'operational', days: 7 },
+});
 /** grade-code `CW68C-1` — a small per-thread summary, same key, so the operator list
  *  reads a few hundred bytes per thread instead of every full transcript. Derived:
  *  rewritten after each append, deleted with its thread. */
 interface ThreadSummaryRow extends ThreadSummary { tenantId: string; orgId: string; widgetId: string; rev?: number }
 const summaries = new DurableCollection<ThreadSummaryRow>('chatwidget:threadsum', keyOf);
+declareCollection('chatwidget:threadsum', { // ADR 1169 P2
+  owner: 'chat-widget', description: 'The summary of one visitor thread for the operator list: times, message count and a short preview of the latest message', tenantKey: 'id-prefix', pii: ['preview'], erasure: 'tenant-only', retention: { kind: 'operational', days: 7 }, references: [{ field: 'threadId', target: 'chatwidget:thread', onDelete: 'cascade' }],
+});
 
 // Default ON, not an operator option: the retention is part of the privacy promise.
 registerKvAgeOut({ id: 'chatwidget:thread', prefix: 'hostext:chatwidget:thread:', ttlDays: THREAD_TTL_DAYS, timestampField: 'updatedAt' });

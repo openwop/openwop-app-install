@@ -4,9 +4,8 @@
  * the real SLA sweep.
  *
  * Pins (review finding in brackets):
- *  - [C1] a client's vote enters the host vote entry and the shared ledger: on a
- *    two-party row it is recorded as the `client` party and does NOT approve the
- *    change on its own;
+ *  - [C1] moved to `adr0924-p2b-client-and-agency.test.ts` (see the correction
+ *    note where the case stood);
  *  - [C2] on a quorum row the FIRST vote already runs the change-set checks: the
  *    requester's vote is refused (`separation-of-duties`) and counted nowhere,
  *    and a page edited since the proposal closes the review on that first vote
@@ -99,7 +98,6 @@ async function call<T = Record<string, unknown>>(auth: { cookie?: string; bearer
 const ck = (cookie: string) => ({ cookie });
 const ops = (p: string): string => `/campaign-ops/clients/${orgA}${p}`;
 const tokenOf = (url: string): string => decodeURIComponent(url.split('/shared/')[1]!);
-const decide = (token: string, body: unknown) => call<{ status?: string; details?: { reason?: string } }>(null, 'POST', `/public-campaign-approval/${encodeURIComponent(token)}/decision`, body);
 const readPackage = (token: string) => call(null, 'GET', `/shared/${encodeURIComponent(token)}`);
 const approve = (auth: { cookie?: string; bearer?: string }, approvalId: string, hash: string) =>
   call<{ status?: string; details?: { reason?: string } }>(auth, 'POST', `/approvals/${approvalId}/claim`, { expectedChangeSetHash: hash });
@@ -169,10 +167,6 @@ async function settledJob(approvalId: string): Promise<Job> {
 }
 
 const AGENCY_QUORUM: ApprovalPolicy = { requiredApprovals: 2, approverRoleRefs: ['admin', 'editor'], rejectionPolicy: 'any' };
-const TWO_PARTY: ApprovalPolicy = {
-  requiredApprovals: 2, approverRoleRefs: ['admin'], rejectionPolicy: 'any',
-  perParty: [{ party: 'agency', min: 1 }, { party: 'client', min: 1 }], clientApprover: true,
-};
 
 beforeAll(async () => {
   process.env.OPENWOP_STORAGE_DSN = 'memory://';
@@ -194,25 +188,13 @@ beforeAll(async () => {
 }, 120_000);
 afterAll(async () => { await new Promise<void>((res) => server.close(() => res())); });
 
-describe('ADR 0924 P2a — the client vote is a vote on the shared ledger (C1)', () => {
-  it('on a two-party row the client approve is recorded for the client party and approves nothing alone', async () => {
-    const ann = (await freshClient({ client: true }))!;
-    const { cs } = await proposed('Client lane');
-    const approvalId = await toReview(cs, TWO_PARTY);
-    const links = await call<{ links: Array<{ approverId: string; url: string }> }>(ck(adminCookie), 'POST', ops(`/change-sets/${cs.changeSetId}/approval-links`));
-    expect(links.status, links.raw).toBe(201);
-    const token = tokenOf(links.body.links.find((l) => l.approverId === ann.approverId)!.url);
-
-    const d = await decide(token, { action: 'approve', expectedChangeSetHash: cs.hash });
-    expect(d.status, d.raw).toBe(200);
-    expect(d.body.status).toBe('pending');
-    expect((await getApproval(approvalId))?.status).toBe('pending');
-    expect(await changeSetStatus(cs.changeSetId)).toBe('in_review');
-    const votes = await listGateDecisions(approvalId);
-    expect(votes.map((v) => ({ reviewerRef: v.reviewerRef, party: v.party, outcome: v.outcome })))
-      .toEqual([{ reviewerRef: `client-approver:${ann.approverId}`, party: 'client', outcome: 'approved' }]);
-  });
-});
+// CORRECTED (ADR 0924 P2b): the C1 case that stood here seeded a two-party row
+// on a client whose policy was `client`. P2b freezes the policy into the row and
+// closes a review whose row no longer matches the client (`policy_changed`), so
+// that seed is now, correctly, a closed review. The claim moved, unchanged, to
+// `adr0924-p2b-client-and-agency.test.ts` ("a client approve alone is recorded
+// for the client party and changes nothing"), on a real `client_and_agency`
+// client with verified links.
 
 describe('ADR 0924 P2a — every vote runs the change-set checks (C2)', () => {
   it('the requester\'s first vote on a quorum row is refused and counted nowhere', async () => {

@@ -19,6 +19,7 @@
  */
 import { createHash } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { getApproval } from '../../host/approvalService.js';
 import { OpenwopError } from '../../types.js';
 import { adapterFor } from './adapters/registry.js';
@@ -67,6 +68,9 @@ export interface Job {
 }
 
 const jobs = new DurableCollection<Job>('campaign-ops:job', (j) => `${j.tenantId}::${j.orgId}::${j.jobId}`, undefined, (j) => j.tenantId);
+declareCollection('campaign-ops:job', { // ADR 1169 P2
+  owner: 'campaign-ops', description: 'An execution job for an approved change set: approval, approved hash, acting user, per asset steps with observed state and resolutions, and the outcome', tenantKey: 'indexed', pii: ['actingUserId', 'steps'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'never deleted outside the demo seed' },
+});
 const nowIso = (): string => new Date().toISOString();
 
 export const jobIdOf = (tenantId: string, approvalId: string): string =>
@@ -232,5 +236,40 @@ export async function executeApprovedChangeSet(tenantId: string, orgId: string, 
 export async function purgeJobsForOrg(tenantId: string, orgId: string): Promise<number> {
   let n = 0;
   for (const j of await listJobs(tenantId, orgId)) if (await jobs.delete(`${tenantId}::${orgId}::${j.jobId}`)) n++;
+  return n;
+}
+
+/** ADR 1170 P2 — read half of `eraseJobActors`: jobs run as this person, and
+ *  the steps they resolved (action, time, their note). Read only. */
+export async function jobActorRows(tenantId: string, forms: ReadonlySet<string>): Promise<Array<{
+  orgId: string; jobId: string; changeSetId: string; actedAs: boolean; createdAt: string;
+  resolutions: Array<{ assetId: string; action: string; at: string; note?: string }>;
+}>> {
+  const out: Awaited<ReturnType<typeof jobActorRows>> = [];
+  for (const j of await jobs.listForTenantIndexed(tenantId)) {
+    if (j.tenantId !== tenantId) continue;
+    const actedAs = forms.has(j.actingUserId);
+    const resolutions = j.steps.flatMap((s) => (s.resolution !== undefined && forms.has(s.resolution.by)
+      ? [{ assetId: s.assetId, action: s.resolution.action, at: s.resolution.at, ...(s.resolution.note !== undefined ? { note: s.resolution.note } : {}) }] : []));
+    if (!actedAs && !resolutions.length) continue;
+    out.push({ orgId: j.orgId, jobId: j.jobId, changeSetId: j.changeSetId, actedAs, createdAt: j.createdAt, resolutions });
+  }
+  return out;
+}
+
+/** Data A+ assessment (catalog batch 5 gaps) — redact an erased member's id; rows stay. */
+export async function eraseJobActors(tenantId: string, forms: ReadonlySet<string>, tombstone: string): Promise<number> {
+  let n = 0;
+  for (const j of await jobs.listForTenantIndexed(tenantId)) {
+    if (j.tenantId !== tenantId) continue;
+    const hitSteps = j.steps.some((s) => s.resolution !== undefined && forms.has(s.resolution.by));
+    if (!forms.has(j.actingUserId) && !hitSteps) continue;
+    await jobs.put({
+      ...j,
+      actingUserId: forms.has(j.actingUserId) ? tombstone : j.actingUserId,
+      steps: j.steps.map((s) => (s.resolution !== undefined && forms.has(s.resolution.by) ? { ...s, resolution: { ...s.resolution, by: tombstone } } : s)),
+    });
+    n += 1;
+  }
   return n;
 }

@@ -17,9 +17,11 @@
  * > caller without `opts.visitor` is unchanged.
  */
 
+import { declarePiiFields } from '../../host/dataClassification.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { OpenwopError } from '../../types.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { resolveToggle } from '../../host/featureToggles/service.js';
 import { eraseSubject, type SubjectErasureResult } from '../../host/subjectErasure.js';
 import { onCrmRecordMerged } from '../../host/crmRecordLifecycle.js';
@@ -362,7 +364,13 @@ export type DefaultMode = 'opt-in' | 'opt-out';
 export interface ConsentPolicy { tenantId: string; regulatedRegions: string[]; defaultMode: DefaultMode }
 
 const records = new DurableCollection<ConsentRecord>('consent:record', (r) => `${r.tenantId}:${r.subjectKey}`);
+declareCollection('consent:record', { // ADR 1169 P2
+  owner: 'consent', description: 'The consent state of one subject: categories, region, source, lawful basis, purposes, strict-grant generations and a bounded change history', tenantKey: 'id-prefix', pii: ['subjectKey'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept as proof of consent until it changes or the subject is erased' },
+});
 const policies = new DurableCollection<ConsentPolicy>('consent:policy', (p) => p.tenantId);
+declareCollection('consent:policy', { // ADR 1169 P2
+  owner: 'consent', description: 'The consent policy of a tenant: regulated regions and the default mode', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per tenant, kept until changed' },
+});
 
 /**
  * CONS-1 — the ERASURE TOMBSTONE, and why it is a hash rather than a record.
@@ -428,6 +436,13 @@ const tombstones = new DurableCollection<ConsentErasureTombstone>(
   undefined,
   (t) => t.tenantId,
 );
+// Census wave G — `subjectHash`/`dsarHashes` are tenant-salted hashes of the erased key:
+// pseudonymous, so declared. This row IS the erasure barrier the consent eraser writes
+// and keeps (GDPR Art. 17(3)), so it is never deleted by an erasure.
+declarePiiFields('consent:erasure-tombstone', ['subjectHash', 'dsarHashes'], { maskGloballyByFieldName: false });
+declareCollection('consent:erasure-tombstone', { // ADR 1169 P2
+  owner: 'consent', description: 'The marker that a subject was erased, keyed by a tenant-salted hash of the subject key (never the key), with the hashes of the erasure requests that wrote it', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept so the erasure keeps being honoured; removed only by an attested readmit' },
+});
 
 function normCategories(input: unknown): ConsentCategories {
   const c = (input ?? {}) as Record<string, unknown>;
@@ -894,6 +909,27 @@ export async function writeErasureTombstone(tenantId: string, subjectKey: string
  *  `deleteSubject` never saw). Returns whether a row existed. */
 export async function deleteConsentRecordForErasure(tenantId: string, subjectKey: string): Promise<boolean> {
   return records.delete(`${tenantId}:${subjectKey}`);
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `consentSubjectEraser`: the consent
+ * record keyed EXACTLY by this subject key (the row the eraser deletes) and, when
+ * one exists, the erasure tombstone the eraser writes for it, shown only as its
+ * date (the tombstone holds hashes, never the key). The strict-grant generation
+ * and revision ids are internal concurrency bookkeeping, not the person's
+ * choices, so they are left out. Read only.
+ */
+export async function exportConsentSubject(tenantId: string, subjectKey: string): Promise<{ consentRecords?: unknown[]; consentErasure?: Array<{ erasedAt: string }> }> {
+  if (!tenantId || !subjectKey) return {};
+  const row = await records.get(`${tenantId}:${subjectKey}`);
+  const rec = row && row.tenantId === tenantId
+    ? (({ strictGrantGenerations: _g, strictConsentRevisions: _r, ...rest }) => rest)(row)
+    : null;
+  const tomb = await getErasureTombstone(tenantId, subjectKey);
+  return {
+    ...(rec ? { consentRecords: [rec] } : {}),
+    ...(tomb ? { consentErasure: [{ erasedAt: tomb.erasedAt }] } : {}),
+  };
 }
 
 /** ADR 0849 D3 — the erasure status a subject lookup reports (any key form). */

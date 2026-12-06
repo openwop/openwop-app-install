@@ -1,6 +1,6 @@
 {
   "name": "@openwop/app-server",
-  "version": "0.23.0",
+  "version": "0.24.0",
   "private": true,
   "description": "OpenWOP application backend — Cloud Run TypeScript host implementing the v1.1 wire contract.",
   "type": "module",
@@ -68,7 +68,7 @@
     "undici": "^7.29.1",
     "unpdf": "^1.6.2",
     "web-push": "^3.6.7",
-    "ws": "^8.21.0",
+    "ws": "^8.23.1",
     "y-protocols": "^1.0.7",
     "yjs": "^13.6.31"
   },
@@ -76,6 +76,7 @@
     "@aws-sdk/client-kms": "^3.700.0",
     "@azure/identity": "^4.5.0",
     "@azure/keyvault-keys": "^4.9.0",
+    "@duckdb/node-api": "1.5.6-r.2",
     "@google-cloud/kms": "^5.5.0"
   },
   "devDependencies": {

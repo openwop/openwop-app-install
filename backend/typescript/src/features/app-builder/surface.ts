@@ -9,7 +9,8 @@
  *
  * @see docs/adr/0173-code-export-multi-framework.md
  */
-import type { BundleScope } from '../../host/inMemorySurfaces.js';
+import { mediaOwnerOf, type BundleScope, type MediaOwner } from '../../host/inMemorySurfaces.js';
+import { ownerFromRun } from '../../host/assetOwnerOfRun.js';
 import { surfaceStr as str, surfaceOptStr as optStr, type FeatureSurface } from '../../host/featureSurfaces.js';
 import { updateCanvasForTenant, getCanvasForCaller, canvasWriteAllowed, type CanvasCaller } from '../../host/canvasSurface.js';
 import { catalogTypeListForPrompt, projectComponentCatalog } from './componentCatalog.js';
@@ -35,6 +36,7 @@ export function buildAppBuilderSurface(scope: BundleScope): FeatureSurface {
       // Prefer an inline app model (chain from `render`); else read the stored canvas.
       // (`!Array.isArray` — the same guard applyRepair uses; grade pass AB-CODE-5.)
       let state: unknown = args.app && typeof args.app === 'object' && !Array.isArray(args.app) ? args.app : undefined;
+      let owner: MediaOwner | undefined; // ADR 1211 D4 — the stored canvas's owner, else the run's
       if (state) {
         // Grade pass 2026-07-07 (F11): an inline model bypassed every validator —
         // no depth/count caps (the recursive generators would RangeError on a
@@ -54,8 +56,9 @@ export function buildAppBuilderSurface(scope: BundleScope): FeatureSurface {
         const canvas = await getCanvasForCaller(tenantId, canvasId, caller);
         if (!canvas) throw new OpenwopError('not_found', `canvas '${canvasId}' not found`, 404);
         state = canvas.state;
+        owner = mediaOwnerOf(tenantId, canvas);
       }
-      const result = await exportCanvas(tenantId, state, target);
+      const result = await exportCanvas(tenantId, state, target, owner ?? await ownerFromRun(tenantId, scope.runId));
       // ADR 0835 D1 — a workflow export is lineage too (only the HTTP route
       // recorded it), so a render → export → deploy chain's hash is provable.
       const { appendExportLineage, INLINE_LINEAGE_CANVAS } = await import('./export/lineage.js');

@@ -36,7 +36,15 @@ export interface ClientToolScope {
   /** The grant's `audience` label (ADR 1099, decided 2026-11-23). Absent ⇒ the tool
    *  must answer with its least-privileged view. */
   audience?: string;
+  /** ADR 1197 D6 — what the person sent in THIS turn: their words and the files they
+   *  attached (read a file with `readAttachmentText`). Set only inside a collaborator
+   *  turn; absent for a portal section and for a proposal's `apply`. */
+  turn?: ClientTurn;
 }
+
+/** One file attached to the current turn. The bytes never reach a tool. */
+export interface ClientTurnAttachment { attachmentId: string; name: string; mime: string; bytes: number }
+export interface ClientTurn { text: string; attachments: ClientTurnAttachment[] }
 
 interface ClientToolBase {
   /** The tool id the model sees. Must start with `openwop:client.<kind>.` so the

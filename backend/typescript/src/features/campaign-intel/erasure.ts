@@ -9,10 +9,16 @@
  */
 import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subjectErasure.js';
 import { subjectKeyForms, ERASED_USER_REF } from '../../host/subjectErasureRedaction.js';
-import { eraseSpendCapCreators } from './spendCaps.js';
-import { erasePlanCreators } from './reallocation.js';
-import { eraseUtmGovernanceActors } from './utmGovernance.js';
-import { eraseAttributionSettingsActors } from './attributionSettings.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
+import { eraseSpendCapCreators, spendCapsCreatedBy } from './spendCaps.js';
+import { erasePlanCreators, plansNamingSubject } from './reallocation.js';
+import { eraseUtmGovernanceActors, utmGovernanceActorRows } from './utmGovernance.js';
+import { attributionSettingsSavedBy, eraseAttributionSettingsActors } from './attributionSettings.js';
+import { declarePiiFields } from '../../host/dataClassification.js';
+
+// Census wave F — each is an editor's member id, tombstoned by the eraser below.
+declarePiiFields('campaign-intel:attribution-settings', ['updatedBy'], { maskGloballyByFieldName: false });
+declarePiiFields('campaign-intel:utm-policy', ['updatedBy'], { maskGloballyByFieldName: false });
 
 export async function eraseCampaignIntelSubject(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
   if (!tenantId || !subjectKey || subjectKey === ERASED_USER_REF) return { rowsTouched: 0 }; // never an unscoped sweep
@@ -23,6 +29,33 @@ export async function eraseCampaignIntelSubject(tenantId: string, subjectKey: st
     + (await eraseAttributionSettingsActors(tenantId, forms, ERASED_USER_REF)) };
 }
 
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseCampaignIntelSubject`, through
+ * the read half of each helper the eraser calls (same forms, same tenant):
+ *  - `spendCapsCreated`: each spend cap the person created (limit, period).
+ *  - `reallocationPlans`: each budget plan that names them, with their role
+ *    (proposer, withdrawer, submitter); other people are `other-participant`.
+ *  - `utmPoliciesSaved` / `utmAliasesCreated`: the UTM governance they set.
+ *  - `attributionSettingsSaved`: the attribution settings they last saved.
+ * Read only.
+ */
+export async function exportCampaignIntelSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey || subjectKey === ERASED_USER_REF) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const capsRows = await spendCapsCreatedBy(tenantId, forms);
+  const planRows = await plansNamingSubject(tenantId, forms);
+  const utm = await utmGovernanceActorRows(tenantId, forms);
+  const attribution = await attributionSettingsSavedBy(tenantId, forms);
+  return {
+    ...(capsRows.length ? { spendCapsCreated: capsRows } : {}),
+    ...(planRows.length ? { reallocationPlans: planRows } : {}),
+    ...(utm.policies.length ? { utmPoliciesSaved: utm.policies } : {}),
+    ...(utm.aliases.length ? { utmAliasesCreated: utm.aliases } : {}),
+    ...(attribution.length ? { attributionSettingsSaved: attribution } : {}),
+  };
+}
+
 export function registerCampaignIntelErasure(): void {
   registerSubjectEraser(eraseCampaignIntelSubject);
+  registerSubjectExporter(exportCampaignIntelSubject, { mirrors: ['eraseCampaignIntelSubject'] }); // ADR 1170 P2
 }

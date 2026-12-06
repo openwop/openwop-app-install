@@ -45,10 +45,11 @@
  */
 import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subjectErasure.js';
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { hostExtStorage } from '../../host/hostExtPersistence.js';
 import { deleteConversationMeta } from '../../host/conversationStore.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
-import { channelIngressStores, deleteChannelConversationMarker } from './stores.js';
+import { channelIngressStores, deleteChannelConversationMarker, laneKeyOf } from './stores.js';
 import { actingUserIds, getConnection } from '../connections/connectionsService.js';
 
 /** `laneKeyOf` for a connection lane: `conn:<connectionId>`. */
@@ -150,9 +151,150 @@ export async function eraseChannelIngressSubject(tenantId: string, subjectKey: s
   return { rowsTouched };
 }
 
+/** The sender id a stored transcript message carries, or undefined. */
+function senderOf(meta: string | null): string | undefined {
+  if (!meta) return undefined;
+  try {
+    const id = (JSON.parse(meta) as { channelSender?: { senderId?: unknown } }).channelSender?.senderId;
+    return typeof id === 'string' ? id : undefined;
+  } catch { return undefined; }
+}
+
+/** The text of a stored chat message (`{role, content}` JSON), or the raw content. */
+function textOf(content: string): unknown {
+  try {
+    const m = JSON.parse(content) as { content?: unknown };
+    return m.content ?? content;
+  } catch { return content; }
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseChannelIngressSubject`, matched
+ * the SAME way (the owner through `subjectKeyForms`; an external person EXACTLY
+ * on `senderId` / `chatId`; their DM also through the who-wrote-where index):
+ *  - `channelApprovedSenders`: approvals the person owns, or that approve them.
+ *    An approved sender who is someone else (not the owner's own account) is
+ *    `other-participant`, and so is the owner when the person is the sender.
+ *  - `channelPendingSenders`: the person writing in before approval.
+ *  - `channelOwedReplies`: replies owed on their threads or to them.
+ *  - `channelSenderThreads`: which threads the person wrote in.
+ *  - `channelThreads`: each thread the eraser deletes (the person's own threads,
+ *    and their one-to-one chats), with its TRANSCRIPT: the agent's replies, and
+ *    every message the person wrote (on their own thread: the messages from
+ *    their own approved account). A message someone else wrote is listed as
+ *    `from: 'other-participant'` with no text. The conversation runs it opened
+ *    are listed by id, status and time; their inputs, metadata and event logs
+ *    are not read (the transcript is the conversation).
+ *  - `channelGroupMessages`: the person's own messages in a group thread (the
+ *    eraser redacts exactly these).
+ *  - `channelLaneSettings`: the settings of a connection lane whose connection
+ *    is the person's own (its bot handle can be their account).
+ * Read only.
+ */
+export async function exportChannelIngressSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const owner = subjectKeyForms(subjectKey).forms;
+  const external = (id: string | undefined): boolean => id !== undefined && id === subjectKey;
+  const s = channelIngressStores;
+  const storage = hostExtStorage();
+  const mask = (v: string | undefined, mine: boolean): string | undefined => (v === undefined ? undefined : mine ? v : 'other-participant');
+
+  const senderRows = (await s.senders.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId);
+  // The owner's own accounts on each lane: their messages are the owner's.
+  const selfSenders = new Set(senderRows.filter((r) => r.self && owner.has(r.ownerUserId)).map((r) => `${r.laneKey}\u0000${r.senderId}`));
+  const approved = senderRows.filter((r) => owner.has(r.ownerUserId) || external(r.senderId)).map((r) => {
+    const asOwner = owner.has(r.ownerUserId);
+    const isPerson = external(r.senderId) || (asOwner && r.self === true);
+    return {
+      laneKey: r.laneKey, senderId: mask(r.senderId, isPerson), ownerUserId: mask(r.ownerUserId, asOwner),
+      ...(r.self ? { self: true } : {}), ...(r.label !== undefined && (isPerson || !asOwner) ? { label: r.label } : {}), approvedAt: r.approvedAt,
+    };
+  });
+  const pending = (await s.pending.listForTenantIndexed(tenantId))
+    .filter((r) => r.tenantId === tenantId && (external(r.senderId) || external(r.chatId)))
+    .map((r) => ({ laneKey: r.laneKey, senderId: r.senderId, chatId: r.chatId, firstSeenAt: r.firstSeenAt, lastSeenAt: r.lastSeenAt, count: r.count }));
+  const replies = (await s.replies.listForTenantIndexed(tenantId))
+    .filter((r) => r.tenantId === tenantId && (owner.has(r.ownerUserId) || external(r.chatId) || external(r.senderId)))
+    .map((r) => {
+      const asOwner = owner.has(r.ownerUserId);
+      return {
+        laneKey: laneKeyOf(r.lane), chatId: mask(r.chatId, !asOwner || external(r.chatId)), ...(r.senderId !== undefined ? { senderId: mask(r.senderId, !asOwner || external(r.senderId)) } : {}),
+        inboundMessageId: r.inboundMessageId, conversationId: r.conversationId, ownerUserId: mask(r.ownerUserId, asOwner), createdAt: r.createdAt,
+      };
+    });
+  const wroteIn = new Set<string>();
+  const senderThreads: unknown[] = [];
+  for (const r of await s.senderThreads.listForTenantIndexed(tenantId)) {
+    if (r.tenantId !== tenantId || !external(r.senderId)) continue;
+    wroteIn.add(r.threadKey);
+    senderThreads.push({ laneKey: r.laneKey, senderId: r.senderId, threadKey: r.threadKey });
+  }
+
+  const threads: unknown[] = [];
+  const groupMessages: unknown[] = [];
+  for (const row of await s.threads.listForTenantIndexed(tenantId)) {
+    if (row.tenantId !== tenantId) continue;
+    const laneKey = laneKeyOf(row.lane);
+    const wroteHere = wroteIn.has(row.threadKey);
+    const ownersThread = owner.has(row.ownerUserId);
+    const theirDm = !row.isGroup && (external(row.chatId) || wroteHere);
+    const session = ownersThread || theirDm || (row.isGroup && wroteHere) ? await storage.getChatSession(tenantId, row.conversationId) : null;
+    const messages = session ? await storage.listChatSessionMessages(row.conversationId) : [];
+    if (ownersThread || theirDm) {
+      const transcript = messages.filter((m) => m.role === 'user' || m.role === 'assistant').map((m) => {
+        const from = senderOf(m.meta);
+        const theirs = m.role === 'assistant'
+          || (ownersThread ? from !== undefined && selfSenders.has(`${laneKey}\u0000${from}`) : from === undefined || external(from));
+        return theirs
+          ? { messageId: m.messageId, role: m.role, text: textOf(m.content), createdAt: m.createdAt }
+          : { messageId: m.messageId, role: m.role, from: 'other-participant', createdAt: m.createdAt };
+      });
+      const runs: unknown[] = [];
+      for (const runId of new Set([...(row.runIds ?? []), ...(row.runId ? [row.runId] : [])])) {
+        const run = await storage.getRun(runId);
+        if (run && run.tenantId === tenantId) runs.push({ runId: run.runId, status: run.status, createdAt: run.createdAt, ...(run.completedAt ? { completedAt: run.completedAt } : {}) });
+      }
+      threads.push({
+        laneKey, chatId: mask(row.chatId, !ownersThread || external(row.chatId)), conversationId: row.conversationId,
+        ownerUserId: mask(row.ownerUserId, ownersThread), ...(row.isGroup ? { isGroup: true } : {}), ...(row.scope ? { scope: row.scope } : {}),
+        createdAt: row.createdAt, updatedAt: row.updatedAt, transcript, ...(runs.length ? { runs } : {}),
+      });
+      continue;
+    }
+    if (!row.isGroup || !wroteHere) continue;
+    for (const m of messages) {
+      if (m.role !== 'user' || !writtenBy(m.meta, subjectKey)) continue;
+      groupMessages.push({ laneKey, conversationId: row.conversationId, messageId: m.messageId, text: textOf(m.content), createdAt: m.createdAt });
+    }
+  }
+
+  const subjectUsers = await actingUserIds(tenantId, subjectKey);
+  const settings: unknown[] = [];
+  for (const row of await s.settings.listForTenantIndexed(tenantId)) {
+    if (row.tenantId !== tenantId || !row.laneKey.startsWith(CONNECTION_LANE)) continue;
+    const conn = await getConnection(tenantId, row.laneKey.slice(CONNECTION_LANE.length));
+    // An orphan (connection gone) is housekeeping for the eraser, not the person's row.
+    if (!(conn?.userId !== undefined && subjectUsers.has(conn.userId))) continue;
+    settings.push({
+      laneKey: row.laneKey, ...(row.agentId ? { agentId: row.agentId } : {}), ...(row.botHandle ? { botHandle: row.botHandle } : {}),
+      ...(row.provider ? { provider: row.provider } : {}), ...(row.model ? { model: row.model } : {}), updatedAt: row.updatedAt,
+    });
+  }
+  return {
+    ...(approved.length ? { channelApprovedSenders: approved } : {}),
+    ...(pending.length ? { channelPendingSenders: pending } : {}),
+    ...(replies.length ? { channelOwedReplies: replies } : {}),
+    ...(senderThreads.length ? { channelSenderThreads: senderThreads } : {}),
+    ...(threads.length ? { channelThreads: threads } : {}),
+    ...(groupMessages.length ? { channelGroupMessages: groupMessages } : {}),
+    ...(settings.length ? { channelLaneSettings: settings } : {}),
+  };
+}
+
 /** Called from the feature's `registerRoutes` (idempotent: the seam dedupes by reference). */
 export function registerChannelIngressErasure(): void {
   registerSubjectEraser(eraseChannelIngressSubject);
+  registerSubjectExporter(exportChannelIngressSubject, { mirrors: ['eraseChannelIngressSubject'] });
   // Entity-scoped only: `chatId`, `senderId` and `label` are generic names other
   // entities use for non-personal values, so they must not mask globally.
   const local = { maskGloballyByFieldName: false } as const;

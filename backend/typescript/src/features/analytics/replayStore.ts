@@ -22,7 +22,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import { DurableCollection, registerTenantPurgeHook } from '../../host/hostExtPersistence.js';
 import { OpenwopError } from '../../types.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { declareSubjectExportExempt, registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
+import { tombstoneSubjectFields } from '../../host/subjectFieldTombstone.js';
 import { registerRetentionPurger, registerDefaultWindowSweep, type PurgeOutcome } from '../../host/retentionPurger.js';
 import { getRetentionHold } from '../../host/retentionHold.js';
 import {
@@ -30,7 +33,7 @@ import {
 } from '../../host/featureToggles/service.js';
 import type { ToggleConfig } from '../../host/featureToggles/types.js';
 import { toggleSubjectIds } from '../../host/featureToggles/erasure.js';
-import { ERASED_USER_REF } from '../../host/subjectErasureRedaction.js';
+import { ERASED_USER_REF, subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 import { resolveBackendId, hasAdapter, MEMORY_BACKEND } from '../../host/surfaceBackends.js';
 import { buildHostSurfaceBundle, type BlobSurface } from '../../host/inMemorySurfaces.js';
 import { getStrictGrantGeneration, registerConsentWithdrawalHook, registerVisitorChoiceProvider } from '../consent/consentService.js';
@@ -118,6 +121,9 @@ const sessions = new DurableCollection<StoredRecording>(
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('analytics:replay', { // ADR 1169 P2
+  owner: 'analytics', description: 'The index row of one recorded session replay: consented subject key, session key, page ids, times, size, chunk receipts and flags, or an erased identity fence; content lives in blob storage', tenantKey: 'indexed', pii: ['subjectKey', 'sessionKey', 'pageIds'], erasure: 'eraser', retention: { kind: 'event', days: 30 },
+});
 // CHAN-F19 follow-up C (ADR 0464 §9) — the consented visitor's subject key and session; eraseSubjectReplays tombstones the row.
 declarePiiFields('analytics:replay', ['subjectKey', 'sessionKey', 'pageIds'], { maskGloballyByFieldName: false });
 
@@ -161,6 +167,9 @@ function withApplied(current: Enablement['applied'], add: ReadonlyArray<Pick<Pen
   return Object.fromEntries(entries);
 }
 const enablements = new DurableCollection<Enablement>('analytics:replay-enablement', (e) => e.tenantId, undefined, (e) => e.tenantId);
+declareCollection('analytics:replay-enablement', { // ADR 1169 P2
+  owner: 'analytics', description: 'The session replay enablement epoch of a tenant and the toggle write ids already applied to it', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per tenant that ever reserved a recording; updated in place and never deleted' },
+});
 const epochOf = (row: Recording): string => row.privacy?.enablementEpoch ?? ENABLEMENT_INITIAL;
 type EnablementState = { state: 'on' | 'off' | 'unknown'; epoch: string; exists?: boolean; pending?: readonly PendingToggleWrite[] };
 
@@ -178,6 +187,9 @@ const isReplayToggle = (id: string): boolean => (REPLAY_TOGGLES as readonly stri
 type PendingToggleWrite = { writeId: string; scope: string; rows: Record<string, ToggleConfig | null>; at: string };
 const GLOBAL_WRITE_SCOPE = '*';
 const toggleWrites = new DurableCollection<PendingToggleWrite>('analytics:replay-toggle-writes', (w) => `${w.scope}:${w.writeId}`);
+declareCollection('analytics:replay-toggle-writes', { // ADR 1169 P2
+  owner: 'analytics', description: 'A pending replay toggle write, keyed by tenant or the global scope, copying the written toggle rows including beta cohort principals and the saver', tenantKey: 'id-prefix', pii: ['rows'], erasure: 'eraser', retention: { kind: 'scratch', hours: 1 },
+});
 
 function replayRows(write: ToggleWrite): Record<string, ToggleConfig | null> | null {
   const ids = write.ids.filter(isReplayToggle);
@@ -319,6 +331,11 @@ type OrgEligibility = { tenantId: string; orgId: string; notHealthOrFinance: tru
 const eligibility = new DurableCollection<OrgEligibility>(
   'analytics:replay-org-eligibility', (e) => `${e.tenantId}:${e.orgId}`, undefined, (e) => e.tenantId,
 );
+declareCollection('analytics:replay-org-eligibility', { // ADR 1169 P2
+  owner: 'analytics', description: 'An admin attestation that a client org is not in a health or finance category, with the attesting user and time', tenantKey: 'indexed', pii: ['attestedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until an admin withdraws the attestation' },
+});
+// Census wave F — `attestedBy` is the member who attested; eraseReplayMemberSubject tombstones it.
+declarePiiFields('analytics:replay-org-eligibility', ['attestedBy'], { maskGloballyByFieldName: false });
 export async function isReplayOrgEligible(tenantId: string, orgId: string): Promise<boolean> {
   return (await eligibility.get(`${tenantId}:${orgId}`))?.notHealthOrFinance === true;
 }
@@ -384,6 +401,9 @@ type Admission = { tenantId: string; orgId: string; day: string; sessions: numbe
 const admissions = new DurableCollection<Admission>(
   'analytics:replay-admission', (a) => `${a.tenantId}:${a.orgId}:${a.day}`, undefined, (a) => a.tenantId,
 );
+declareCollection('analytics:replay-admission', { // ADR 1169 P2
+  owner: 'analytics', description: 'The count of replay sessions admitted for one org on one UTC day, enforcing the daily ceiling', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 3 },
+});
 
 /** Deterministic, so a retried first chunk gets the same answer. Bound to the
  *  consented subject as well as the visit, so a client choosing session ids is
@@ -428,6 +448,11 @@ const subjectHash = (tenantId: string, subjectKey: string): string =>
   createHash('sha256').update(`${tenantId}\u0000${subjectKey}`).digest('hex').slice(0, 32);
 const pointerId = (p: Pick<SubjectPointer, 'tenantId' | 'subjectHash' | 'orgId' | 'sessionId'>): string => `${p.tenantId}:${p.subjectHash}:${p.orgId}:${p.sessionId}`;
 const subjectPointers = new DurableCollection<SubjectPointer>('analytics:replay-subject', pointerId, undefined, (p) => p.tenantId);
+declareCollection('analytics:replay-subject', { // ADR 1169 P2
+  owner: 'analytics', description: 'A pointer from a digest of a recorded identity to one replay session, read by erasure instead of a scan', tenantKey: 'indexed', pii: ['subjectHash'], erasure: 'eraser', retention: { kind: 'operational', days: 31 },
+});
+// Census wave F — a pointer is a digest of the visitor's subject key; eraseSubjectReplays deletes it.
+declarePiiFields('analytics:replay-subject', ['subjectHash'], { maskGloballyByFieldName: false });
 const identitiesOf = (row: Pick<ReplaySession, 'subjectKey' | 'sessionKey'>): string[] =>
   [...new Set([row.subjectKey, ...(row.sessionKey ? [row.sessionKey] : [])])];
 async function writeSubjectPointers(row: ReplaySession): Promise<void> {
@@ -757,7 +782,11 @@ export const REPLAY_PLAYBACK_GRANT_MS = 10 * 60_000;
 type PlaybackGrant = { tenantId: string; orgId: string; sessionId: string; viewer: string; grantId: string; grantedAt: string; expiresAt: string };
 const grantKey = (g: Pick<PlaybackGrant, 'tenantId' | 'orgId' | 'sessionId' | 'viewer'>): string => `${g.tenantId}:${g.orgId}:${g.sessionId}:${g.viewer}`;
 const playbackGrants = new DurableCollection<PlaybackGrant>('analytics:replay-playback-grant', grantKey, undefined, (g) => g.tenantId);
-declarePiiFields('analytics.replay-playback-grant', ['viewer'], { maskGloballyByFieldName: false });
+declareCollection('analytics:replay-playback-grant', { // ADR 1169 P2
+  owner: 'analytics', description: 'A ten minute audited grant for one viewer to play back one recording', tenantKey: 'indexed', pii: ['viewer'], erasure: 'eraser', retention: { kind: 'scratch', hours: 1 },
+});
+// Colon form since census wave F: the store namespace, so the census sees it; eraseReplayMemberSubject deletes a viewer's grants.
+declarePiiFields('analytics:replay-playback-grant', ['viewer'], { maskGloballyByFieldName: false });
 
 async function ensurePlaybackGrant(input: Pick<PlaybackGrant, 'tenantId' | 'orgId' | 'sessionId' | 'viewer'>, nowMs: number): Promise<void> {
   const current = await playbackGrants.get(grantKey(input));
@@ -985,6 +1014,33 @@ export async function eraseSubjectReplays(tenantId: string, subjectKey: string):
 registerSubjectEraser(eraseSubjectReplays);
 
 /**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectReplays`, reached the
+ * SAME way (the subject's pointers in this tenant, each confirmed against the
+ * recording's own `subjectKey` or `sessionKey`):
+ *  - `sessionRecordings`: each recording of the person: org, session, pages
+ *    visited, when, how long, its size and flags.
+ * Not the recorded chunks themselves (stored blobs, played back through the
+ * replay viewer), nor the internal privacy and fence state. Read only.
+ */
+export async function exportSubjectReplays(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const out: unknown[] = [];
+  for (const pointer of await pointersFor(tenantId, subjectKey)) {
+    const stored = await sessions.get(sessionId(tenantId, pointer.orgId, pointer.sessionId));
+    if (!stored || stored.tenantId !== tenantId || !hasRecording(stored)) continue;
+    if (stored.subjectKey !== subjectKey && stored.sessionKey !== subjectKey) continue;
+    out.push({
+      orgId: stored.orgId, sessionId: stored.sessionId, subjectKey: stored.subjectKey,
+      ...(stored.sessionKey !== undefined ? { sessionKey: stored.sessionKey } : {}),
+      pageIds: [...stored.pageIds], startedAt: stored.startedAt, updatedAt: stored.updatedAt,
+      durationMs: stored.durationMs, bytes: stored.bytes, chunkCount: stored.chunkCount, flags: { ...stored.flags },
+    });
+  }
+  return out.length ? { sessionRecordings: out } : {};
+}
+registerSubjectExporter(exportSubjectReplays, { mirrors: ['eraseSubjectReplays'] });
+
+/**
  * CHAN-F19 #12 (ADR 0464 §9, user decision 2026-11-19) — a pending toggle write
  * (`analytics:replay-toggle-writes`) copies whole toggle rows, so it holds the beta
  * cohort's principal ids and the saver's `updatedBy` for the settle window and the
@@ -1022,6 +1078,51 @@ async function eraseReplayToggleWriteSubject(tenantId: string, subjectKey: strin
   return { rowsTouched };
 }
 registerSubjectEraser(eraseReplayToggleWriteSubject);
+declareSubjectExportExempt('eraseReplayToggleWriteSubject', 'a pending toggle write is a transient copy of host feature-toggle rows for the settle window; the person\'s cohort membership is exported by exportFeatureToggleSubject');
+
+/**
+ * Census wave F (user decisions 2026-11-27) — the MEMBER side of session replay.
+ * `eraseSubjectReplays` answers the recorded visitor; nothing answered the member
+ * who watched a recording or attested an org. Two stores name one:
+ *  - a playback grant records its `viewer`. It is DELETED: it lives 10 minutes and
+ *    only spares a repeat chain append, so a deleted grant costs at most one more
+ *    audited view. Matched on `viewer`, in the tenant, by key forms.
+ *  - an org's eligibility attestation records `attestedBy`. The attestation is
+ *    KEPT (it is what lets the org's recordings exist), and `attestedBy` becomes
+ *    the erased-user tombstone, by a fresh-read CAS, retried.
+ * Stated limit: the tenant's hash-chained audit entries for both keep the actor;
+ * that chain is tamper-evident by design and is not rewritten here.
+ */
+export async function eraseReplayMemberSubject(tenantId: string, subjectKey: string): Promise<{ rowsTouched: number }> {
+  if (!tenantId || !subjectKey || subjectKey === ERASED_USER_REF) return { rowsTouched: 0 };
+  const { forms } = subjectKeyForms(subjectKey);
+  let rowsTouched = 0;
+  for (const g of await playbackGrants.listForTenantIndexed(tenantId)) {
+    if (g.tenantId !== tenantId || !forms.has(g.viewer)) continue;
+    if (await playbackGrants.delete(grantKey(g))) rowsTouched += 1;
+  }
+  rowsTouched += await tombstoneSubjectFields(eligibility, (e) => `${e.tenantId}:${e.orgId}`, tenantId, forms, ['attestedBy']);
+  return { rowsTouched };
+}
+registerSubjectEraser(eraseReplayMemberSubject);
+/** ADR 1170 — the access-export mirror of `eraseReplayMemberSubject`, matched the
+ *  same way (this tenant, `subjectKeyForms`): the playback grants this member holds
+ *  and the org eligibility attestations they signed. Read only. */
+export async function exportReplayMemberSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const grants = (await playbackGrants.listForTenantIndexed(tenantId))
+    .filter((g) => g.tenantId === tenantId && forms.has(g.viewer))
+    .map((g) => ({ orgId: g.orgId, sessionId: g.sessionId, grantedAt: g.grantedAt, expiresAt: g.expiresAt }));
+  const attestations = (await eligibility.listForTenantIndexed(tenantId))
+    .filter((e) => e.tenantId === tenantId && forms.has(e.attestedBy))
+    .map((e) => ({ orgId: e.orgId, attestationId: e.attestationId, attestedAt: e.attestedAt }));
+  return {
+    ...(grants.length ? { replayPlaybackGrants: grants } : {}),
+    ...(attestations.length ? { replayOrgEligibilityAttestations: attestations } : {}),
+  };
+}
+registerSubjectExporter(exportReplayMemberSubject, { mirrors: ['eraseReplayMemberSubject'] });
 // CHAN-F19 #12 — the copied rows' cohort entries and saver are person ids.
 declarePiiFields('analytics:replay-toggle-writes', ['rows'], { maskGloballyByFieldName: false });
 
@@ -1227,6 +1328,9 @@ async function prunePointers(tenantId: string, rows: readonly StoredRecording[],
  *  store. P2 was never deployed with recordings, so in practice it finds none;
  *  it exists so a dev or staging store with older rows stays erasable. */
 const replayMeta = new DurableCollection<{ id: string; at: string }>('analytics:replay-meta', (m) => m.id);
+declareCollection('analytics:replay-meta', { // ADR 1169 P2
+  owner: 'analytics', description: 'A host-wide sentinel recording that the replay pointer and enablement backfill ran', tenantKey: 'host-global', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one sentinel row, written once' },
+});
 const BACKFILL_SENTINEL = 'p2-review-pointers';
 async function backfillReplayIndexes(): Promise<void> {
   if (await replayMeta.get(BACKFILL_SENTINEL)) return;

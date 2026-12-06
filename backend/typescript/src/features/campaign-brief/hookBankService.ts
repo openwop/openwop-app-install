@@ -20,10 +20,12 @@
 
 import { createHash } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { cleanContent, cleanString, optionalCleanString } from '../../host/boundedStrings.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import type { HookVariant } from './angleService.js';
+import { tombstoneSubjectFields } from '../../host/subjectFieldTombstone.js';
 
 export const HOOK_STATUSES = ['candidate', 'tested', 'retired'] as const;
 export type HookStatus = (typeof HOOK_STATUSES)[number];
@@ -56,7 +58,18 @@ export interface Hook {
 // name — declare it to the ADR 0381 classification seam like the VOC quote.
 declarePiiFields('campaign-brief.hook', ['text']);
 
+// The constructor below spells its key inline: the teardown-reachability gate reads
+// the constructor's key text for `.tenantId`. Keep the two formulas the same.
+const hookKey = (h: Hook): string => `${h.tenantId}::${h.orgId}::${h.id}`;
 const hooks = new DurableCollection<Hook>('campaign-brief:hook', (h) => `${h.tenantId}::${h.orgId}::${h.id}`);
+declareCollection('campaign-brief:hook', { // ADR 1169 P2
+  owner: 'campaign-brief', description: 'An org hook bank entry: hook text, format, optional source angle, status, metric ref and the creating user', tenantKey: 'id-prefix', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'never deleted; a hook is retired by status and survives the deletion of its brief and angle' }, references: [{ field: 'angleId', target: 'campaign-brief:ad-angle', onDelete: 'keep' }],
+});
+
+/** Census wave F — subject erasure keeps the hook and tombstones its author. */
+export async function tombstoneHookActors(tenantId: string, forms: ReadonlySet<string>): Promise<number> {
+  return tombstoneSubjectFields(hooks, hookKey, tenantId, forms, ['createdBy'], { list: 'key-prefix' });
+}
 
 const TEXT_MAX = 300;
 const FORMAT_MAX = 60;
@@ -175,4 +188,9 @@ export async function promoteHook(
 /** Test-only. */
 export async function __resetHookStore(): Promise<void> {
   await hooks.__clear();
+}
+
+/** ADR 1170 P2 — the rows `eraseCampaignBriefSubject` re-attributes, for the access export. */
+export async function listHooksAuthoredBy(tenantId: string, forms: ReadonlySet<string>): Promise<unknown[]> {
+  return (await hooks.listByPrefix(`${tenantId}::`)).filter((r) => forms.has(r.createdBy));
 }

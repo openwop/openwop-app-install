@@ -14,6 +14,8 @@
  * registrant's cleanup. Default = no handlers ⇒ `deleteProduct` is byte-identical
  * when nothing is wired.
  */
+import { afterEntityDeleted } from '../../host/entityDeleted.js';
+
 export interface ProductDeletedEvent {
   tenantId: string;
   orgId: string;
@@ -36,6 +38,7 @@ export async function fireProductDeleted(e: ProductDeletedEvent): Promise<number
   for (const h of handlers.values()) {
     try { await h(e); ran += 1; } catch { /* a registrant's cleanup failure must not block the delete */ }
   }
+  afterEntityDeleted('commerce:product', e.tenantId, e.productId); // ADR 1188 compare mode
   return ran;
 }
 

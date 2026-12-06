@@ -10,11 +10,16 @@
  * safe regardless of toggle state (it only ever touches this feature's own rows).
  */
 import { onCrmRecordDeleted } from '../../host/crmRecordLifecycle.js';
-import { suspendDealersForCompany } from './entities/dealer.js';
+import { onTerritoriesDeleted } from '../../host/territoryLifecycle.js';
+import { suspendDealersForCompany, unlinkDealersFromTerritories } from './entities/dealer.js';
 
 export function registerDealerCrmLifecycle(): void {
   onCrmRecordDeleted('dealers', async ({ tenantId, orgId, entity, recordId }) => {
     if (entity !== 'company' || !orgId) return;
     await suspendDealersForCompany(tenantId, orgId, recordId);
+  });
+  // ADR 1169 — a purged territory model's territories leave no dealer pointing at them.
+  onTerritoriesDeleted('dealers', async ({ tenantId, orgId, territoryIds }) => {
+    await unlinkDealersFromTerritories(tenantId, orgId, territoryIds);
   });
 }

@@ -36,7 +36,7 @@ function changePct(from: number | null, to: number): string | null {
   return `${p > 0 ? '+' : ''}${formatNumber(p, { maximumFractionDigits: 0 })}%`;
 }
 
-export function ReallocationPlansPanel({ orgId, refreshKey = 0 }: { orgId: string; refreshKey?: number }): JSX.Element | null {
+export function ReallocationPlansPanel({ orgId, refreshKey = 0, campaignId }: { orgId: string; refreshKey?: number; /** ADR 1154 D7 — only this campaign's plans (the campaign page's Measure step). */ campaignId?: string }): JSX.Element | null {
   const { t } = useTranslation('campaign-intel');
   const reason = useReason();
   const [plans, setPlans] = useState<ReallocationPlanDto[] | null>(null);
@@ -45,8 +45,8 @@ export function ReallocationPlansPanel({ orgId, refreshKey = 0 }: { orgId: strin
   const [result, setResult] = useState<{ planId: string; outcome: ApplyReallocationOutcome | 'error'; message?: string } | null>(null);
 
   const load = useCallback(async () => {
-    try { setPlans(await listReallocations(orgId)); setLoadFailed(false); } catch { setPlans(null); setLoadFailed(true); }
-  }, [orgId]);
+    try { setPlans(await listReallocations(orgId, campaignId)); setLoadFailed(false); } catch { setPlans(null); setLoadFailed(true); }
+  }, [orgId, campaignId]);
   useEffect(() => { void load(); }, [load, refreshKey]);
 
   const apply = async (planId: string): Promise<void> => {

@@ -41,6 +41,7 @@ const log = createLogger('seed-workflows');
 // ADR 0794 — the seeded id is minted by the one mint module; re-exported for its callers.
 export { seedWorkflowId } from './workflowId.js';
 import { seedWorkflowId } from './workflowId.js';
+import { HostExtValueSchemaError } from './hostExtSchema.js';
 import { RETIRED_CHAIN_ALIASES } from '../features/walkthroughs/walkthroughIds.js';
 
 /** ADR 0507 — a chain carrying `x-openwop-sensitive` is the ONE input that makes
@@ -154,7 +155,10 @@ export async function seedZeroConfigWorkflows(tenantId: string): Promise<{ seede
         // a replay silently resolves whatever the definition is NOW rather than
         // what the run actually executed. Content-addressed and idempotent, so
         // every tenant seeding the same global def yields one row.
-        await recordRevision(tenantId, def).catch(() => undefined);
+        // FIWF-3 — `recordRevision` catches its own write failures and returns
+        // null; it rejects only with a schema refusal under enforce (ADR 1182
+        // P5), which must reach the caller rather than be swallowed here.
+        await recordRevision(tenantId, def);
       }
       // Per-tenant ownership: deterministic key ⇒ a re-seed upserts the SAME
       // row (no dup), and the fold collides instead of duplicating.
@@ -163,6 +167,8 @@ export async function seedZeroConfigWorkflows(tenantId: string): Promise<{ seede
       await recordOwnership(tenantId, workflowId, { name, nodeCount: def.nodes.length });
       if (!already) seeded += 1;
     } catch (err) {
+      // FIWF-3 — a drifted revision writer fails the caller, never a quiet skip.
+      if (err instanceof HostExtValueSchemaError) throw err;
       log.warn('seed_workflow_skipped', { tenantId, chainId: chain.chainId, error: String(err) });
     }
   }
@@ -231,7 +237,8 @@ export async function reseedChainWorkflowsDeferred(): Promise<{ examined: number
       // provenance only. The seeder passes whichever tenant happened to seed
       // first, which is arbitrary; a migration has no tenant at all, so naming
       // that explicitly beats borrowing one.
-      await recordRevision(HOST_REVISION_TENANT, def).catch(() => undefined);
+      // FIWF-3 — a schema refusal (enforce) is counted `failed` by the catch below.
+      await recordRevision(HOST_REVISION_TENANT, def);
       rewritten += 1;
     } catch (err) {
       failed += 1;
@@ -333,7 +340,8 @@ export async function reseedSeededRowsDeferred(storage: Storage): Promise<RowRes
       // clobbering a definition every tenant runs — the incident ADR 0507 cites.
       const swap = await storage.kvCompareAndSwap(row.key, row.value, JSON.stringify(def));
       if (!swap.swapped) { out.failed += 1; log.warn('reseed_rows_cas_lost', { workflowId }); continue; }
-      await recordRevision(HOST_REVISION_TENANT, def).catch(() => undefined);
+      // FIWF-3 — a schema refusal (enforce) is counted `failed` by the catch below.
+      await recordRevision(HOST_REVISION_TENANT, def);
       out.converted += 1;
     } catch (err) {
       out.failed += 1;
@@ -544,8 +552,9 @@ export async function retargetSeededNotifyNodes(_storage: Storage): Promise<Noti
         }),
       };
       await registerWorkflowDurable(def);
-      // `recordRevision` NEVER rejects — it catches internally and returns null
-      // (`workflowRevisions.ts:161`). The old `.catch(() => undefined)` here was
+      // `recordRevision` catches internally and returns null; it rejects only
+      // with a schema refusal in enforce mode (ADR 1182 P5), which the catch
+      // below counts as `failed`. The old `.catch(() => undefined)` here was
       // dead code that also discarded the only failure signal, counting a
       // failed record as a clean rewrite.
       const revision = await recordRevision(HOST_REVISION_TENANT, def);

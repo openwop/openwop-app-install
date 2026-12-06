@@ -59,3 +59,61 @@ export function subjectKeyForms(subjectKey: string): {
   const scope = m || subjectKey.includes(':') ? subjectKey : `user:${subjectKey}`;
   return { forms: new Set([subjectKey, raw, scope, `user:${subjectKey}`, `user:${scope}`]), scope, raw };
 }
+
+/** A key form shorter than this is never searched for inside free text: it
+ *  would match unrelated words (the EVD-11 / toolBoundary rule). */
+export const MIN_MENTION_FORM_LENGTH = 4;
+
+/**
+ * The forms of a subject key that free-text redaction searches for (ADR 1169/
+ * 1170 CAT-9/CAT-10/CAT-11). The ONE helper every free-text scrub uses, so the
+ * erasers cannot disagree about what counts as a mention.
+ *
+ * Only an email-shaped form (`@`) or a tagged ref (`user:…`, any `prefix:` key)
+ * at least `MIN_MENTION_FORM_LENGTH` long is looked for inside text, never a
+ * BARE word: a bare id such as `dana` would match the name "Dana Scully" typed
+ * by an operator about someone else, which is the substring match ADR 0582 §13
+ * rules out (`csm-privacy-and-concurrency.test.ts`). A name typed by hand is
+ * therefore not reached; an address or an id is. A free-text field is redacted
+ * only when it MENTIONS one of these (or the row is the subject's own and the
+ * owning eraser says so).
+ */
+export function freeTextMentionForms(forms: ReadonlySet<string>): readonly string[] {
+  return [...forms].filter((f) => f.length >= MIN_MENTION_FORM_LENGTH && (f.includes('@') || f.includes(':')));
+}
+
+/** `freeTextMentionForms` for a raw subject key. */
+export function subjectMentionForms(subjectKey: string): readonly string[] {
+  return freeTextMentionForms(subjectKeyForms(subjectKey).forms);
+}
+
+/** A character that continues an address or id token: the email local-part and
+ *  domain characters. A form must not be flanked by one, so erasing
+ *  `bob@x.com` never matches inside `jimbob@x.com` or `bob@x.com.au`. */
+const TOKEN_CHAR = /[a-z0-9_.%+\-]/;
+
+/** Is `form` (lower-case) present in `lower` on a token boundary? A trailing
+ *  `.` ends a sentence, not a domain, unless another token character follows. */
+function containsOnBoundary(lower: string, form: string): boolean {
+  for (let i = lower.indexOf(form); i !== -1; i = lower.indexOf(form, i + 1)) {
+    const before = i > 0 ? lower[i - 1]! : '';
+    if (before && (TOKEN_CHAR.test(before) || before === '@')) continue;
+    const end = i + form.length;
+    const after = lower[end] ?? '';
+    if (after === '@' || (after && after !== '.' && TOKEN_CHAR.test(after))) continue;
+    if (after === '.' && TOKEN_CHAR.test(lower[end + 1] ?? '')) continue;
+    return true;
+  }
+  return false;
+}
+
+/** Does `value` (a string, or any JSON value, searched as its JSON text)
+ *  contain one of `mentionForms` on a token boundary? Case-insensitive, so an
+ *  email typed with capitals is still found. Pass `freeTextMentionForms`. */
+export function mentionsSubject(value: unknown, mentionForms: readonly string[]): boolean {
+  if (value === undefined || value === null || mentionForms.length === 0) return false;
+  const text = typeof value === 'string' ? value : JSON.stringify(value);
+  if (typeof text !== 'string') return false;
+  const lower = text.toLowerCase();
+  return mentionForms.some((f) => containsOnBoundary(lower, f.toLowerCase()));
+}

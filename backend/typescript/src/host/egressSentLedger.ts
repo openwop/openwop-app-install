@@ -39,12 +39,15 @@
  * window), bounded per tick, riding the same worker tick as `sweepExpiredEmailSent`.
  */
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { createLogger } from '../observability/logger.js';
 
 const log = createLogger('host.egressSentLedger');
 
-/** The brokered non-email egress channels this ledger dedups. */
-export type EgressChannel = 'sms' | 'push' | 'voice' | 'chat' | 'data' | 'a2a';
+/** The brokered non-email egress channels this ledger dedups. `social` (ADR 0953 D1):
+ *  an organic post, keyed `social:<postId>:<contentHash>`. A post's own row (its
+ *  `platformPostId`, status `published`) is the durable guard past this ledger's TTL. */
+export type EgressChannel = 'sms' | 'push' | 'voice' | 'chat' | 'data' | 'a2a' | 'social';
 
 export interface EgressSentRecord {
   key: string;
@@ -60,6 +63,9 @@ export interface EgressSentRecord {
 }
 
 const ledger = new DurableCollection<EgressSentRecord>('egress:sent', (r) => r.key);
+declareCollection('egress:sent', { // ADR 1169 P2
+  owner: 'host', description: 'The dedup record of one accepted non-email send (SMS, push, voice, chat, data write or A2A): channel, provider and the provider reference, keyed by a hashed idempotency key', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 30 },
+});
 
 /** Tenant- and channel-prefixed ledger key over the caller's fork-stable idempotency key. */
 export function egressLedgerKey(tenantId: string, channel: EgressChannel, idempotencyKey: string): string {

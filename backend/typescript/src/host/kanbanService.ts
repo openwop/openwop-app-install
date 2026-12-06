@@ -28,6 +28,7 @@
 import type { HandoffRecordV1 } from './handoff/handoffRecord.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { DurableCollection, publishHostExtEvent, subscribeHostExtEvent } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { onWorkflowForked } from './workflowsRegistry.js';
 import { registerTenantIndexAdoption } from './tenantIndexAdoption.js';
 import {
@@ -36,6 +37,7 @@ import {
 import { casRepoint } from './forkRepoint.js';
 import type { Subject } from './subject.js';
 import { registerSubjectEraser } from './subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 import { createLogger } from '../observability/logger.js';
 import { ERASED, subjectKeyForms } from './subjectErasureRedaction.js';
 import { getRetentionHold } from './retentionHold.js';
@@ -827,9 +829,15 @@ export function workingColumnOf(board: KanbanBoard): KanbanColumn | undefined {
 }
 
 const boards = new DurableCollection<KanbanBoard>('kanban:board', (b) => b.id);
+declareCollection('kanban:board', { // ADR 1169 P2
+  owner: 'host', description: 'A kanban board of a tenant: name, columns and their triggers, the owning agent or user, and the group-by key', tenantKey: 'field', pii: ['ownerUserId', 'ownerSubject'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the board or the tenant is deleted' },
+});
 // ADR 0872 — indexed by the stamped board tenant. An unstamped (legacy) row maps
 // to '' and gets no marker; it keeps the index unverified until it is stamped.
 const cardRows = new DurableCollection<KanbanCard>('kanban:card', (c) => c.id, undefined, (c) => c.tenantId ?? '');
+declareCollection('kanban:card', { // ADR 1169 P2
+  owner: 'host', description: 'A kanban card: title, description, column, bound workflow and last run, source, priority, due date, assignee, creator, assignment reason, handoff note, blocker note, labels, facets and dependencies', tenantKey: 'indexed', pii: ['title', 'description', 'createdBy', 'assigneeId', 'assignmentReason', 'handoff', 'handoffBy', 'blockerNote', 'facets'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the card or its board' }, references: [{ field: 'boardId', target: 'kanban:board', onDelete: 'cascade' }],
+});
 
 // ADR 1155 P3b — the card read index: an ADR 1110 P5 store index over `kanban:card`
 // (host imports the core entities index directly; decided 2026-11-23). Families:
@@ -949,18 +957,27 @@ const workItems = new DurableCollection<KanbanWorkItem>(
   (item) => item.tenantId,
   (item) => toKanbanWorkItemProjection(item),
 );
+declareCollection('kanban:work-item', { // ADR 1169 P2
+  owner: 'host', description: 'The work aggregate behind a kanban card: scope, source, dependencies, workflow, run input, execution state and attempts, and the requesting user', tenantKey: 'indexed', pii: ['requestedBy', 'input'], erasure: 'tenant-only', retention: { kind: 'permanent', reason: 'kept until its card or board is deleted' }, references: [{ field: 'cardId', target: 'kanban:card', onDelete: 'cascade' }, { field: 'boardId', target: 'kanban:board', onDelete: 'cascade' }],
+});
 const workItemAudit = new DurableCollection<KanbanWorkItemAuditEntry>(
   'kanban:work-item-audit',
   (entry) => entry.auditId,
   undefined,
   (entry) => entry.tenantId,
 );
+declareCollection('kanban:work-item-audit', { // ADR 1169 P2
+  owner: 'host', description: 'One audit event of a work item: type, time and run, status or state metadata', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept with its work item and deleted with it' }, references: [{ field: 'workItemId', target: 'kanban:work-item', onDelete: 'cascade' }],
+});
 const workItemOutbox = new DurableCollection<KanbanWorkItemOutboxEntry>(
   'kanban:work-item-outbox',
   (entry) => entry.eventId,
   undefined,
   (entry) => entry.tenantId,
 );
+declareCollection('kanban:work-item-outbox', { // ADR 1169 P2
+  owner: 'host', description: 'One delivery of a work item event: type, status, attempts, availability, claim lease and last error', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'delivered entries are not pruned; deleted with their work item' }, references: [{ field: 'workItemId', target: 'kanban:work-item', onDelete: 'cascade' }],
+});
 /** Point lookup from the normal workflow lifecycle back to its generic work
  * aggregate. This avoids a cross-tenant WorkItem scan on every terminal run. */
 const workItemRunIndex = new DurableCollection<KanbanWorkItemRunIndexEntry>(
@@ -969,6 +986,9 @@ const workItemRunIndex = new DurableCollection<KanbanWorkItemRunIndexEntry>(
   undefined,
   (entry) => entry.tenantId,
 );
+declareCollection('kanban:work-item-run', { // ADR 1169 P2
+  owner: 'host', description: 'The lookup from a run id to the work item it executes', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'deleted with its work item' }, references: [{ field: 'workItemId', target: 'kanban:work-item', onDelete: 'cascade' }],
+});
 /** ADR 1137 D3 — a person deleted this work item's card. A `refresh` sync skips
  *  the identity from then on, so a periodic re-materialize never brings back
  *  what someone removed. Ids only (no content); cleared with the board/tenant. */
@@ -985,12 +1005,18 @@ const workItemDismissals = new DurableCollection<KanbanWorkItemDismissal>(
   undefined,
   (entry) => entry.tenantId,
 );
+declareCollection('kanban:work-item-dismissal', { // ADR 1169 P2
+  owner: 'host', description: 'A record that a person deleted the card of a work item, so a refresh does not bring it back: board, card and time', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept until its board is deleted or the tenant is deleted' }, references: [{ field: 'boardId', target: 'kanban:board', onDelete: 'cascade' }],
+});
 const operationReceipts = new DurableCollection<KanbanOperationReceipt>(
   'kanban:operation-receipt',
   (entry) => entry.receiptId,
   undefined,
   (entry) => entry.tenantId,
 );
+declareCollection('kanban:operation-receipt', { // ADR 1169 P2
+  owner: 'host', description: 'An idempotency receipt of a kanban workflow operation: operation, payload hash, claim and the stored result, which for an assignment holds the previous assignee id', tenantKey: 'indexed', pii: ['result'], erasure: 'tenant-only', retention: { kind: 'operational', days: 14 },
+});
 
 /** ADR 0872 D4 — one tenant's cards through the verified index, or `null` when
  *  the index is not verified (or the indexed read fails): the caller then scans.
@@ -3626,6 +3652,7 @@ export async function eraseSubjectKanban(tenantId: string, subjectKey: string): 
  *  Called from the host-erasers boot step (host/hostSubjectErasers.ts). */
 export function registerKanbanErasure(): void {
   registerSubjectEraser(eraseSubjectKanban);
+  registerSubjectExporter(exportSubjectKanban, { mirrors: ['eraseSubjectKanban'] });
 }
 
 /** Test-only: drop all boards, cards, work aggregates and delivery records. */
@@ -3663,3 +3690,59 @@ onWorkflowForked('kanban', async (tenantId, from, to) => {
   }
   return n;
 });
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectKanban`, matched the
+ * same way (`subjectKeyForms`, the tenant's boards, cards joined to them):
+ *  - `kanbanBoardsOwned`: boards the person owns (name, columns, timestamps);
+ *  - `kanbanCards`: cards they created or are assigned (the cards the eraser
+ *    redacts). The other of `createdBy`/`assigneeId`, a handoff author and a
+ *    handoff decider who is someone else become the `other-participant` marker;
+ *  - `kanbanHandoffs`: on other people's cards, the handoff the person wrote
+ *    (deciders masked), or only the decisions they made.
+ * Read only.
+ */
+export async function exportSubjectKanban(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const mask = (v: string | undefined): string | undefined => (v === undefined || forms.has(v) ? v : 'other-participant');
+  const maskHandoff = (h: HandoffRecordV1): HandoffRecordV1 => ({
+    ...h, decisions: h.decisions.map((d) => (d.decidedBy !== undefined ? { ...d, decidedBy: mask(d.decidedBy) } : d)),
+  });
+  const tenantBoards = (await boards.list()).filter((b) => b.tenantId === tenantId);
+  const boardIds = new Set(tenantBoards.map((b) => b.id));
+  const owned = tenantBoards
+    .filter((b) => (b.ownerUserId !== undefined && forms.has(b.ownerUserId)) || (b.ownerSubject?.kind === 'user' && forms.has(b.ownerSubject.id)))
+    .map((b) => ({ id: b.id, name: b.name, columns: b.columns.map((c) => ({ id: c.id, name: c.name })), createdAt: b.createdAt, updatedAt: b.updatedAt }));
+  const own: unknown[] = [];
+  const handoffs: unknown[] = [];
+  for (const card of await cards.list()) {
+    if (!boardIds.has(card.boardId)) continue;
+    const mine = (card.assigneeId !== undefined && forms.has(card.assigneeId))
+      || (card.createdBy !== undefined && forms.has(card.createdBy));
+    if (mine) {
+      own.push({
+        ...card,
+        tenantId,
+        ...(card.createdBy !== undefined ? { createdBy: mask(card.createdBy) } : {}),
+        ...(card.assigneeId !== undefined ? { assigneeId: mask(card.assigneeId) } : {}),
+        ...(card.handoffBy !== undefined ? { handoffBy: mask(card.handoffBy) } : {}),
+        ...(card.handoff ? { handoff: maskHandoff(card.handoff) } : {}),
+      });
+      continue;
+    }
+    if (!card.handoff) continue;
+    const ref = { cardId: card.id, boardId: card.boardId, ...(card.handoffAt ? { handoffAt: card.handoffAt } : {}) };
+    if (card.handoffBy !== undefined && forms.has(card.handoffBy)) {
+      handoffs.push({ ...ref, handoffBy: card.handoffBy, handoff: maskHandoff(card.handoff) });
+      continue;
+    }
+    const decided = card.handoff.decisions.filter((d) => d.decidedBy !== undefined && forms.has(d.decidedBy));
+    if (decided.length) handoffs.push({ ...ref, decisions: decided });
+  }
+  return {
+    ...(owned.length ? { kanbanBoardsOwned: owned } : {}),
+    ...(own.length ? { kanbanCards: own } : {}),
+    ...(handoffs.length ? { kanbanHandoffs: handoffs } : {}),
+  };
+}

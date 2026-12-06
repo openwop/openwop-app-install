@@ -10,7 +10,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { Button } from '../../ui/Button.js';
 import { scrollBehavior } from '../../ui/motion.js';
 import { PageHeader } from '../../ui/PageHeader.js';
@@ -476,6 +476,8 @@ function BriefDetail({ t, brief, brands, brandsState, personas, personasReadFail
     audience: useRef<HTMLElement>(null),
     channels: useRef<HTMLElement>(null),
     messaging: useRef<HTMLElement>(null),
+    // ADR 1154 correction — the campaign's "Confirm the brief" link lands here.
+    confirm: useRef<HTMLElement>(null),
   };
   /** Which section owns a validator field. Unknown fields simply get no jump —
    *  the message still shows, we just don't guess where it lives. */
@@ -496,6 +498,20 @@ function BriefDetail({ t, brief, brands, brandsState, personas, personasReadFail
     el.focus();
     el.scrollIntoView?.({ block: 'start', behavior: scrollBehavior() });
   };
+
+  // ADR 1154 P5 — a link from the campaign's Brief step names a section in the
+  // hash (`#product`, `#audience`, `#channels`, `#messaging`). Carry the reader
+  // there once, when the brief opens; an unknown hash does nothing.
+  const { hash } = useLocation();
+  const hashSection = hash.replace(/^#/, '');
+  useEffect(() => {
+    const el = hashSection in sectionRefs ? sectionRefs[hashSection as keyof typeof sectionRefs].current : null;
+    if (!el) return;
+    el.focus();
+    el.scrollIntoView?.({ block: 'start', behavior: scrollBehavior() });
+    // The refs are stable objects; only the brief and the hash decide this.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [brief.id, hashSection]);
 
   // CB-G2 — Validate asks the server about the SAVED brief. With unsaved edits
   // on screen that is a different document: the Review panel below reads live
@@ -534,6 +550,25 @@ function BriefDetail({ t, brief, brands, brandsState, personas, personasReadFail
     onOpenStrategist(intent);
   };
   const strategistLabel = dirty ? t('saveAndGenerateWithStrategist') : t('generateWithStrategist');
+
+  // ADR 1154 correction (2026-12-04) — the guided Brief step waits for the
+  // brief to be CONFIRMED, and nothing on any screen confirmed one: the step
+  // could never finish (MEASURED in production). Confirming is offered exactly
+  // when the step's own rule is otherwise met: validated, with a current
+  // approved kernel and no kernel waiting for approval, and no unsaved edits.
+  // The existing update path pins the confirmed revision (snapshotBrief).
+  const confirmable = brief.status === 'validated' && !!brief.kernel && !brief.kernelStale && !brief.kernelReview && !dirty;
+  const [confirming, setConfirming] = useState(false);
+  const confirmBrief = async (): Promise<void> => {
+    if (confirming || busy) return;
+    setConfirming(true);
+    try {
+      await updateBrief(brief.id, { status: 'confirmed' });
+      await onChanged();
+      toast.success(t('confirmedToast'));
+    } catch (e) { onError(e instanceof Error ? e.message : t('actionFailed')); }
+    finally { setConfirming(false); }
+  };
 
   const validate = async (): Promise<void> => {
     if (validating || busy) return;
@@ -577,7 +612,7 @@ function BriefDetail({ t, brief, brands, brandsState, personas, personasReadFail
         <StatusChip status={brief.status} t={t} />
         {brief.version !== undefined ? <span className="chip chip--muted">{t('revisionLabel', { version: brief.version })}</span> : null}
         {/* R2 CB-R2-2 — the handoff made visible on the source object. */}
-        {linkedCampaign ? <Link className="chip chip--accent" to="/campaigns">{t('finalizedCampaignChip', { name: linkedCampaign.name })}</Link> : null}
+        {linkedCampaign ? <Link className="chip chip--accent" to={`/campaign-studio/campaigns/${encodeURIComponent(linkedCampaign.id)}`}>{t('finalizedCampaignChip', { name: linkedCampaign.name })}</Link> : null}
         <Button variant="secondary" size="sm" disabled={busy} onClick={() => void (async () => {
           // R2 CB-SP-8 — Duplicate was disabled={busy} but never SET busy, so a
           // double-click minted two copies.
@@ -640,6 +675,16 @@ function BriefDetail({ t, brief, brands, brandsState, personas, personasReadFail
               )}
           </Notice>
         </div>
+      ) : null}
+
+      {confirmable ? (
+        <section className="surface-card u-mb-4" ref={sectionRefs.confirm} tabIndex={-1} aria-labelledby="brief-confirm-title">
+          <h3 id="brief-confirm-title" className="u-mt-0 u-fs-16">{t('confirmBriefTitle')}</h3>
+          <p className="muted u-mt-0">{t('confirmBriefHint')}</p>
+          <Button variant="primary" size="sm" disabled={confirming || busy} onClick={() => void confirmBrief()}>
+            {confirming ? t('confirmBriefBusy') : t('confirmBrief')}
+          </Button>
+        </section>
       ) : null}
 
       {pendingKernelRunId ? (

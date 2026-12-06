@@ -12,12 +12,16 @@
  */
 import { randomBytes } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { onCanvasDeleted } from '../../host/canvasLifecycle.js';
 import { sealWebhookSecret, openWebhookSecret } from '../../host/webhookSecretCodec.js';
 import { OpenwopError } from '../../types.js';
 import { APP_BUILDER_CANVAS_TYPE } from './componentCatalog.js';
 import { REPO_NAME_RE } from './publishService.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
+import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
+import { declarePiiFields } from '../../host/dataClassification.js';
 import type { ExportTarget } from './export/generators.js';
 
 /** GitHub login: alphanumerics + single internal hyphens, ≤39 chars. */
@@ -66,6 +70,16 @@ const rows = new DurableCollection<SyncBinding>(
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('app-builder:sync-binding', { // ADR 1169 P2
+  owner: 'app-builder', description: 'The GitHub repo binding of one app-builder canvas: owner, repo, branch, target, webhook id, the sealed webhook secret, and the member who bound it', tenantKey: 'indexed', pii: ['boundBy', 'owner'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until unbound; deleted with the canvas' }, references: [{ field: 'canvasId', target: 'canvas', onDelete: 'cascade' }],
+});
+// Census wave G — the member who bound the canvas; eraseSyncBindingSubject matches every key form.
+declarePiiFields('app-builder:sync-binding', ['boundBy'], { maskGloballyByFieldName: false });
+
+// ADR 1169/1170 CAT-9 — `owner` is a GitHub login, which is a PERSONAL account
+// whenever the repo is not an org's. Not masked globally by field name: `owner`
+// names a feature or a principal in many other rows.
+declarePiiFields('app-builder.sync-binding', ['boundBy', 'owner'], { maskGloballyByFieldName: false });
 
 /** webhookId → binding key: the inbound route's point lookup (a prefix/list
  *  scan here would be the host_ext_kv full-scan incident all over again). */
@@ -76,6 +90,9 @@ const webhookRefs = new DurableCollection<WebhookRef>(
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('app-builder:sync-webhook', { // ADR 1169 P2
+  owner: 'app-builder', description: 'The lookup from an inbound webhook id to its canvas binding', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'deleted with its binding' }, references: [{ field: 'canvasId', target: 'canvas', onDelete: 'cascade' }],
+});
 
 const key = (tenantId: string, canvasId: string): string => `${tenantId}:${canvasId}`;
 
@@ -170,6 +187,9 @@ const deliveries = new DurableCollection<DeliveryRow>(
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('app-builder:sync-deliveries', { // ADR 1169 P2
+  owner: 'app-builder', description: 'The last 100 GitHub webhook delivery ids of one canvas binding (keyed tenant:canvasId), for redelivery dedup', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'capped at 100 ids; deleted with the binding' }, references: [{ field: 'id', target: 'canvas', onDelete: 'cascade' }],
+});
 const MAX_DELIVERIES = 100;
 
 /** Record a delivery id; false when already recorded (a redelivery). */
@@ -247,13 +267,54 @@ export const ERASED_SUBJECT = 'erased:subject';
  */
 export async function eraseSyncBindingSubject(tenantId: string, subjectKey: string): Promise<void> {
   if (!tenantId || !subjectKey) return;
+  // CAT-9 — every key form (`alice` and `user:alice`), not only the exact key.
+  const { forms } = subjectKeyForms(subjectKey);
   for (const b of await rows.listForTenantIndexed(tenantId)) {
-    if (b.boundBy !== subjectKey) continue;
+    if (b.tenantId !== tenantId) continue;
+    // ADR 1169/1170 CAT-9 — a binding to the SUBJECT'S OWN GitHub account cannot
+    // be anonymized, since `owner` is the sync's coordinate. It is DELETED with
+    // its webhook ref and delivery history: the org loses the sync to that
+    // person's repo, which is the erasure. Only an explicit `github:<login>` DSAR
+    // key reaches it (GitHub logins are case-insensitive); a bare key that
+    // happens to equal an org's login (`acme`) must never delete that binding.
+    if (ownerIsSubject(b.owner, subjectKey)) { await deleteSyncBinding(tenantId, b.canvasId); continue; }
+    if (!forms.has(b.boundBy)) continue;
     await rows.put({ ...b, boundBy: ERASED_SUBJECT });
   }
+}
+
+/** The DSAR key form that names a GitHub account: `github:<login>`. */
+const GITHUB_SUBJECT_KEY = /^github:([A-Za-z0-9-]{1,39})$/i;
+
+/** Is `owner` the GitHub account an explicit `github:<login>` key names? */
+function ownerIsSubject(owner: string, subjectKey: string): boolean {
+  const m = GITHUB_SUBJECT_KEY.exec(subjectKey);
+  return !!m && m[1]!.toLowerCase() === owner.toLowerCase();
 }
 
 /** Registered from `feature.ts` so the wiring is greppable and testable. */
 export function registerAppBuilderErasure(): void {
   registerSubjectEraser(eraseSyncBindingSubject);
+  registerSubjectExporter(exportSyncBindingSubject, { mirrors: ['eraseSyncBindingSubject'] }); // ADR 1170 P2
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSyncBindingSubject`, matched
+ * the SAME way (this tenant's indexed rows, `boundBy` equal to the key):
+ *  - `appBuilderRepoBindings`: each canvas the person bound to a GitHub repo:
+ *    the canvas, owner, repo, branch, export target and when. The sealed webhook
+ *    secret and the inbound webhook id are credentials and never exported.
+ * Read only.
+ */
+export async function exportSyncBindingSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const out = (await rows.listForTenantIndexed(tenantId))
+    .filter((b) => b.tenantId === tenantId && (forms.has(b.boundBy) || ownerIsSubject(b.owner, subjectKey)))
+    .sort((a, b) => a.canvasId.localeCompare(b.canvasId))
+    .map((b) => ({
+      canvasId: b.canvasId, owner: b.owner, repo: b.repo, branch: b.branch, target: b.target,
+      ...(b.orgId ? { orgId: b.orgId } : {}), boundBy: forms.has(b.boundBy) ? b.boundBy : 'other-participant', boundAt: b.boundAt,
+    }));
+  return out.length ? { appBuilderRepoBindings: out } : {};
 }

@@ -19,8 +19,10 @@
  * @see docs/adr/0008-crm-full-port.md, docs/adr/0210-crm-stage-history-snapshots-reports.md
  */
 
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
+import { tombstoneSubjectFields } from '../../../host/subjectFieldTombstone.js';
 import { filterVisibleCrmRecords, registerCrmKernelProjection } from '../../../host/crmRecordVisibility.js';
 import { fireCrmRecordDeleted, onCrmRecordDeleted } from '../../../host/crmRecordLifecycle.js';
 import { OpenwopError } from '../../../types.js';
@@ -99,6 +101,9 @@ function dealToKernel(d: Deal): { values: Record<string, unknown>; ext: Record<s
 }
 const kernelToDeal = (rec: EntityRecord): Deal => (rec.ext?.deal as Deal);
 const legacyDeals = new DurableCollection<Deal>('crm:deal', (d) => d.dealId, undefined, (d) => d.tenantId);
+declareCollection('crm:deal', { // ADR 1169 P2
+  owner: 'crm', description: 'A legacy deal row kept read-dark after the move to the content kernel; read only by the migration', tenantKey: 'indexed', pii: ['title', 'owner', 'createdBy'], erasure: 'tenant-only', retention: { kind: 'permanent', reason: 'legacy rows are never deleted; the erasers act on the kernel copy, not on this store' },
+});
 
 /** The kernel-backed deal store (KERNEL-5 shared factory). `cas` (byte-identical
  *  over ext.deal) is present for parity with company/product — a capability the
@@ -168,6 +173,16 @@ export interface StageHistoryRow {
 }
 
 const stageHistory = new DurableCollection<StageHistoryRow>('crm:stagehistory', (r) => r.historyId, undefined, (r) => r.tenantId);
+declareCollection('crm:stagehistory', { // ADR 1169 P2
+  owner: 'crm', description: 'One deal stage move: from and to stage, amount at move, position and the acting user', tenantKey: 'indexed', pii: ['actor'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'append-only history; kept when the deal is deleted' },
+  references: [{ field: 'pipelineId', target: 'crm:pipeline', onDelete: 'keep' }],
+});
+
+/** Census wave E (ADR 0464 §9) — the member who moved a deal is erased: `actor` becomes the
+ *  erased marker and the stage move is kept (funnel reports read it). */
+export async function eraseStageHistoryActors(tenantId: string, forms: ReadonlySet<string>): Promise<number> {
+  return tombstoneSubjectFields(stageHistory, (r) => r.historyId, tenantId, forms, ['actor']);
+}
 
 async function appendStageHistory(input: {
   tenantId: string;
@@ -643,4 +658,23 @@ export async function relinkDealsForCompany(tenantId: string, orgId: string, sou
 export async function __clearDeals(): Promise<void> {
   await deals.__clear();
   await stageHistory.__clear();
+}
+
+/** ADR 1170 P2 — the read half of `scrubStageHistoryActor`: each deal stage move
+ *  this person made. Read only. */
+export async function stageMovesBy(tenantId: string, matches: (id: string) => boolean): Promise<StageHistoryRow[]> {
+  return (await stageHistory.listForTenantIndexed(tenantId))
+    .filter((row) => row.tenantId === tenantId && typeof row.actor === 'string' && matches(row.actor))
+    .sort((a, b) => a.at.localeCompare(b.at) || a.historyId.localeCompare(b.historyId));
+}
+
+/** Data A+ assessment RI-2 — redact an erased member's id in `actor`; the row
+ *  stays (the org's record). Called by the CRM member eraser. Returns rows changed. */
+export async function scrubStageHistoryActor(tenantId: string, matches: (id: string) => boolean, marker: string): Promise<number> {
+  let n = 0;
+  for (const row of await stageHistory.listForTenantIndexed(tenantId)) {
+    const v = row.actor;
+    if (typeof v === 'string' && v !== marker && matches(v)) { await stageHistory.put({ ...row, actor: marker }); n += 1; }
+  }
+  return n;
 }

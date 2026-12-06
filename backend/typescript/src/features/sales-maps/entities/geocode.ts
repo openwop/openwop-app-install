@@ -17,6 +17,7 @@
 
 import { createHash } from 'node:crypto';
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { registerKvAgeOut } from '../../../host/kvAgeOut.js';
 import { OpenwopError } from '../../../types.js';
 import { cleanString } from '../../../host/boundedStrings.js';
@@ -40,6 +41,9 @@ const MAX_PER_ORG = 50000; // hard cap; LRU eviction keeps the org under it
 const EVICT_BATCH = 500; // when at the cap, drop this many oldest entries to make room
 const PROVIDER_TTL_MS = 365 * 24 * 60 * 60 * 1000; // provider results re-verify yearly (MAP-DATA-4)
 const geocodes = new DurableCollection<GeocodeResult>('sales-maps:geocode', (g) => g.cacheKey, validateGeocode, (g) => g.tenantId);
+declareCollection('sales-maps:geocode', { // ADR 1169 P2
+  owner: 'sales-maps', description: 'A cached geocode of one address hash for an org: latitude, longitude, manual or provider source, and the raw address on legacy rows only', tenantKey: 'indexed', pii: ['address'], erasure: 'tenant-only', retention: { kind: 'operational', days: 90 },
+});
 
 /**
  * CHAN-F19 follow-up B (ADR 0464 §9, user decision 2026-11-22). A posted address can be a

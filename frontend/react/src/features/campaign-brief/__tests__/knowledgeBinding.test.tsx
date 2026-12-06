@@ -46,6 +46,10 @@ vi.mock('../campaignBriefClient.js', async (orig) => {
   };
 });
 vi.mock('../../../ui/toast.js', () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
+// ADR 1154 P4 — the manage link is for admins only; the cases below run as one
+// unless they say otherwise.
+const access = vi.hoisted(() => ({ admin: true }));
+vi.mock('../../../client/useEffectiveAccess.js', () => ({ useEffectiveAccess: () => ({}), isAdminCaller: () => access.admin }));
 
 import { CampaignBriefPage } from '../CampaignBriefPage.js';
 
@@ -141,5 +145,15 @@ describe('brief knowledge collection binding', () => {
     await screen.findByText('No knowledge collections are available for this client.');
     expect(screen.getByRole('combobox', { name: 'Knowledge collection' })).toHaveValue('');
     expect(screen.getByRole('link', { name: 'Manage source documents' })).toHaveAttribute('href', '/kb?org=org-1');
+  });
+
+  it('hides the manage link from someone who cannot open the admin page', async () => {
+    access.admin = false;
+    try {
+      listCollections.mockResolvedValue([] satisfies KbCollection[]);
+      await openDetail();
+      await screen.findByText('No knowledge collections are available for this client.');
+      expect(screen.queryByRole('link', { name: 'Manage source documents' })).not.toBeInTheDocument();
+    } finally { access.admin = true; }
   });
 });

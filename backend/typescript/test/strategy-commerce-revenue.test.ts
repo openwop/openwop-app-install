@@ -20,6 +20,9 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { bootPlanningApp, makeClient, enableToggle, uniqEmail, type Client } from './planningHarness.js';
 import { buildStrategySurface } from '../src/features/strategy/surface.js';
 import { listCheckIns } from '../src/features/strategy/checkIns.js';
+import type { Strategy } from '../src/features/strategy/types.js';
+import type { Organization } from '../src/host/accessControlService.js';
+import type { Product, Order } from '../src/features/commerce/commerceService.js';
 
 let BASE = '';
 let closeApp: () => Promise<void>;
@@ -37,8 +40,8 @@ const S = '/host/openwop-app/strategy';
 const c = (orgId: string, suffix = ''): string => `/host/openwop-app/commerce/orgs/${encodeURIComponent(orgId)}${suffix}`;
 
 async function orderPaid(owner: Client, orgId: string, price: number, currency = 'USD'): Promise<string> {
-  const p = await owner.post(c(orgId, '/products'), { type: 'digital', name: 'Guide', price, currency });
-  const o = await owner.post(c(orgId, '/orders'), { lines: [{ productId: p.body.productId, quantity: 1 }] });
+  const p = await owner.post<Product>(c(orgId, '/products'), { type: 'digital', name: 'Guide', price, currency });
+  const o = await owner.post<Order>(c(orgId, '/orders'), { lines: [{ productId: p.body.productId, quantity: 1 }] });
   const paid = await owner.post(c(orgId, `/orders/${encodeURIComponent(o.body.orderId)}/pay`), { paymentIntentId: 'demo:pi' });
   expect(paid.status, JSON.stringify(paid.body)).toBe(200);
   return o.body.orderId;
@@ -49,9 +52,9 @@ async function setup(query?: string): Promise<{ owner: Client; orgId: string; te
   const tenantId = `org:pk-${Date.now()}-${n++}`;
   const owner = client();
   expect((await owner.post('/host/openwop-app/test/login', { email: uniqEmail('pk'), tenantId })).status).toBe(201);
-  const orgId = (await owner.post('/host/openwop-app/orgs', { name: 'Shop' })).body.orgId;
+  const orgId = (await owner.post<Organization>('/host/openwop-app/orgs', { name: 'Shop' })).body.orgId;
   const source = { kind: 'commerce-revenue', orgId, ...(query ? { query } : {}) };
-  const s = (await owner.post(S, {
+  const s = (await owner.post<Strategy>(S, {
     orgId, title: 'Revenue plan', scope: 'org',
     objectives: [{ title: 'Grow revenue', weight: 1, keyResults: [{ title: 'Revenue', weight: 1, measure: { kind: 'currency', baseline: 0, target: 1000, unit: 'USD', source } }] }],
   })).body;

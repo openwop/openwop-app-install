@@ -1,9 +1,15 @@
 /**
  * Structured JSON logger for the workflow-engine sample.
  *
- * Emits one JSON object per line on stdout — Cloud Run's logging
- * pipeline auto-promotes structured fields. Levels: debug, info, warn,
- * error. Filtered by OPENWOP_LOG_LEVEL (default: info).
+ * Emits one JSON object per line on stdout (errors on stderr). Levels: debug,
+ * info, warn, error. Filtered by OPENWOP_LOG_LEVEL (default: info).
+ *
+ * Every line carries `severity` (DEBUG / INFO / WARNING / ERROR), the one field
+ * Cloud Logging reads a structured line's severity from. It does NOT read
+ * `level`. MEASURED 2026-12-01 on openwop-dev: without `severity` every line
+ * landed as DEFAULT, so `logging.googleapis.com/log_entry_count` showed zero
+ * ERROR entries for the service in 7 days and the ADR 1169 F5 canary's error-log
+ * check could not see a single `log.error`.
  *
  * SEC-8: every emitted `msg` + `fields` value is run through the BYOK
  * free-text scrubber before serialization — a global log-sink backstop so a
@@ -19,6 +25,8 @@ import { isLogReasonCode, type LogReasonCode } from './logReasonCodes.js';
 
 const LEVELS = ['debug', 'info', 'warn', 'error'] as const;
 type Level = (typeof LEVELS)[number];
+/** Cloud Logging's LogSeverity names. Written last on each line, so a caller's field cannot mask it. */
+const SEVERITY: Record<Level, string> = { debug: 'DEBUG', info: 'INFO', warn: 'WARNING', error: 'ERROR' };
 
 const ENV_LEVEL = (process.env.OPENWOP_LOG_LEVEL as Level | undefined) ?? 'info';
 const MIN_LEVEL_INDEX = LEVELS.indexOf(ENV_LEVEL);
@@ -115,6 +123,7 @@ function emit(level: Level, component: string, msg: string, fields?: Record<stri
       msg: scrubMsg(msg),
       ...scrubFields(rest),
       ...tail,
+      severity: SEVERITY[level],
     });
   } catch (err) {
     // A logger must NEVER throw into its caller. A malformed `fields` (circular
@@ -135,6 +144,7 @@ function emit(level: Level, component: string, msg: string, fields?: Record<stri
         err instanceof Error ? err.message : String(err),
       ),
       ...tail,
+      severity: SEVERITY[level],
     });
   }
   if (level === 'error') {

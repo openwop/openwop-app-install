@@ -39,6 +39,16 @@ export function createDurableMemory(scope: BundleScope): MemoryScopeStore {
       return decodeRows(raw);
     },
 
+    // ADR 1184 (grade-data VEC-1) — whole only when the record is absent or decodes
+    // to an array; a corrupt or non-array record is NOT an empty scope.
+    async readScopeExact(memoryRef) {
+      const raw = await requireDurableStorage().kvGet(scopeKey(tenantId, memoryRef));
+      if (raw === null) return { rows: [], complete: true };
+      const { value, expired } = decodeEnvelope(raw);
+      if (expired) return { rows: [], complete: true };
+      return Array.isArray(value) ? { rows: value as MemoryRow[], complete: true } : { rows: [], complete: false };
+    },
+
     async mutateRows(memoryRef, mutator) {
       const k = scopeKey(tenantId, memoryRef);
       const storage = requireDurableStorage();

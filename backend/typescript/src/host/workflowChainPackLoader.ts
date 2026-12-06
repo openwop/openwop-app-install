@@ -436,6 +436,21 @@ export function validateChainComposition(chain: WorkflowChain): { code: string; 
  *  pack that was also installed produced a daily wall of
  *  `workflow_chain_id_conflict` rejections. The loader kind-filters, so
  *  non-workflow-chain packs in the install dir are ignored. */
+/** ADR 1172 D6 — the install-level default for chain-pack signature
+ *  enforcement, set at boot (`host/runRetentionDefault.ts`). */
+let signatureDefault = false;
+export function setChainPackSignatureDefault(required: boolean): void { signatureDefault = required; }
+
+/** Whether a registry-installed chain pack must verify. The env var wins in both
+ *  directions (`true` enforces, `false` opts out); unset, a new strict-profile
+ *  install enforces and every other install keeps warning (ADR 1172 D6). */
+export function chainPackSignaturesRequired(env: NodeJS.ProcessEnv = process.env): boolean {
+  const v = env.OPENWOP_REQUIRE_CHAINPACK_SIGNATURES;
+  if (v === 'true') return true;
+  if (v === 'false') return false;
+  return signatureDefault;
+}
+
 export function defaultWorkflowChainPackRoots(): string[] {
   const repoRoot = dirname(dirname(SCHEMAS_V2_DIR));
   // ADR 0626 P2 — `OPENWOP_WORKFLOW_CHAIN_EXAMPLES=0` drops root 3, the in-tree
@@ -471,7 +486,7 @@ export function loadWorkflowChainPacks(opts: { roots: string[] }): ChainPackLoad
   // ADR 0427 — registry-installed packs verify against the pinned keyring at
   // load time; the other roots keep the R7 trusted-source posture.
   const registryInstallDir = resolveDefaultPackDir();
-  const requireSignatures = process.env.OPENWOP_REQUIRE_CHAINPACK_SIGNATURES === 'true';
+  const requireSignatures = chainPackSignaturesRequired();
   const keyring = loadPinnedKeyring();
 
   for (const root of opts.roots) {

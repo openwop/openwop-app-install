@@ -48,9 +48,23 @@ describe('checkPathCollisions', () => {
     expect(v.invalidAdopterEntries).toEqual([expect.stringContaining('no reason')]);
   });
 
-  it('an entry whose collision is gone is STALE', () => {
-    const v = checkPathCollisions([{ path: '/leaderboard', ownerFeatureId: 'kicktodo-engagement' }], NONE, [ENTRY], ADOPTER);
+  it('an entry whose collision is gone, with every owner still composed, is STALE', () => {
+    const routes = [{ path: '/leaderboard', ownerFeatureId: 'kicktodo-engagement' }, { path: '/evals', ownerFeatureId: 'evals' }];
+    const v = checkPathCollisions(routes, NONE, [ENTRY], ADOPTER);
     expect(v).toEqual({ unexpected: [], invalidAdopterEntries: [expect.stringContaining('STALE')] });
+  });
+
+  // The 2026-11-30 KickTodo outage: the shipped distribution leaves `evals` out, the
+  // unfiltered test composition keeps it, and ONE adopter entry must satisfy both.
+  it('an entry with an owner the build does not compose is DORMANT: it neither fails nor excuses', () => {
+    const v = checkPathCollisions([{ path: '/leaderboard', ownerFeatureId: 'kicktodo-engagement' }], NONE, [ENTRY], ADOPTER);
+    expect(v).toEqual({ unexpected: [], invalidAdopterEntries: [] });
+  });
+
+  it('a dormant entry does not excuse a NEW collision at its path', () => {
+    const routes = [{ path: '/leaderboard', ownerFeatureId: 'kicktodo-engagement' }, { path: '/leaderboard', ownerFeatureId: 'other' }];
+    const v = checkPathCollisions(routes, NONE, [ENTRY], ADOPTER);
+    expect(v).toEqual({ unexpected: ['/leaderboard <- kicktodo-engagement, other'], invalidAdopterEntries: [] });
   });
 
   it('the host list still excuses host collisions', () => {

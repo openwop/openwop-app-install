@@ -71,6 +71,13 @@ function cachedPrivateProjects(tenantId: string): Promise<ReadonlySet<string> | 
   return ids;
 }
 
+/** ADR 1211 D2 — the tenant's private project ids through the same 30 s cache the
+ *  run gate uses; `null` when unknown (no probe, or the probe failed), which a
+ *  caller must treat as "every project may be private" (fail closed). */
+export function privateProjectIds(tenantId: string): Promise<ReadonlySet<string> | null> {
+  return cachedPrivateProjects(tenantId);
+}
+
 /** A per-request reader of `subject`'s project access in `tenantId`, for many runs. */
 export interface RunProjectReader {
   /** May `subject` read a run with this metadata? */

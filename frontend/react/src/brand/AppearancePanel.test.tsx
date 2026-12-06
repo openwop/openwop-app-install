@@ -146,7 +146,10 @@ describe('AppearancePanel', () => {
     await screen.findByRole('heading', { name: 'Appearance' });
     // Counted, not looked up: a 403 read as a load failure reds on the value (0, and the
     // load-failed title present), not on a lookup miss.
-    expect(screen.queryAllByText('super-admin')).toHaveLength(1);
+    // ADR 1193 D6: a workspace admin now reaches this panel, so the denied notice
+    // says who sets the app's look and points at the Workspace logo section below,
+    // instead of the operator warning about a server setting they cannot touch.
+    expect(screen.queryAllByText(/The app's look is set by this deployment's administrator/)).toHaveLength(1);
     expect(screen.queryAllByText('Could not load your brand settings')).toHaveLength(0);
     expect(screen.queryByRole('button', { name: /Save/ })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Reset to default' })).toBeNull();

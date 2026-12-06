@@ -182,7 +182,7 @@ export function startWorkGraphDaemon(deps: { storage: Storage }, listTenants: ()
     catch (err) { log.warn('work_graph_daemon_tick_error', { error: err instanceof Error ? err.message : String(err) }); }
     finally { running = false; }
   };
-  const timer = setInterval(() => void runUnderWorkerContract(tick), POLL_INTERVAL_MS);
+  const timer = setInterval(() => void runUnderWorkerContract(tick, { job: 'work-graph-sweep' }), POLL_INTERVAL_MS);
   if (typeof timer.unref === 'function') timer.unref();
   log.info('work_graph_daemon_started', { pollIntervalMs: POLL_INTERVAL_MS });
   return { stop: () => clearInterval(timer) };

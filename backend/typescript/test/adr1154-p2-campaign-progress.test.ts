@@ -29,9 +29,9 @@ import { createMember, createOrg, createWorkspace } from '../src/host/accessCont
 import { upsertFromPrincipal } from '../src/features/users/usersService.js';
 import { createBrief, getBrief } from '../src/features/campaign-brief/briefService.js';
 import type { CampaignBrief } from '../src/features/campaign-brief/types.js';
-import { ensureDraftCampaign, getCampaign } from '../src/features/campaign-orchestration/campaignService.js';
+import { ensureDraftCampaign, getCampaign, recordChannelOutcome } from '../src/features/campaign-orchestration/campaignService.js';
 import { stampCampaignRun } from '../src/features/campaign-orchestration/campaignRunTag.js';
-import { CAMPAIGN_STEPS, foldProgress, type CampaignProgress } from '../src/features/campaign-orchestration/progress.js';
+import { CAMPAIGN_STEPS, CHANNEL_OUTCOMES_RECORDED_SINCE, foldProgress, type CampaignProgress } from '../src/features/campaign-orchestration/progress.js';
 import { runStatusTool } from '../src/features/campaign-orchestration/agentTools.js';
 import type { MarketingCampaign } from '../src/features/campaign-orchestration/types.js';
 import { insertRunWithStartContext } from '../src/host/runInsert.js';
@@ -79,6 +79,17 @@ async function briefIn(orgId: string): Promise<CampaignBrief> {
 async function campaignIn(orgId: string): Promise<{ campaign: MarketingCampaign; brief: CampaignBrief }> {
   const brief = await briefIn(orgId);
   return { campaign: (await ensureDraftCampaign(TENANT, brief, adminUser)).campaign, brief };
+}
+
+/** A tagged channel run of this campaign, running. */
+async function channelRunOf(c: MarketingCampaign): Promise<string> {
+  const now = new Date().toISOString();
+  const run: RunRecord = {
+    runId: `r-1154p2-${n++}`, workflowId: 'campaign-studio.channel.email-sequence', tenantId: TENANT, status: 'running', inputs: {},
+    metadata: { campaignOrchestration: stampCampaignRun(c, { role: 'stage' }), actingUserId: adminUser }, configurable: {}, createdAt: now, updatedAt: now,
+  };
+  await insertRunWithStartContext(storage, run, { admission: { plan: 'exempt:test-fixture' } });
+  return run.runId;
 }
 
 async function openGateOn(c: MarketingCampaign): Promise<void> {
@@ -178,6 +189,17 @@ describe('ADR 1154 D1 — the fold', () => {
     expect(p).toMatchObject({ current: 'create', next: 'review-waiting' });
   });
 
+  it('a draft noted as awaiting review needs you only while a review is waiting (D4 correction)', async () => {
+    const { campaign, brief } = await campaignIn(orgA);
+    const c: MarketingCampaign = { ...campaign, goal: GOAL, productionPlanId: 'plan-1', channelState: { email_sequence: { runId: 'r-1', state: 'awaiting-review', at: '2026-11-21T00:00:00.000Z' } } };
+    // Nothing is waiting: the run was rejected or stopped, so there is no decision to find.
+    const none = foldProgress({ campaign: c, brief: finished(brief), waiting: 0 });
+    expect(stateOf(none, 'create')).toBe('in-progress');
+    expect(none).toMatchObject({ current: 'create', next: 'draft-channels' });
+    // The approvals read failed: the stored note stands.
+    expect(stateOf(foldProgress({ campaign: c, brief: finished(brief), waiting: 'unknown' }), 'create')).toBe('needs-you');
+  });
+
   it('a rejected draft sends the user back to redo it', async () => {
     const { campaign, brief } = await campaignIn(orgA);
     const c: MarketingCampaign = { ...campaign, goal: GOAL, productionPlanId: 'plan-1', channelState: { email_sequence: { runId: 'r-1', state: 'rejected', at: '2026-11-21T00:00:00.000Z' } } };
@@ -200,6 +222,20 @@ describe('ADR 1154 D1 — the fold', () => {
     expect(stateOf(p, 'create')).toBe('unknown');
     expect(stateOf(p, 'review')).toBe('unknown');
     expect(p.current).toBe('create');
+  });
+
+  it('a campaign finalized after outcomes were recorded, with no channel run yet, is not started (D4 correction)', async () => {
+    // MEASURED in production 2026-12-04: a campaign finalized minutes earlier
+    // read "drafts were made before drafts were recorded" until its first run.
+    const { campaign, brief } = await campaignIn(orgA);
+    const c: MarketingCampaign = { ...campaign, goal: GOAL, productionPlanId: 'plan-1', finalizedAt: '2026-12-04T19:40:00.000Z' };
+    expect(Date.parse(c.finalizedAt as string)).toBeGreaterThan(Date.parse(CHANNEL_OUTCOMES_RECORDED_SINCE));
+    const p = foldProgress({ campaign: c, brief: finished(brief), waiting: 0 });
+    expect(stateOf(p, 'create')).toBe('not-started');
+    expect(stateOf(p, 'review')).toBe('not-started');
+    // The boundary itself: an instant before the cutoff is still unknown.
+    const before = new Date(Date.parse(CHANNEL_OUTCOMES_RECORDED_SINCE) - 1).toISOString();
+    expect(stateOf(foldProgress({ campaign: { ...c, finalizedAt: before }, brief: finished(brief), waiting: 0 }), 'create')).toBe('unknown');
   });
 
   it('a brief of another client is no brief for this campaign', async () => {
@@ -236,6 +272,28 @@ describe('ADR 1154 D1 — GET …/campaigns/:id/progress', () => {
     }
     expect(await getCampaign(TENANT, campaign.id)).toEqual(before);
     expect((await getBrief(TENANT, brief.id))?.updatedAt).toBe(brief.updatedAt);
+  });
+
+  it('names the channels whose run ended before approval: rejected, stopped, and not a run still waiting', async () => {
+    const { campaign } = await campaignIn(orgA);
+    const ended = async (): Promise<unknown> => (await get<Body>(`${ORCH}/campaigns/${campaign.id}/progress`)).body.progress.detail.channelRuns;
+    expect(await ended()).toEqual({ status: 'ok', value: { ended: [] } });
+    const runId = await channelRunOf(campaign);
+    await recordChannelOutcome(TENANT, campaign.id, 'email_sequence', { runId, state: 'awaiting-review' });
+    // Still waiting at its gate: not ended.
+    expect(await ended()).toEqual({ status: 'ok', value: { ended: [] } });
+    await storage.updateRun(runId, { status: 'failed', error: { code: 'approval_rejected', message: 'Rejected.' } });
+    expect(await ended()).toEqual({ status: 'ok', value: { ended: [{ channel: 'email_sequence', how: 'rejected' }] } });
+    await storage.updateRun(runId, { status: 'failed', error: { code: 'provider_error', message: 'Down.' } });
+    expect(await ended()).toEqual({ status: 'ok', value: { ended: [{ channel: 'email_sequence', how: 'stopped' }] } });
+    await storage.updateRun(runId, { status: 'cancelled' });
+    expect(await ended()).toEqual({ status: 'ok', value: { ended: [{ channel: 'email_sequence', how: 'stopped' }] } });
+    // An approved channel is settled, whatever became of its run afterwards.
+    await recordChannelOutcome(TENANT, campaign.id, 'email_sequence', { runId, state: 'approved' });
+    expect(await ended()).toEqual({ status: 'ok', value: { ended: [] } });
+    // A note whose run no longer exists reads as stopped, never as waiting.
+    await recordChannelOutcome(TENANT, campaign.id, 'email_sequence', { runId: 'r-gone', state: 'awaiting-review' });
+    expect(await ended()).toEqual({ status: 'ok', value: { ended: [{ channel: 'email_sequence', how: 'stopped' }] } });
   });
 
   it('counts an open gate on the campaign\'s own run, and not another campaign\'s', async () => {

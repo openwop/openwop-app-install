@@ -7,6 +7,7 @@
  * ADR 0831 D1). At most one per project per day. Deterministic: no model call.
  */
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { postProjectNotice } from '../../host/projectConversations.js';
 import { getProject } from '../projects/projectsService.js';
 import { listDeltas, seenRows } from './ledgerStore.js';
@@ -14,6 +15,9 @@ import type { TeamLedger } from './types.js';
 
 export const RESYNC = { acceptedSinceSeen: 5, pending: 10, listed: 5 } as const;
 const last = new DurableCollection<{ key: string; tenantId: string; day: string }>('team-ledger:resync', (r) => r.key, undefined, (r) => r.tenantId);
+declareCollection('team-ledger:resync', { // ADR 1169 P2
+  owner: 'team-intent-ledger', description: 'The last day a re-sync notice was posted for one ledger, so at most one is posted per day', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per ledger, overwritten in place' },
+});
 const today = (): string => new Date().toISOString().slice(0, 10);
 
 export async function maybeResync(ledger: TeamLedger): Promise<boolean> {

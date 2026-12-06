@@ -1,7 +1,12 @@
 /**
- * A validator for one major's run-event `$defs`, from the corpus PACKAGE (not
- * the vendored copy — see corpusSchema.ts), siblings registered by walking
- * `$ref`s. `defsFor(1)('approval.overridden')(payload)`.
+ * A validator for the v2 run-event `$defs`, from the corpus PACKAGE (not the
+ * vendored copy — see corpusSchema.ts), siblings registered by walking `$ref`s.
+ * `v2EventDefs()('approval.overridden')(payload)`.
+ *
+ * RFC 0266 §D: v2 only. The `major: 1` arm read the flat
+ * `schemas/run-event-payloads.schema.json`, which spec-artifacts 2.50.0 no
+ * longer ships; this host's v1 wire answers 410 (ADR 0812), so there is no v1
+ * reader left for such an assertion to protect.
  */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -9,12 +14,12 @@ import { createRequire } from 'node:module';
 import { Ajv2020 } from 'ajv/dist/2020.js';
 
 const req = createRequire(`${process.cwd()}/`);
-const SCHEMAS = join(req.resolve('@openwop/spec-artifacts/package.json'), '..', 'schemas');
+const DIR = join(req.resolve('@openwop/spec-artifacts/package.json'), '..', 'schemas', 'v2');
 
 export type EventValidator = ((d: unknown) => boolean) & { errors?: unknown };
 
-export function defsFor(major: 1 | 2): (type: string) => EventValidator {
-  const dir = major === 1 ? SCHEMAS : join(SCHEMAS, 'v2');
+export function v2EventDefs(): (type: string) => EventValidator {
+  const dir = DIR;
   const ajv = new Ajv2020({ strict: false, allErrors: true });
   (req('ajv-formats').default ?? req('ajv-formats'))(ajv);
   const root = JSON.parse(readFileSync(join(dir, 'run-event-payloads.schema.json'), 'utf8')) as { $defs: Record<string, unknown> & { _typeIndex: { properties: Record<string, { $ref: string }> } } };
@@ -40,7 +45,7 @@ export function defsFor(major: 1 | 2): (type: string) => EventValidator {
   return (type) => {
     const ref = root.$defs._typeIndex.properties[type]?.$ref;
     const v = ref ? ajv.getSchema(`run-event-payloads.schema.json${ref}`) : undefined;
-    if (!v) throw new Error(`major ${major}: no def for ${type}`);
+    if (!v) throw new Error(`v2: no def for ${type}`);
     return v as EventValidator;
   };
 }

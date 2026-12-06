@@ -29,6 +29,8 @@
  */
 import { randomUUID } from 'node:crypto';
 import { DurableCollection, hostExtStorage } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
+import { declarePiiFields } from '../../host/dataClassification.js';
 import type { RunStartContext } from '../../host/runStartContext.js';
 import type { RunContextRequest } from '../../host/runContextProviders.js';
 import { resolveRunMemoryClient, runClientStamp } from '../../host/runClientOrg.js';
@@ -89,6 +91,9 @@ const snapshots = new DurableCollection<ClientContextSnapshot>(
   undefined,
   (s) => s.tenantId,
 );
+declareCollection('campaign-ops:client-context-snapshot', { // ADR 1169 P2
+  owner: 'campaign-ops', description: 'A frozen AI context block of a client: brand, knowledge, performance and decision sections with their source versions and collection ids', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept until the client memory is purged' },
+});
 
 // ── Designated knowledge sources (ADR 0944 Q5: an explicit list, per client) ──
 
@@ -100,6 +105,11 @@ const sourcesStore = new DurableCollection<ClientContextSources>(
   undefined,
   (s) => s.tenantId,
 );
+declareCollection('campaign-ops:client-context-sources', { // ADR 1169 P2
+  owner: 'campaign-ops', description: 'The designated knowledge collections of a client with the last editor', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per client, deleted when the client memory is purged' },
+});
+// Census wave E (ADR 0464 §9): eraseClientContextSourceEditors re-attributes it.
+declarePiiFields('campaign-ops:client-context-sources', ['updatedBy'], { maskGloballyByFieldName: false });
 
 export async function getClientContextSources(tenantId: string, orgId: string): Promise<string[]> {
   const row = await sourcesStore.get(`${tenantId}::${orgId}`);
@@ -135,6 +145,13 @@ export async function eraseClientContextSourceEditors(tenantId: string, forms: R
     }
   }
   return touched;
+}
+
+/** ADR 1170 P2 — read half of `eraseClientContextSourceEditors`. Read only. */
+export async function contextSourcesEditedBy(tenantId: string, forms: ReadonlySet<string>): Promise<Array<{ orgId: string; collectionIds: string[]; updatedAt: string }>> {
+  return (await sourcesStore.listForTenantIndexed(tenantId))
+    .filter((r) => r.tenantId === tenantId && forms.has(r.updatedBy))
+    .map((r) => ({ orgId: r.orgId, collectionIds: [...r.collectionIds], updatedAt: r.updatedAt }));
 }
 
 // ── The stamp ──

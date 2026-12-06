@@ -14,11 +14,13 @@
 import type { Storage } from '../../storage/storage.js';
 import { runUnderWorkerContract } from '../../storage/eventEraAdapter.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { emitHostEvent } from '../../host/hostEventDispatcher.js';
 import { listWatchedSegments, resolveSegmentMembers } from '../crm/segmentsService.js';
 import { createLogger } from '../../observability/logger.js';
 import { tenantFeatureCheck } from '../../host/tenantFeatureGate.js';
 import { isErasureTombstoned } from '../consent/consentService.js';
+import type { SubjectExportSections } from '../../host/subjectExport.js';
 
 const log = createLogger('cdp.segmentEntryDaemon');
 const DEFAULT_INTERVAL_MS = 60_000;
@@ -36,6 +38,9 @@ interface SnapshotRow {
 }
 
 const snapshots = new DurableCollection<SnapshotRow>('cdp:segment-snapshot', (r) => r.key, undefined, (r) => r.tenantId);
+declareCollection('cdp:segment-snapshot', { // ADR 1169 P2
+  owner: 'cdp', description: 'The member contact ids of one watched segment at the last entry pass', tenantKey: 'indexed', pii: ['memberIds'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'overwritten each pass while the segment is watched; no delete path' },
+});
 const snapKey = (tenantId: string, segmentId: string): string => `${tenantId}::${segmentId}`;
 
 /**
@@ -71,6 +76,21 @@ export async function eraseSegmentSnapshotSubject(tenantId: string, subjectKey: 
     if (cur && cur.memberIds.includes(subjectKey)) throw new Error('segment snapshot erasure lost every CAS; retry the erasure');
   }
   if (touched) log.info('cdp_segment_snapshot_member_erased', { tenantId, snapshots: touched });
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSegmentSnapshotSubject`, gated
+ * the SAME way (a `crm:` contact id, this tenant's snapshots):
+ *  - `segmentMemberships`: each watched segment whose last entry pass listed the
+ *    contact, and when that pass ran. Never the other member ids. Read only.
+ */
+export async function exportSegmentSnapshotSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey || !subjectKey.startsWith('crm:')) return {};
+  const out = (await snapshots.listForTenantIndexed(tenantId))
+    .filter((row) => row.tenantId === tenantId && row.memberIds.includes(subjectKey))
+    .sort((a, b) => a.segmentId.localeCompare(b.segmentId))
+    .map((row) => ({ segmentId: row.segmentId, contactId: subjectKey, at: row.at }));
+  return out.length ? { segmentMemberships: out } : {};
 }
 
 /** ADR 1024 D5.3 (closing grade H1) — the ids a pass may record and emit. An erased
@@ -151,7 +171,7 @@ export function startSegmentEntryDaemon(deps: { storage: Storage }): SegmentEntr
       log.warn('segment-entry tick failed', { error: err instanceof Error ? err.message : String(err) }),
     );
   };
-  const handle = setInterval(() => runUnderWorkerContract(tick), intervalMs);
+  const handle = setInterval(() => runUnderWorkerContract(tick, { job: 'cdp-segment-entry' }), intervalMs);
   handle.unref?.();
   return { stop: () => clearInterval(handle) };
 }

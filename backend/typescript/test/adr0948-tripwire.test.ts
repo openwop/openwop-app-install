@@ -59,6 +59,13 @@ import { createBrief, updateBrief } from '../src/features/campaign-brief/briefSe
 import { listFunnels } from '../src/features/funnels/funnelsService.js';
 import { getPage, listPages } from '../src/features/cms/cmsService.js';
 import { toWireRunId } from '../src/host/v2Ids.js';
+import type { Blueprint } from '../src/features/funnels/blueprints.js';
+import type { GenerateFunnelResult } from '../src/features/funnels/generateService.js';
+
+/** `POST /host/openwop-app/workflows/from-chain` (routes/workflows.ts). */
+interface FromChainBody { workflowId: string; warnings?: string[] }
+/** `GET /runs/:runId`: the fields this file reads. */
+interface RunBody { status: string; error?: unknown }
 
 let BASE = '';
 let close: () => Promise<void>;
@@ -76,34 +83,34 @@ afterAll(async () => { await close(); });
 async function team() {
   const tenantId = `org:tw-${Date.now()}-${n++}`;
   const owner = makeClient(() => BASE);
-  const ownerId = (await owner.post(`${H}/test/login`, { email: uniqEmail('tw-o'), tenantId })).body.user.userId as string;
-  const orgA = (await owner.post(`${H}/orgs`, { name: 'Client A' })).body.orgId as string;
-  const orgB = (await owner.post(`${H}/orgs`, { name: 'Client B' })).body.orgId as string;
+  const ownerId = (await owner.post<{ user: { userId: string } }>(`${H}/test/login`, { email: uniqEmail('tw-o'), tenantId })).body.user.userId;
+  const orgA = (await owner.post<{ orgId: string }>(`${H}/orgs`, { name: 'Client A' })).body.orgId;
+  const orgB = (await owner.post<{ orgId: string }>(`${H}/orgs`, { name: 'Client B' })).body.orgId;
   const brief = await createBrief(tenantId, orgA, ownerId, { name: 'Landscape course', productName: 'Course', objective: 'Sell the starter course to beginners' } as never);
   await updateBrief(tenantId, brief.id, { status: 'confirmed' } as never);
   const product = async (orgId: string, name: string, price: number): Promise<string> => {
-    const r = await owner.post(`${H}/commerce/orgs/${encodeURIComponent(orgId)}/products`, { type: 'digital', name, price, currency: 'USD', description: `${name} — the description`, cost: 1 });
+    const r = await owner.post<{ productId: string }>(`${H}/commerce/orgs/${encodeURIComponent(orgId)}/products`, { type: 'digital', name, price, currency: 'USD', description: `${name} — the description`, cost: 1 });
     expect(r.status, JSON.stringify(r.body)).toBe(201);
-    return r.body.productId as string;
+    return r.body.productId;
   };
   const p = { entry: await product(orgA, 'Starter course', 7), bump: await product(orgA, 'Palette', 3), up: await product(orgA, 'Full course', 97), down: await product(orgA, 'Mini course', 27), foreign: await product(orgB, 'Other client', 9) };
   return { tenantId, owner, orgA, orgB, briefId: brief.id, p };
 }
-const gen = (c: Client, orgId: string, body: Record<string, unknown>) => c.post(`${H}/funnels/orgs/${encodeURIComponent(orgId)}/generate`, body);
+const gen = (c: Client, orgId: string, body: Record<string, unknown>) => c.post<GenerateFunnelResult>(`${H}/funnels/orgs/${encodeURIComponent(orgId)}/generate`, body);
 async function settle(c: Client, tenantId: string, runId: string): Promise<{ status: string; error?: unknown }> {
   const wire = toWireRunId(runId, tenantId);
-  await vi.waitFor(async () => { expect(['completed', 'failed', 'cancelled']).toContain((await c.get(`/runs/${wire}`)).body?.status); }, { timeout: 30_000, interval: 100 });
-  return (await c.get(`/runs/${wire}`)).body as { status: string; error?: unknown };
+  await vi.waitFor(async () => { expect(['completed', 'failed', 'cancelled']).toContain((await c.get<RunBody | undefined>(`/runs/${wire}`)).body?.status); }, { timeout: 30_000, interval: 100 });
+  return (await c.get<RunBody>(`/runs/${wire}`)).body;
 }
 
 describe('ADR 0948 — the tripwire blueprint', () => {
   it('is listed (its sub-chains are not) and instantiates through from-chain', async () => {
     const t = await team();
-    const list = await t.owner.get(`${H}/funnels/orgs/${encodeURIComponent(t.orgA)}/blueprints`);
-    const ids = (list.body.blueprints as Array<{ chainId: string }>).map((b) => b.chainId);
+    const list = await t.owner.get<{ blueprints: Blueprint[] }>(`${H}/funnels/orgs/${encodeURIComponent(t.orgA)}/blueprints`);
+    const ids = list.body.blueprints.map((b) => b.chainId);
     expect(ids).toEqual(expect.arrayContaining([BLUEPRINT, 'funnels.blueprint.lead-magnet']));
     expect(ids.filter((id) => id.startsWith('funnels.step.'))).toEqual([]);
-    const inst = await t.owner.post(`${H}/workflows/from-chain`, { chainId: BLUEPRINT, params: { orgId: t.orgA, briefId: t.briefId, name: 'Gallery copy', productId: t.p.entry, upsellProductId: t.p.up, downsellProductId: t.p.down } });
+    const inst = await t.owner.post<FromChainBody>(`${H}/workflows/from-chain`, { chainId: BLUEPRINT, params: { orgId: t.orgA, briefId: t.briefId, name: 'Gallery copy', productId: t.p.entry, upsellProductId: t.p.up, downsellProductId: t.p.down } });
     expect(inst.status, JSON.stringify(inst.body)).toBe(201);
     expect(inst.body.warnings ?? []).toEqual([]);
   });
@@ -112,7 +119,7 @@ describe('ADR 0948 — the tripwire blueprint', () => {
     const t = await team();
     const r = await gen(t.owner, t.orgA, { blueprintId: BLUEPRINT, briefId: t.briefId, params: { name: 'Landscape tripwire', productId: t.p.entry, bumpProductId: t.p.bump, upsellProductId: t.p.up, downsellProductId: t.p.down } });
     expect(r.status, JSON.stringify(r.body)).toBe(201);
-    const final = await settle(t.owner, t.tenantId, r.body.runId as string);
+    const final = await settle(t.owner, t.tenantId, r.body.runId);
     expect(final.status, JSON.stringify(final.error)).toBe('completed');
     const funnels = await listFunnels(t.tenantId, t.orgA);
     expect(funnels.map((f) => [f.name, f.status])).toEqual([['Landscape tripwire', 'draft']]);
@@ -142,12 +149,12 @@ describe('ADR 0948 — the tripwire blueprint', () => {
 
   it('a gallery copy with another client\'s product fails at check-offers before any page is drafted', async () => {
     const t = await team();
-    const inst = await t.owner.post(`${H}/workflows/from-chain`, { chainId: BLUEPRINT, params: { orgId: t.orgA, briefId: t.briefId, name: 'Gallery wrong', productId: t.p.entry, upsellProductId: t.p.up, downsellProductId: t.p.foreign } });
+    const inst = await t.owner.post<FromChainBody>(`${H}/workflows/from-chain`, { chainId: BLUEPRINT, params: { orgId: t.orgA, briefId: t.briefId, name: 'Gallery wrong', productId: t.p.entry, upsellProductId: t.p.up, downsellProductId: t.p.foreign } });
     expect(inst.status, JSON.stringify(inst.body)).toBe(201);
-    const run = await t.owner.post('/runs', { workflowId: inst.body.workflowId, inputs: {} });
+    const run = await t.owner.post<{ runId: string }>('/runs', { workflowId: inst.body.workflowId, inputs: {} });
     expect(run.status, JSON.stringify(run.body)).toBe(201);
     const fin = await vi.waitFor(async () => {
-      const st = (await t.owner.get(`/runs/${run.body.runId as string}`)).body as { status: string; error?: unknown };
+      const st = (await t.owner.get<RunBody>(`/runs/${run.body.runId}`)).body;
       expect(['completed', 'failed', 'cancelled']).toContain(st.status);
       return st;
     }, { timeout: 30_000, interval: 100 });
@@ -161,7 +168,7 @@ describe('ADR 0948 — the tripwire blueprint', () => {
     const before = ai.calls.length;
     const r = await gen(t.owner, t.orgA, { blueprintId: BLUEPRINT, briefId: t.briefId, params: { name: 'Read check', productId: t.p.entry, bumpProductId: t.p.bump, upsellProductId: t.p.up, downsellProductId: t.p.down } });
     expect(r.status, JSON.stringify(r.body)).toBe(201);
-    expect((await settle(t.owner, t.tenantId, r.body.runId as string)).status).toBe('completed');
+    expect((await settle(t.owner, t.tenantId, r.body.runId)).status).toBe('completed');
     const calls = ai.calls.slice(before);
     const sentFor = (marker: string): string => {
       const c = calls.find((x) => JSON.stringify(x).includes(marker));
@@ -188,12 +195,12 @@ describe('ADR 0948 — the tripwire blueprint', () => {
 
   it('a gallery (from-chain) copy runs to completion', async () => {
     const t = await team();
-    const inst = await t.owner.post(`${H}/workflows/from-chain`, { chainId: BLUEPRINT, params: { orgId: t.orgA, briefId: t.briefId, name: 'Gallery run', productId: t.p.entry, upsellProductId: t.p.up, downsellProductId: t.p.down } });
+    const inst = await t.owner.post<FromChainBody>(`${H}/workflows/from-chain`, { chainId: BLUEPRINT, params: { orgId: t.orgA, briefId: t.briefId, name: 'Gallery run', productId: t.p.entry, upsellProductId: t.p.up, downsellProductId: t.p.down } });
     expect(inst.status, JSON.stringify(inst.body)).toBe(201);
-    const run = await t.owner.post('/runs', { workflowId: inst.body.workflowId, inputs: {} });
+    const run = await t.owner.post<{ runId: string }>('/runs', { workflowId: inst.body.workflowId, inputs: {} });
     expect(run.status, JSON.stringify(run.body)).toBe(201);
     const fin = await vi.waitFor(async () => {
-      const st = (await t.owner.get(`/runs/${run.body.runId as string}`)).body as { status: string; error?: unknown };
+      const st = (await t.owner.get<RunBody>(`/runs/${run.body.runId}`)).body;
       expect(['completed', 'failed', 'cancelled']).toContain(st.status);
       return st;
     }, { timeout: 30_000, interval: 100 });

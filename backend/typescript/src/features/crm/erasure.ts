@@ -43,14 +43,20 @@
  * write sets a field to the tombstone, which is a no-op the second time.
  */
 
+import { companyMergesBy, scrubCompanyMergeActor } from './crmCompanyMergeEventsService.js';
+import { scrubStageHistoryActor, stageMovesBy } from './entities/deals.js';
+import { scrubSegmentCreator, segmentsCreatedBy } from './segmentsService.js';
+import { scrubSenderStateResumer, senderResumesBy } from './senderHealth.js';
+import { scrubSmsSenderBinder, smsSendersBoundBy } from './smsSenders.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { registerSubjectEraser, registerSubjectKeyResolver } from '../../host/subjectErasure.js';
-import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
+import { subjectKeyForms, ERASED_USER_REF } from '../../host/subjectErasureRedaction.js';
 import { onMemberAuthorityLost } from '../../host/accessControlService.js';
-import { clearTaskAssignee } from './entities/tasks.js';
-import { eraseBookingLinkSubject } from './entities/bookingLinks.js';
-import { redactNamesInDealTitles } from './entities/deals.js';
+import { clearTaskAssignee, scrubTaskCreator, tasksNaming } from './entities/tasks.js';
+import { bookingLinksNaming, eraseBookingLinkSubject } from './entities/bookingLinks.js';
+import { redactNamesInDealTitles, eraseStageHistoryActors } from './entities/deals.js';
 import { redactCompaniesNamedAfter } from './entities/companies.js';
 import { createLogger } from '../../observability/logger.js';
 import { resolveContactIdByIdentifier, normalizeIdentifierValue, type ContactIdentifier } from './contactIdentityService.js';
@@ -59,13 +65,15 @@ import type { Booking } from './entities/bookings.js';
 import type { SignRequest, SignatureRecord } from './entities/signRequests.js';
 import { listScopedSuppressions, type SuppressionEntry } from './suppressionService.js';
 import { listGmailSyncs, deleteGmailSync } from './gmailSyncService.js';
-import { eraseModelAttribution } from './leadIntel/modelStore.js';
-import { closeLeadBinding, eraseLeadAttribution, hasLeadBinding } from './leadIntel/leadStore.js';
-import { eraseSlaSettingsSubjects } from './leadIntel/speedToLead.js';
-import { eraseRoutingPolicySubjects } from './leadIntel/routingPolicy.js';
-import { eraseLeadRoutingOwnerSubject } from './leadIntel/routing.js';
+import { eraseModelAttribution, modelAttributionFor } from './leadIntel/modelStore.js';
+import { closeLeadBinding, eraseLeadAttribution, hasLeadBinding, leadAttributionFor } from './leadIntel/leadStore.js';
+import { eraseSlaSettingsSubjects, slaSettingsSubjectsFor } from './leadIntel/speedToLead.js';
+import { eraseRoutingPolicySubjects, routingPolicySubjectsFor } from './leadIntel/routingPolicy.js';
+import { eraseLeadRoutingOwnerSubject, leadRoutingOwnerPoolsFor } from './leadIntel/routing.js';
 import { onCrmRecordDeleted } from '../../host/crmRecordLifecycle.js';
-import { eraseSenderHealthSeen } from './senderHealth.js';
+import { eraseSenderHealthSeen, eraseSenderStateResumers } from './senderHealth.js';
+import { eraseSmsSenderBinders } from './smsSenders.js';
+import { eraseCompanyMergeEventActors } from './crmCompanyMergeEventsService.js';
 
 const log = createLogger('features.crm.erasure');
 
@@ -85,6 +93,7 @@ const mergeEvents = new DurableCollection<{
   mergeEventId: string; tenantId: string; survivorId: string; sourceId: string;
   filledFields: Record<string, string>; absorbedIdentifiers: ContactIdentifier[];
   unmergedAt?: string;
+  actor?: string;
 }>('crm:merge-event', (e) => e.mergeEventId, undefined, (e) => e.tenantId);
 const bookings = new DurableCollection<Booking>('crm:booking', (b) => b.bookingId, undefined, (b) => b.tenantId);
 const signRequests = new DurableCollection<SignRequest>('crm:sign-request', (r) => r.signRequestId, undefined, (r) => r.tenantId);
@@ -461,7 +470,70 @@ export async function resolveCrmSubjectKeys(tenantId: string, subjectKey: string
   // 2026-11-02). Returned here, the seam's hop 2 then expands each of them too.
   // The walk is CRM's own (`tombstonesMergedInto`, unmerge- and re-merge-aware).
   if (contactId) for (const t of await tombstonesMergedInto(tenantId, contactId)) out.push(t.contactId);
+  // Census wave E (user decision 2026-11-26) — and the contact's own phone numbers, so a
+  // DSAR filed by email or contact id reaches the stores keyed by number (WhatsApp's
+  // conversation and dispatch rows; before this only a phone-number DSAR reached them).
+  // A number is returned only when the identifier index resolves it back to THIS contact:
+  // the index is last-writer-wins, so two contacts can list one number while it belongs to
+  // the other in the index, and hop 2 would then erase that other person (review, 76). That
+  // is the authority a phone-keyed DSAR already uses. A shared number indexed to someone
+  // else is not reached (stated limit, ADR 0464 §9). Only E.164 values: they start with
+  // `+`, which analytics' session-key grammar (ADR 0857 D1) refuses.
+  if (contactId) for (const phone of await contactPhoneKeys(tenantId, contactId)) if (phone !== subjectKey) out.push(phone);
   return out;
+}
+
+/**
+ * ADR 1170 P2 — the CRM data an erasure would reach, for the access export: the
+ * contact (and every contact merged into it), its identifier rows, the bookings
+ * it made, the e-signature requests that name its address, and its suppression
+ * entries. Same key resolution and the same matching rules as
+ * `eraseCrmSubject`, so an export shows exactly what an erasure deletes. Read only.
+ */
+export async function exportCrmSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const keyType = subjectKey.includes('@') ? 'email' : subjectKey.startsWith('+') ? 'phone' : null;
+  const resolvedId = keyType ? await resolveContactIdByIdentifier(tenantId, keyType, subjectKey) : null;
+  if (keyType && !resolvedId) return {};
+  const contactId = resolvedId ? ((await resolveContactSurvivor(tenantId, resolvedId))?.contactId ?? resolvedId) : subjectKey;
+  const contact = await contacts.get(contactId);
+  if (!contact || contact.tenantId !== tenantId) return {};
+  const tombstones = await tombstonesMergedInto(tenantId, contactId);
+  const chainIds = new Set<string>([contactId, ...tombstones.map((t) => t.contactId)]);
+  const identRows = (await idents.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId && chainIds.has(r.contactId));
+  const values = reachableValues(contact);
+  for (const t of tombstones) for (const v of reachableValues(t)) values.add(v);
+  for (const r of identRows) if (r.value?.trim()) values.add(normalizeIdentifierValue(r.type, r.value));
+  const byEmail = (e: string | undefined): boolean => !!e && values.has(normalizeIdentifierValue('email', e));
+  const bookingRows = (await bookings.listForTenantIndexed(tenantId))
+    .filter((b) => b.tenantId === tenantId && ((!!b.contactId && chainIds.has(b.contactId)) || byEmail(b.inviteeEmail)));
+  const signRows = (await signRequests.listForTenantIndexed(tenantId))
+    .filter((r) => (r.signers ?? []).some((s) => byEmail(s.email)) || byEmail(r.requestedBy?.email))
+    .map((r) => ({ ...r, signers: (r.signers ?? []).filter((s) => byEmail(s.email)) })); // only this person's signer entries
+  const suppressionRows: SuppressionEntry[] = [];
+  for (const v of values) { const row = await suppressions.get(`${tenantId}::${v}`); if (row) suppressionRows.push(row); }
+  for (const row of await listScopedSuppressions(tenantId)) if (values.has(row.address ?? row.email)) suppressionRows.push(row);
+  return {
+    contact: [contact],
+    ...(tombstones.length ? { mergedContacts: tombstones } : {}),
+    ...(identRows.length ? { identifiers: identRows } : {}),
+    ...(bookingRows.length ? { bookings: bookingRows } : {}),
+    ...(signRows.length ? { signatureRequests: signRows } : {}),
+    ...(suppressionRows.length ? { suppressions: suppressionRows } : {}),
+  };
+}
+
+const E164 = /^\+[1-9]\d{6,14}$/;
+async function contactPhoneKeys(tenantId: string, contactId: string): Promise<string[]> {
+  const row = await contacts.get(contactId);
+  if (!row || row.tenantId !== tenantId) return [];
+  const out = new Set<string>();
+  for (const id of row.identifiers ?? []) {
+    if (id.type !== 'phone') continue;
+    const n = normalizeIdentifierValue('phone', id.value);
+    if (E164.test(n) && (await resolveContactIdByIdentifier(tenantId, 'phone', n)) === contactId) out.add(n);
+  }
+  return [...out];
 }
 
 /** ADR 0882 D4 — a task's member assignee (CSM plays write member subjects
@@ -470,12 +542,88 @@ export async function eraseCrmTaskAssignees(tenantId: string, subjectKey: string
   if (!tenantId || !subjectKey) return; // fail-closed — never a tenant-wide sweep
   const { forms } = subjectKeyForms(subjectKey);
   await clearTaskAssignee(tenantId, (a) => forms.has(a), false);
+  // RI-3 (Data A+ assessment) — the member who created a task, and the member
+  // who performed a merge, are named in those rows too. The rows stay (the org's
+  // records); the person's id is redacted.
+  await scrubTaskCreator(tenantId, (c) => forms.has(c), ERASED_VALUE);
+  // RI-2 — the acting member named in company merges, deal stage history,
+  // segments, sender resumes and SMS sender bindings. Company merges, stage
+  // history, sender resumes and SMS bindings take `ERASED_USER_REF`, the member
+  // marker census wave E (ADR 0464 §9, user decision 2026-11-26) chose for the same
+  // four fields below; the wave E calls then find nothing left to rewrite.
+  const isThem = (id: string): boolean => forms.has(id);
+  await scrubCompanyMergeActor(tenantId, isThem, ERASED_USER_REF);
+  await scrubStageHistoryActor(tenantId, isThem, ERASED_USER_REF);
+  await scrubSegmentCreator(tenantId, isThem, ERASED_VALUE);
+  await scrubSenderStateResumer(tenantId, isThem, ERASED_USER_REF);
+  await scrubSmsSenderBinder(tenantId, isThem, ERASED_USER_REF);
+  for (const ev of await mergeEvents.listForTenantIndexed(tenantId)) {
+    if (ev.actor !== undefined && forms.has(ev.actor)) await mergeEvents.put({ ...ev, actor: ERASED_VALUE });
+  }
   await eraseModelAttribution(tenantId, subjectKey);
   await eraseLeadAttribution(tenantId, subjectKey);
   await eraseRoutingPolicySubjects(tenantId, subjectKey);
   await eraseSlaSettingsSubjects(tenantId, subjectKey);
   await eraseLeadRoutingOwnerSubject(tenantId, subjectKey); // CHAN-F19 #7 — the owner's capacity pools
   await eraseBookingLinkSubject(tenantId, forms); // CHAN-F19 follow-up B — their booking links
+  // Census wave E (ADR 0464 §9, user decision 2026-11-26): four workspace records that name
+  // the member who acted. The id becomes the erased marker; each row is kept.
+  await eraseCompanyMergeEventActors(tenantId, forms);
+  await eraseSenderStateResumers(tenantId, forms);
+  await eraseSmsSenderBinders(tenantId, forms);
+  await eraseStageHistoryActors(tenantId, forms);
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseCrmTaskAssignees`, through the
+ * read half of every helper it calls (same tenant, same forms):
+ *  - `crmTasks`: tasks the person is assigned to or created.
+ *  - `crmCompanyMerges` / `crmContactMerges`: merges they performed (which
+ *    records, when, undone or not; never the merged field values).
+ *  - `crmDealStageMoves`: deal stage moves they made.
+ *  - `crmSegmentsCreated`: segments they created (name; not the filters).
+ *  - `crmSenderResumes`: paused senders they resumed.
+ *  - `crmSmsSenderBindings`: SMS numbers they bound to a client.
+ *  - `crmLeadModelVersions` / `crmLeadModelActivations`: scoring-model versions
+ *    they saved and activated (metadata; not the weights).
+ *  - `crmLeadAssignments`: leads they bound, own, or were routed against.
+ *  - `crmLeadRoutingPolicies`: routing-policy versions that name them.
+ *  - `crmLeadSlaNotices` / `crmLeadSlaSettings`: escalation notices addressed to
+ *    them and speed-to-lead settings that name them.
+ *  - `crmLeadCapacityPools`: per client, how many pending leads count against
+ *    their capacity.
+ *  - `crmBookingLinks`: booking links they own or created.
+ * Leads, contacts and other members read `other-participant`. The erasure
+ * tombstones the eraser writes are not exported. Read only.
+ */
+export async function exportCrmTaskAssignees(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const isThem = (id: string): boolean => forms.has(id);
+  const contactMerges = (await mergeEvents.listForTenantIndexed(tenantId))
+    .filter((ev) => ev.tenantId === tenantId && ev.actor !== undefined && forms.has(ev.actor))
+    .sort((a, b) => a.mergeEventId.localeCompare(b.mergeEventId))
+    .map((ev) => ({ mergeEventId: ev.mergeEventId, survivorId: 'other-participant', sourceId: 'other-participant', actor: ev.actor, ...(ev.unmergedAt ? { unmergedAt: ev.unmergedAt } : {}) }));
+  const models = await modelAttributionFor(tenantId, subjectKey);
+  const sla = await slaSettingsSubjectsFor(tenantId, subjectKey);
+  const sections: Record<string, readonly unknown[]> = {
+    crmTasks: await tasksNaming(tenantId, isThem),
+    crmCompanyMerges: await companyMergesBy(tenantId, isThem),
+    crmContactMerges: contactMerges,
+    crmDealStageMoves: await stageMovesBy(tenantId, isThem),
+    crmSegmentsCreated: await segmentsCreatedBy(tenantId, isThem),
+    crmSenderResumes: await senderResumesBy(tenantId, isThem),
+    crmSmsSenderBindings: await smsSendersBoundBy(tenantId, isThem),
+    crmLeadModelVersions: models.saved,
+    crmLeadModelActivations: models.activated,
+    crmLeadAssignments: await leadAttributionFor(tenantId, subjectKey),
+    crmLeadRoutingPolicies: await routingPolicySubjectsFor(tenantId, subjectKey),
+    crmLeadSlaNotices: sla.notices,
+    crmLeadSlaSettings: sla.settings,
+    crmLeadCapacityPools: await leadRoutingOwnerPoolsFor(tenantId, subjectKey),
+    crmBookingLinks: await bookingLinksNaming(tenantId, forms),
+  };
+  return Object.fromEntries(Object.entries(sections).filter(([, rows]) => rows.length > 0));
 }
 
 export function registerCrmErasure(): void {
@@ -483,8 +631,10 @@ export function registerCrmErasure(): void {
     if (event.entity === 'contact') await closeLeadBinding(event.tenantId, event.recordId);
   });
   registerSubjectEraser(eraseCrmSubject);
+  registerSubjectExporter(exportCrmSubject, { mirrors: ['eraseCrmSubject'] });
   registerSubjectKeyResolver(resolveCrmSubjectKeys);
   registerSubjectEraser(eraseCrmTaskAssignees);
+  registerSubjectExporter(exportCrmTaskAssignees, { mirrors: ['eraseCrmTaskAssignees'] }); // ADR 1170 P2
   // Not declared PII: a member subject is an opaque id (this module's own rule
   // above), and declaring it would reclassify the whole `crm:task` store. The
   // DSAR still reaches it through the eraser.
@@ -525,4 +675,12 @@ export function registerCrmErasure(): void {
   // to remove one person's name is the disproportionate move `documents`
   // reasoned its way out of. Stated here rather than left implicit.
   declarePiiFields('crm:activity', ['body']);
+  // Census wave E — member ids on workspace records (`eraseCrmTaskAssignees` tombstones
+  // each), and a routing policy's author and named reps (`eraseRoutingPolicySubjects`).
+  // `rules` carries `pool[]` and `named`, which hold member ids.
+  declarePiiFields('crm:company-merge-event', ['actor'], { maskGloballyByFieldName: false });
+  declarePiiFields('crm:sender-state', ['resumedBy'], { maskGloballyByFieldName: false });
+  declarePiiFields('crm:sms-sender', ['boundBy'], { maskGloballyByFieldName: false });
+  declarePiiFields('crm:stagehistory', ['actor'], { maskGloballyByFieldName: false });
+  declarePiiFields('crm:lead-routing', ['createdBy', 'rules'], { maskGloballyByFieldName: false });
 }

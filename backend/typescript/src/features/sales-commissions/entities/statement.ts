@@ -17,6 +17,7 @@
  */
 
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { OpenwopError } from '../../../types.js';
 import { listDeals } from '../../crm/crmEntitiesService.js';
 import { getActiveModelId } from '../../territories/entities/territories.js';
@@ -24,7 +25,7 @@ import { computeAttainment } from '../../territories/entities/quota.js';
 import { getPlan, type CommissionPlan, type CommissionRule } from './plan.js';
 import { validateCommissionStatement } from './rowGuards.js';
 import { toMinor, minorToMajorNumber, lineCommissionMinor, allocateCap } from './money.js';
-import { claimDeals, listPlanClaims, repointClaims, releaseStatementClaims, eraseClaimSubjects } from './dealClaims.js';
+import { claimDeals, listPlanClaims, repointClaims, releaseStatementClaims, eraseClaimSubjects, releaseClaim, type DealClaim } from './dealClaims.js';
 import { repointCommissionStatementApprovals } from '../../../host/approvalService.js';
 import { sameSubject } from './subject.js';
 import { randomUUID } from 'node:crypto';
@@ -89,6 +90,10 @@ export interface CommissionStatement {
 
 const PERIOD_RE = /^\d{4}-(Q[1-4]|(0[1-9]|1[0-2]))$/;
 const statements = new DurableCollection<CommissionStatement>('commissions:commission-statement', (s) => s.statementId, validateCommissionStatement, (s) => s.tenantId);
+declareCollection('commissions:commission-statement', { // ADR 1169 P2
+  owner: 'sales-commissions', description: 'One rep\'s commission statement for a plan and period: per-deal lines, totals, excluded deals, attainment, status, and who submitted, approved and paid it; the id embeds the rep', tenantKey: 'indexed', pii: ['statementId', 'subjectId', 'approvedBy', 'paidBy', 'submittedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'approved and paid statements are payout records kept for audit; drafts are deleted with their plan; erasure anonymizes and re-keys in place' },
+  references: [{ field: 'planId', target: 'commissions:commission-plan', onDelete: 'cascade' }, { field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }, { field: 'lines', target: 'crm:deal', onDelete: 'keep' }],
+});
 
 const nowIso = (): string => new Date().toISOString();
 
@@ -130,8 +135,60 @@ export function effectiveRate(rule: CommissionRule, attainmentPct: number | unde
 export { sameSubject } from './subject.js';
 export { releaseStatementClaims } from './dealClaims.js';
 
+/** ADR 1169 RI-12 — a claim younger than this is never treated as orphaned: its statement
+ *  may simply not be in a listing taken a moment before the claim was written. */
+export const ORPHAN_CLAIM_GRACE_MS = 10 * 60_000;
+
+/**
+ * ADR 1169 RI-12 — release the plan's ORPHAN claims and return the claims that still hold.
+ *
+ * A claim blocks every other statement of its plan from paying the deal, and only its own
+ * statement's lanes release it (recompute, reject, draft delete). A claim whose statement
+ * is GONE had no lane left, so it blocked the deal forever. That happens when a draft is
+ * deleted and the release after it fails, or when subject erasure re-keys a statement and
+ * its `repointClaims` loses: the retried erasure never re-keys again (the row already
+ * reads erased), and `eraseClaimSubjects` rewrites the claim to a `~orphan` id no
+ * statement has, so the re-keyed statement's own pay gate found the deal "held elsewhere".
+ *
+ * Orphan = its statement is not in the plan's statements AND has no stored row at all
+ * (a raw point read, since the listing skips rows that fail validation), it is older than
+ * {@link ORPHAN_CLAIM_GRACE_MS}, and no approved/paid statement of the plan OTHER than
+ * `payer` carries the deal on its lines. So a draft never takes a deal an approved
+ * statement carries (an erasure re-key inserts the new row before it deletes the old one,
+ * and the re-keyed approved row carries the deal), while `payer` — the approved statement
+ * whose pay gate is asking, the re-keyed row itself — may. Compare-and-delete, so a claim
+ * repointed meanwhile stays.
+ */
+export async function releaseOrphanPlanClaims(
+  tenantId: string, orgId: string, planId: string,
+  opts: { planStatements?: readonly CommissionStatement[]; payer?: CommissionStatement; nowMs?: number } = {},
+): Promise<DealClaim[]> {
+  const nowMs = opts.nowMs ?? Date.now();
+  const all = opts.planStatements ?? scoped(await statements.listForTenantIndexed(tenantId), tenantId, orgId).filter((s) => s.planId === planId);
+  const present = new Set(all.map((s) => s.statementId));
+  const payerId = opts.payer && opts.payer.status !== 'draft' ? opts.payer.statementId : undefined;
+  const committedOnLines = new Set(all.filter((s) => s.status !== 'draft' && s.statementId !== payerId).flatMap((s) => s.lines.map((l) => l.dealId)));
+  const held: DealClaim[] = [];
+  for (const c of await listPlanClaims(tenantId, orgId, planId)) {
+    const at = Date.parse(c.at);
+    const orphan = !present.has(c.statementId) && !committedOnLines.has(c.dealId)
+      && Number.isFinite(at) && nowMs - at > ORPHAN_CLAIM_GRACE_MS
+      // The listing drops a row its validator rejects (a live statement in an older
+      // shape), so absence there is not deletion: release only when a raw point read
+      // finds no row at all. A failed read keeps the claim (fail closed: no double pay).
+      && !(await statements.rowExists(c.statementId).catch(() => true));
+    if (orphan && await releaseClaim(c).catch(() => false)) {
+      log.warn('commission_orphan_claim_released', { tenantId, planId, dealId: c.dealId });
+      continue;
+    }
+    held.push(c);
+  }
+  return held;
+}
+
 /** ADR 1034 D4 — deals another statement of this plan has already committed: claimed, or
- *  (for rows approved before claims existed) present on an approved/paid statement. */
+ *  (for rows approved before claims existed) present on an approved/paid statement.
+ *  ADR 1169 RI-12 — an orphan claim (its statement gone) is released, not counted. */
 export async function committedDealsForPlan(tenantId: string, orgId: string, planId: string, exceptStatementId: string): Promise<Map<string, string>> {
   const all = scoped(await statements.listForTenantIndexed(tenantId), tenantId, orgId).filter((s) => s.planId === planId);
   const periodOf = new Map(all.map((s) => [s.statementId, s.period]));
@@ -140,7 +197,7 @@ export async function committedDealsForPlan(tenantId: string, orgId: string, pla
     if (s.statementId === exceptStatementId || s.status === 'draft') continue;
     for (const l of s.lines) out.set(l.dealId, s.period);
   }
-  for (const c of await listPlanClaims(tenantId, orgId, planId)) {
+  for (const c of await releaseOrphanPlanClaims(tenantId, orgId, planId, { planStatements: all })) {
     if (c.statementId !== exceptStatementId) out.set(c.dealId, periodOf.get(c.statementId) ?? 'another period');
   }
   return out;
@@ -477,6 +534,8 @@ export async function markStatementPaid(tenantId: string, orgId: string, stateme
   // Re-claiming is idempotent for this statement; a deal another statement holds is a
   // refusal. So whatever happened to the claims between approval and payout, two statements
   // can never both be PAID for one deal of one plan.
+  // ADR 1169 RI-12 — a claim whose statement is gone no longer counts as "elsewhere".
+  await releaseOrphanPlanClaims(tenantId, orgId, s.planId, { payer: s });
   const { heldElsewhere } = await claimDeals(tenantId, orgId, s.planId, statementId, s.lines.map((l) => l.dealId), nowIso());
   if (heldElsewhere.length > 0) throw dealAlreadyCommitted(statementId, heldElsewhere.map((dealId) => ({ dealId, period: 'another period' })));
   const now = nowIso();
@@ -586,10 +645,17 @@ export async function planNonDraftStatementCount(tenantId: string, orgId: string
 export async function deleteDraftStatementsForPlan(tenantId: string, orgId: string, planId: string): Promise<number> {
   let removed = 0;
   for (const s of scoped(await statements.listForTenantIndexed(tenantId), tenantId, orgId).filter((s) => s.planId === planId && s.status === 'draft')) {
-    await statements.delete(s.statementId);
+    // ADR 1169 RI-12 — release BEFORE the delete: a release that failed after it left
+    // claims naming a statement that no longer exists, and nothing retried them.
     await releaseStatementClaims(tenantId, s.statementId); // a deleted draft wants nothing
+    await statements.delete(s.statementId);
     removed += 1;
   }
   return removed;
 }
 
+/** ADR 1170 P2 — the read twin of `eraseSubjectCommissions`: the tenant's
+ *  statements, over the same index and tenant check. Read only. */
+export async function listStatementsForSubjectExport(tenantId: string): Promise<CommissionStatement[]> {
+  return (await statements.listForTenantIndexed(tenantId)).filter((s) => s.tenantId === tenantId);
+}

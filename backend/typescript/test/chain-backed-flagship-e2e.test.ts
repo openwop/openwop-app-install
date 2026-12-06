@@ -185,6 +185,8 @@ beforeAll(async () => {
   // The email chain's post-approval step (ADR 0162 correction, 2026-11-19): the REAL
   // publish node over the real email surface.
   register('feature.campaign-channels.nodes.publish-email-sequence', channels['feature.campaign-channels.nodes.publish-email-sequence']!);
+  // ADR 1154 D4 — the REAL note node: each channel chain tells its campaign where the draft is.
+  register('feature.campaign-channels.nodes.record-outcome', channels['feature.campaign-channels.nodes.record-outcome']!);
   register('feature.production.nodes.plan-generate', async () => ({ status: 'success', outputs: { skipped: true } }));
   // ADR 1020 D8 — the kernel is saved only by promote-kernel, after the approval.
   register('feature.campaign-brief.nodes.promote-kernel', brief['feature.campaign-brief.nodes.promote-kernel']!);

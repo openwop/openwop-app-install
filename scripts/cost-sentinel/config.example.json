@@ -1,0 +1,22 @@
+{
+  "_comment": "ADR 1234. Copy to config.json (gitignored) and list every project that bills. alwaysOn: service -> expected average vCPU billed (a min-instance backend with CPU always allocated is its CPU count). vms: VM names allowed to run. sql: instance -> expected tier.",
+  "windowDays": 7,
+  "buildRegions": ["global", "us-central1", "us-east1", "us-east4"],
+  "defaults": {
+    "builds": { "warnAt": 120, "failAt": 600 },
+    "idle": { "minInstances": 0.5, "maxRequests": 10 },
+    "capacity": { "slack": 0.5 }
+  },
+  "accounts": [
+    {
+      "account": "you@example.com",
+      "projects": {
+        "example-prod": {
+          "alwaysOn": { "example-backend": 1 },
+          "vms": [],
+          "sql": { "example-pg": "db-g1-small" }
+        }
+      }
+    }
+  ]
+}

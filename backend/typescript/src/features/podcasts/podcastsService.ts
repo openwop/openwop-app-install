@@ -29,6 +29,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { OpenwopError } from '../../types.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { slugify, uniqueSlug } from '../../host/slug.js';
 import { cleanContent, optionalCleanContent, optionalCleanString } from '../../host/boundedStrings.js';
 // PODU-1 (ADR 0603 §4) — a DIRECT cross-feature read of the documents service, the
@@ -41,7 +42,9 @@ import { cleanContent, optionalCleanContent, optionalCleanString } from '../../h
 import { listVersions as listDocumentVersions, getDocument as getDocumentRecord } from '../documents/documentsService.js';
 import { resolveToggle } from '../../host/featureToggles/service.js';
 import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subjectErasure.js';
-import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
+import { subjectKeyForms, mentionsSubject, ERASED, freeTextMentionForms } from '../../host/subjectErasureRedaction.js';
+import { rewriteRowsWithCas } from '../../host/subjectActorReattribution.js';
 
 /** One cast member — an opaque host-resolved `voiceId` (RFC 0105 does NOT enumerate
  *  voices) + persona text injected into the transcript prompt. */
@@ -184,6 +187,18 @@ const speakerProfiles = new DurableCollection<SpeakerProfile>('podcast-speaker-p
 const episodeProfiles = new DurableCollection<EpisodeProfile>('podcast-episode-profile', (r) => `${r.tenantId}:${r.id}`);
 const episodes = new DurableCollection<PodcastEpisode>('podcast-episode', (r) => `${r.tenantId}:${r.id}`);
 const shows = new DurableCollection<PodcastShow>('podcasts:show', (r) => `${r.tenantId}:${r.id}`);
+declareCollection('podcast-speaker-profile', { // ADR 1169 P2
+  owner: 'podcasts', description: 'A reusable podcast cast of an org: one to four speakers with names, voices, backstories and personalities, and the voicing provider and model', tenantKey: 'id-prefix', pii: ['speakers'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the profile' },
+});
+declareCollection('podcast-episode-profile', { // ADR 1169 P2
+  owner: 'podcasts', description: 'A reusable podcast show format of an org: outline and transcript models, segment count, language, standing briefing and the cast it uses', tenantKey: 'id-prefix', pii: ['defaultBriefing'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the profile' }, references: [{ field: 'speakerProfileId', target: 'podcast-speaker-profile', onDelete: 'keep' }],
+});
+declareCollection('podcast-episode', { // ADR 1169 P2
+  owner: 'podcasts', description: 'One podcast episode generation: notebook, show format, title, briefing, run, outline, transcript and audio refs, clips, error, and its show, slug and publish state', tenantKey: 'id-prefix', pii: ['briefing'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the episode' }, references: [{ field: 'showId', target: 'podcasts:show', onDelete: 'unlink' }, { field: 'notebookId', target: 'projects:project', onDelete: 'keep' }, { field: 'episodeProfileId', target: 'podcast-episode-profile', onDelete: 'keep' }, { field: 'outlineDocRef', target: 'documents:doc', onDelete: 'keep' }, { field: 'transcriptDocRef', target: 'documents:doc', onDelete: 'keep' }, { field: 'audioMediaRef', target: 'media:asset', onDelete: 'keep' }],
+});
+declareCollection('podcasts:show', { // ADR 1169 P2
+  owner: 'podcasts', description: 'A public podcast channel of an org: slug, title, author, description, language, image, category, owner name and email, directory links, feed guid, publish state and the creating user', tenantKey: 'id-prefix', pii: ['createdBy', 'ownerEmail', 'ownerName', 'author'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the show; erasure scrubs the person and keeps the channel' }, references: [{ field: 'imageMediaRef', target: 'media:asset', onDelete: 'keep' }],
+});
 
 const TITLE_MAX = 200;
 const TEXT_MAX = 4000;
@@ -731,7 +746,8 @@ const ERASED_SUBJECT = 'erased:subject';
  *
  * Residual, stated rather than hidden: the public feed (`max-age=600`) and the bot
  * prerender cache keep the old contact until they expire. Episodes and profiles carry no
- * person field. CAS per row, so a concurrent operator edit is never overwritten; a lost
+ * person field; their free text that mentions the subject is blanked by
+ * `erasePodcastTextMentions` (CAT-11). CAS per row, so a concurrent operator edit is never overwritten; a lost
  * swap is re-read once. Idempotent; a bounded tenant-prefixed scan.
  */
 export async function erasePodcastsSubject(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
@@ -763,9 +779,48 @@ export async function erasePodcastsSubject(tenantId: string, subjectKey: string)
     // DSAR fan-out counts a throw as a failure, which is the honest answer.
     if (!settled) throw new Error(`podcasts erasure lost the write race on show ${row.id} three times`);
   }
+  rowsTouched += await erasePodcastTextMentions(tenantId, forms);
   return { rowsTouched };
 }
 registerSubjectEraser(erasePodcastsSubject);
+
+/**
+ * CAT-11 (ADR 1169/1170) — the free text an operator typed into episodes and
+ * profiles: an episode `briefing`, a show format's `defaultBriefing`, and a
+ * cast member's `backstory` / `personality` (and `name`). None of those rows
+ * names a person in a field, but the text can: "interview alice@example.com
+ * about…". A text that MENTIONS a form of the subject (`freeTextMentionForms`:
+ * an email or a tagged id, case-insensitive) becomes `[erased]`; a text that
+ * names nobody is never touched, so one person's erasure cannot blank another
+ * operator's brief. The rows are kept (they are the org's shows).
+ */
+async function erasePodcastTextMentions(tenantId: string, forms: ReadonlySet<string>): Promise<number> {
+  const mention = freeTextMentionForms(forms);
+  if (mention.length === 0) return 0;
+  const hits = (v: string | undefined): boolean => typeof v === 'string' && mentionsSubject(v, mention);
+  let touched = 0;
+  touched += await rewriteRowsWithCas(episodes, (r) => `${r.tenantId}:${r.id}`,
+    (await episodes.listByPrefix(`${tenantId}:`)).filter((r) => r.tenantId === tenantId),
+    (r) => (hits(r.briefing) ? { ...r, briefing: ERASED } : null), 'podcast-episode');
+  touched += await rewriteRowsWithCas(episodeProfiles, (r) => `${r.tenantId}:${r.id}`,
+    (await episodeProfiles.listByPrefix(`${tenantId}:`)).filter((r) => r.tenantId === tenantId),
+    (r) => (hits(r.defaultBriefing) ? { ...r, defaultBriefing: ERASED } : null), 'podcast-episode-profile');
+  touched += await rewriteRowsWithCas(speakerProfiles, (r) => `${r.tenantId}:${r.id}`,
+    (await speakerProfiles.listByPrefix(`${tenantId}:`)).filter((r) => r.tenantId === tenantId),
+    (r) => {
+      if (!r.speakers.some((sp) => hits(sp.name) || hits(sp.backstory) || hits(sp.personality))) return null;
+      return {
+        ...r,
+        speakers: r.speakers.map((sp) => ({
+          ...sp,
+          ...(hits(sp.name) ? { name: ERASED } : {}),
+          ...(hits(sp.backstory) ? { backstory: ERASED } : {}),
+          ...(hits(sp.personality) ? { personality: ERASED } : {}),
+        })),
+      };
+    }, 'podcast-speaker-profile');
+  return touched;
+}
 
 // ── Episode publish/assign — ADR 0390 ─────────────────────────────────────────
 
@@ -964,3 +1019,61 @@ export function projectStatus(runStatus: string | undefined): 'queued' | 'runnin
 }
 
 export const PODCAST_LIMITS = { MIN_SPEAKERS, MAX_SPEAKERS, MIN_SEGMENTS, MAX_SEGMENTS };
+
+// ── Subject access export — ADR 1170 P2 ───────────────────────────────────────
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `erasePodcastsSubject`, matched the
+ * SAME way (`subjectKeyForms` against `createdBy`; an EMAIL key equal
+ * case-insensitively to `ownerEmail`). A show is the org's public channel, so:
+ *  - `podcastShowsCreated`: shows the person created: id, org, slug, title,
+ *    author line, language, type, published flag and times;
+ *  - `podcastShowsOwnerContact`: shows whose feed owner contact is the person's
+ *    address: id, org, title, and the owner name and address they hold.
+ * On a show they only created, an owner contact that is someone else's is left
+ * out. Left out: description, artwork media ref, directory listing URLs, the
+ * channel GUID. Episodes and profiles carry no person field; their operator
+ * text that mentions the person is `podcastTextMentions` (CAT-11). Read only.
+ */
+export async function exportPodcastsSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const email = subjectKey.includes('@') ? subjectKey.trim().toLowerCase() : null;
+  const created: unknown[] = [];
+  const contact: unknown[] = [];
+  for (const row of await shows.listByPrefix(`${tenantId}:`)) {
+    if (row.tenantId !== tenantId) continue;
+    if (forms.has(row.createdBy)) {
+      created.push({
+        showId: row.id, orgId: row.orgId, slug: row.slug, title: row.title, author: row.author, languageCode: row.languageCode,
+        type: row.type, published: row.published, createdBy: row.createdBy, createdAt: row.createdAt, updatedAt: row.updatedAt,
+      });
+    }
+    if (email !== null && typeof row.ownerEmail === 'string' && row.ownerEmail.trim().toLowerCase() === email) {
+      contact.push({ showId: row.id, orgId: row.orgId, title: row.title, ownerEmail: row.ownerEmail, ...(row.ownerName ? { ownerName: row.ownerName } : {}) });
+    }
+  }
+  // CAT-11 — the operator text the eraser blanks because it mentions the person.
+  const mention = freeTextMentionForms(forms);
+  const hits = (v: string | undefined): boolean => typeof v === 'string' && mentionsSubject(v, mention);
+  const mentions: unknown[] = [];
+  if (mention.length > 0) {
+    for (const r of await episodes.listByPrefix(`${tenantId}:`)) {
+      if (r.tenantId === tenantId && hits(r.briefing)) mentions.push({ kind: 'episode', id: r.id, orgId: r.orgId, title: r.title, briefing: r.briefing });
+    }
+    for (const r of await episodeProfiles.listByPrefix(`${tenantId}:`)) {
+      if (r.tenantId === tenantId && hits(r.defaultBriefing)) mentions.push({ kind: 'episode-profile', id: r.id, orgId: r.orgId, name: r.name, defaultBriefing: r.defaultBriefing });
+    }
+    for (const r of await speakerProfiles.listByPrefix(`${tenantId}:`)) {
+      if (r.tenantId !== tenantId) continue;
+      const sp = r.speakers.filter((x) => hits(x.name) || hits(x.backstory) || hits(x.personality));
+      if (sp.length) mentions.push({ kind: 'speaker-profile', id: r.id, orgId: r.orgId, name: r.name, speakers: sp.map((x) => ({ name: x.name, backstory: x.backstory, personality: x.personality })) });
+    }
+  }
+  return {
+    ...(created.length ? { podcastShowsCreated: created } : {}),
+    ...(contact.length ? { podcastShowsOwnerContact: contact } : {}),
+    ...(mentions.length ? { podcastTextMentions: mentions } : {}),
+  };
+}
+registerSubjectExporter(exportPodcastsSubject, { mirrors: ['erasePodcastsSubject'] });

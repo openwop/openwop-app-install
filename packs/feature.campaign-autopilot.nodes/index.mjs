@@ -9,9 +9,9 @@
  * a silent skip.
  */
 
-function ensureAutopilot(ctx) {
+function ensureAutopilot(ctx, ops = ['preflight', 'startStage']) {
   const s = ctx.features && ctx.features['campaign-autopilot'];
-  if (!s || typeof s.preflight !== 'function' || typeof s.startStage !== 'function') {
+  if (!s || ops.some((op) => typeof s[op] !== 'function')) {
     throw Object.assign(new Error("host surface ctx.features['campaign-autopilot'] missing (campaign-autopilot toggle off?)"), {
       code: 'host_capability_missing', capability: 'features.campaign-autopilot',
     });
@@ -109,9 +109,166 @@ export async function startStage(ctx) {
   return { status: 'success', outputs: { stage: out.stage, runId: out.runId, workflowId: out.workflowId } };
 }
 
+// ── ADR 1154 D8 — the launch run: launch-check → launch-ads → mark-active ──
+
+const BLOCKER_LABEL = {
+  'campaign-closed': (b) => `the campaign is ${b.status}`,
+  'channel-not-approved': (b) => `${b.channel} is ${b.state}`,
+};
+
+/** Read the launch plan and refuse, typed, while it is not ready (a draft was
+ *  reopened or rejected after the click). Read-only. */
+export async function launchCheck(ctx) {
+  const plan = await ensureAutopilot(ctx, ['launchPlan']).launchPlan({});
+  if (plan && plan.ready === true) return { status: 'success', outputs: { plan } };
+  const blockers = Array.isArray(plan && plan.blockers) ? plan.blockers : [];
+  const why = blockers.map((b) => (BLOCKER_LABEL[b.reason] ? BLOCKER_LABEL[b.reason](b) : b.reason)).join('; ');
+  return { status: 'failed', error: { code: 'launch_not_ready', message: `This campaign is not ready to launch: ${why || 'unknown'}.`, blockers } };
+}
+
+/**
+ * Ask to turn on each of the campaign's paused platform campaigns. Every call
+ * goes through ctx.ads.setDeliveryStatus with status `active`, which the host
+ * gates as `ads.launch` (caps, then the spend approval). A pending approval
+ * suspends the run on it; its decision resumes this node, which re-asks every
+ * ad (one already on reads `unchanged`). Role `side-effect`: a replay serves
+ * the recorded result and calls nothing.
+ *
+ * Honest outcomes: a writer that is not sandbox-verified (`unsupported`) or a
+ * missing connection leaves the ad paused and says so (`notActivated`); a
+ * refusal or a failure fails the step, so the campaign is not marked active.
+ */
+export async function launchAds(ctx) {
+  const plan = await ensureAutopilot(ctx, ['launchPlan']).launchPlan({});
+  const ads = Array.isArray(plan && plan.ads) ? plan.ads : [];
+  if (ads.length === 0) return { status: 'success', outputs: { activated: [], notActivated: [], total: 0 } };
+  if (!ctx.ads || typeof ctx.ads.setDeliveryStatus !== 'function') {
+    return { status: 'failed', error: { code: 'host_capability_missing', message: 'This host cannot change ad delivery (ctx.ads missing).' } };
+  }
+  const activated = [];
+  const notActivated = [];
+  const failed = [];
+  let awaitApprovalId = null;
+  for (const ad of ads) {
+    let r;
+    try {
+      r = await ctx.ads.setDeliveryStatus({
+        platform: ad.platform, adAccountId: ad.adAccountId, campaignId: ad.platformCampaignId,
+        status: 'active', reason: { kind: 'launch', ...(typeof ctx.runId === 'string' ? { ref: ctx.runId } : {}) },
+      });
+    } catch (e) {
+      // ctx.ads.setDeliveryStatus is gated on campaign-channels; off reads as a refusal.
+      failed.push({ ...ad, error: e && e.code ? e.code : 'ads_unavailable' });
+      continue;
+    }
+    if (r.outcome === 'updated' || r.outcome === 'unchanged') activated.push({ ...ad, outcome: r.outcome });
+    else if (r.outcome === 'requires_approval') { awaitApprovalId = r.approvalId; break; }
+    else if (r.outcome === 'unsupported' || r.outcome === 'no_connection') notActivated.push({ ...ad, reason: r.outcome === 'unsupported' ? (r.reason || 'unsupported') : 'no_connection' });
+    else failed.push({ ...ad, error: r.error || r.outcome });
+  }
+  if (awaitApprovalId) {
+    if (typeof ctx.suspend !== 'function') {
+      return { status: 'failed', error: { code: 'spend_approval_pending', message: `Turning the ads on needs approval (${awaitApprovalId}). Approve it in the Approvals inbox, then launch again.` } };
+    }
+    // Outside any try: a catch would swallow the executor's suspend signal.
+    await ctx.suspend({ kind: 'external-event', key: `approval:${awaitApprovalId}`, approvalId: awaitApprovalId });
+    return { status: 'failed', error: { code: 'spend_approval_pending', message: `Ad launch approval ${awaitApprovalId} was not decided when this step resumed.` } };
+  }
+  if (failed.length > 0) {
+    return { status: 'failed', error: { code: 'ads_launch_failed', message: `${failed.length} of ${ads.length} ad campaigns could not be turned on: ${failed.map((f) => `${f.platform} ${f.platformCampaignId} (${f.error})`).join(', ')}.`, failed, activated, notActivated } };
+  }
+  return { status: 'success', outputs: { activated, notActivated, total: ads.length } };
+}
+
+const errCode = (e) => (e && typeof e.code === 'string' ? e.code : 'failed');
+// The host always builds a feature's surface; a tenant with the feature off gets
+// `host_capability_disabled` from every call (host/featureSurfaces.ts `gate`), so
+// that refusal on the first read is "skip", like an absent surface.
+const isDisabled = (e) => !!e && e.code === 'host_capability_disabled';
+const turnedOff = () => ({ status: 'success', outputs: { skipped: true, reason: 'feature_disabled', submitted: [], unchanged: [], failed: [] } });
+const errMessage = (e) => (e instanceof Error ? e.message : String(e));
+
+/**
+ * Submit each landing page the campaign's channel runs drafted for review. In the
+ * CMS, approving a submitted page PUBLISHES it, so this is how launch publishes:
+ * the run never publishes, a person approves. A page already in review or
+ * published is left as it is. Skips cleanly when the CMS surface is absent.
+ * Role `side-effect`: a replay serves the recorded result.
+ */
+export async function launchPages(ctx) {
+  const cms = ctx.features && ctx.features.cms;
+  if (!cms || typeof cms.listPagesCreatedBy !== 'function' || typeof cms.submitPage !== 'function') return turnedOff();
+  const { orgId, runIds } = await ensureAutopilot(ctx, ['campaignRunIds']).campaignRunIds({});
+  let pages;
+  try {
+    ({ pages } = await cms.listPagesCreatedBy({ orgId, runIds }));
+  } catch (e) {
+    if (isDisabled(e)) return turnedOff();
+    throw e;
+  }
+  const submitted = [];
+  const unchanged = [];
+  const failed = [];
+  for (const p of Array.isArray(pages) ? pages : []) {
+    if (p.status !== 'draft') { unchanged.push({ pageId: p.pageId, title: p.title, status: p.status }); continue; }
+    try {
+      const r = await cms.submitPage({ orgId, pageId: p.pageId });
+      if (r && r.submitted) submitted.push({ pageId: p.pageId, title: p.title, status: r.status });
+      else failed.push({ pageId: p.pageId, title: p.title, error: (r && r.reason) || 'not_submitted' });
+    } catch (e) {
+      failed.push({ pageId: p.pageId, title: p.title, error: errCode(e), message: errMessage(e) });
+    }
+  }
+  return { status: 'success', outputs: { submitted, unchanged, failed } };
+}
+
+/**
+ * Submit each draft email campaign of the campaign for send review, marked
+ * `sendOnApproval`: approving the review then sends it under the approver's own
+ * connection. The run never sends. A campaign already in review, approved or sent
+ * is left as it is; one that cannot be submitted (no sender address) is listed in
+ * `failed` with the reason. Skips cleanly when Email is off.
+ */
+export async function launchEmails(ctx) {
+  const email = ctx.features && ctx.features.email;
+  if (!email || typeof email.listCampaignEmails !== 'function' || typeof email.submitForReview !== 'function') return turnedOff();
+  const { orgId } = await ensureAutopilot(ctx, ['campaignRunIds']).campaignRunIds({});
+  let campaigns;
+  try {
+    ({ campaigns } = await email.listCampaignEmails({ orgId }));
+  } catch (e) {
+    if (isDisabled(e)) return turnedOff();
+    throw e;
+  }
+  const submitted = [];
+  const unchanged = [];
+  const failed = [];
+  for (const c of Array.isArray(campaigns) ? campaigns : []) {
+    if (c.status !== 'draft') { unchanged.push({ campaignId: c.campaignId, status: c.status }); continue; }
+    try {
+      const r = await email.submitForReview({ orgId, campaignId: c.campaignId, sendOnApproval: true });
+      submitted.push({ campaignId: c.campaignId, approvalId: r.approvalId, status: r.status });
+    } catch (e) {
+      failed.push({ campaignId: c.campaignId, error: errCode(e), message: errMessage(e) });
+    }
+  }
+  return { status: 'success', outputs: { submitted, unchanged, failed } };
+}
+
+/** Mark the run's campaign active (the surface allows only the launch run). */
+export async function markActive(ctx) {
+  const out = await ensureAutopilot(ctx, ['markLaunched']).markLaunched({});
+  return { status: 'success', outputs: { status: out.status, changed: out.changed === true } };
+}
+
 export const nodes = {
   'feature.campaign-autopilot.nodes.preflight': preflight,
   'feature.campaign-autopilot.nodes.start-stage': startStage,
+  'feature.campaign-autopilot.nodes.launch-check': launchCheck,
+  'feature.campaign-autopilot.nodes.launch-ads': launchAds,
+  'feature.campaign-autopilot.nodes.launch-pages': launchPages,
+  'feature.campaign-autopilot.nodes.launch-emails': launchEmails,
+  'feature.campaign-autopilot.nodes.mark-active': markActive,
 };
 
 export default nodes;

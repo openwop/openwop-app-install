@@ -134,10 +134,11 @@ describe('ADR 0987 — the run-admission lane census (as of P2)', () => {
     ]);
   });
 
-  it('startWorkflowRun has 34 code call sites in 30 files (the monthly check, no per-day or concurrency check)', () => {
+  it('startWorkflowRun has 35 code call sites in 31 files (the monthly check, no per-day or concurrency check)', () => {
     const m = callSites(/startWorkflowRun\(/, /export async function startWorkflowRun/);
     // 39 / 32 until the KickTodo packages left (ADR 1031 P3). 37 → 34 when the four
     // notebooks route starts folded into one `startAsCaller` (ADR 1103 D3); same file.
-    expect({ sites: total(m), files: m.size }).toEqual({ sites: 34, files: 30 });
+    // 34 / 30 → 35 / 31: the campaign launch run (ADR 1154 D8, campaign-autopilot/golive.ts).
+    expect({ sites: total(m), files: m.size }).toEqual({ sites: 35, files: 31 });
   });
 });

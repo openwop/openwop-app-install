@@ -40,3 +40,15 @@ vi.mock('../client/accessClient.js', async (importOriginal) => ({
   // The exact value `useEffectiveAccess`'s `.catch(() => NONE)` produces today.
   getEffectiveAccess: async () => ({ roles: [], scopes: [], basis: 'none' }),
 }));
+
+/**
+ * ADR 1193 — the workspace-identity read (`useWorkspaceIdentity`, mounted by the
+ * signed-in Sidebar). It fires only once an account is present, so few tests reach
+ * it; any that do would otherwise make a live fetch. `{ identity: null }` is what
+ * the chrome renders on a failed read too (fail-closed to the app brand), so this
+ * changes no rendered outcome. A test file's own mock of the client still wins.
+ */
+vi.mock('../brand/workspaceIdentityClient.js', async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  getWorkspaceIdentity: async () => ({ identity: null, brandId: null }),
+}));

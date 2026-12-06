@@ -18,6 +18,7 @@
  * history follow the project's own delete and erasure rules from then on.
  */
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { onCampaignDeleted } from '../../host/campaignLifecycle.js';
 import { registerRunProjectResolver } from '../../host/runProjectBinding.js';
 import { createLogger } from '../../observability/logger.js';
@@ -30,6 +31,9 @@ const log = createLogger('feature.campaign-orchestration.project');
 interface CampaignProjectLink { tenantId: string; campaignId: string; projectId: string; createdAt: string }
 const linkKey = (tenantId: string, campaignId: string): string => `${tenantId}::${campaignId}`;
 const links = new DurableCollection<CampaignProjectLink>('campaign-orchestration:project-link', (l) => linkKey(l.tenantId, l.campaignId), undefined, (l) => l.tenantId);
+declareCollection('campaign-orchestration:project-link', { // ADR 1169 P2
+  owner: 'campaign-orchestration', description: 'The link from a campaign to its project, with the link time', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept until the campaign is deleted, which archives the project and deletes the link' }, references: [{ field: 'campaignId', target: 'campaign-orchestration:campaign', onDelete: 'cascade' }],
+});
 
 type Obj = Record<string, unknown>;
 const isObj = (x: unknown): x is Obj => x !== null && typeof x === 'object' && !Array.isArray(x);

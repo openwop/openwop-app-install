@@ -28,7 +28,7 @@ let server: http.Server;
 
 const anonRead = async (token: string): Promise<number> => (await fetch(`${BASE}/host/openwop-app/assets/${token}`)).status;
 const settle = (): Promise<void> => new Promise((r) => setTimeout(r, 60)); // the hooks run on setImmediate
-const image = async (): Promise<string> => (await storeMediaAsset(T, { contentBase64: PNG, contentType: 'image/png' })).token;
+const image = async (): Promise<string> => (await storeMediaAsset(T, { owner: { orgId: T }, contentBase64: PNG, contentType: 'image/png' })).token;
 const pageWith = async (token: string, title: string): Promise<string> =>
   (await createPage({ tenantId: T, orgId: ORG, title, createdBy: 'u1', sections: [{ type: 'image', data: { token, alt: 'a picture' } }] })).pageId;
 /** Run the reconcile until both cursors wrap (a few slices at most in a test store). */

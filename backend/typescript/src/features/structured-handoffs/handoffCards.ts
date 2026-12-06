@@ -13,6 +13,7 @@
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import type { HandoffRecorded } from '../../host/handoff/handoffObservers.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { getBoard, getCard } from '../../host/kanbanService.js';
 import { postProjectNotice } from '../../host/projectConversations.js';
 import { runProject } from '../../host/runProjectBinding.js';
@@ -20,6 +21,9 @@ import { resolveSubjectDisplays } from '../../host/subjectDisplay.js';
 import { neutralizeUntrusted } from '../../host/untrustedContent.js';
 
 const posted = new DurableCollection<{ key: string; tenantId: string; at: string }>('structured-handoffs:cards-posted', (r) => r.key, undefined, (r) => r.tenantId);
+declareCollection('structured-handoffs:cards-posted', { // ADR 1169 P2
+  owner: 'structured-handoffs', description: 'The idempotency marker that the channel card for one handoff ref was posted, and when', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'no delete path or age-out; a removed marker would post the card again' },
+});
 
 
 async function nameOf(tenantId: string, ref: string | undefined, fallback: string): Promise<string> {

@@ -113,14 +113,30 @@ test('record + report: one row per lane, and the learned memory reads it back', 
   assert.match(run(['report']).stdout, /backend: 2 run\(s\); suggested narrower than used in 2 \(red 0\).*learned 2000 MB\/worker/);
 });
 
+// The bar is the hog's OWN lowest resident size, not a fixed MB count. A fixed
+// `>= 100` for a 150 MB buffer read 98 on a machine under memory pressure
+// (macOS compressed part of the buffer; CasaVoga ISS-047 EX-001), which is the
+// kernel being right, not the watcher being wrong. Every sample the watcher
+// takes is at least the hog's minimum RSS, so its peak must be too. The hog
+// re-touches its pages so they stay resident, and reports that minimum when it
+// exits. The 0.9 allows for ps and memoryUsage() sampling at different moments.
 test('watch: the peak RSS of a process tree, and it exits when the process does', async () => {
   const out = path.join(tmp, 'watch-peak');
-  const hog = spawn(process.execPath, ['-e', 'const b=Buffer.alloc(150*1024*1024,1); setTimeout(()=>b.length,7000)']);
+  const hog = spawn(process.execPath, ['-e', [
+    'const b=Buffer.alloc(150*1024*1024,1); let min=Infinity;',
+    'const t=setInterval(()=>{for(let i=0;i<b.length;i+=4096)b[i]^=1; min=Math.min(min,process.memoryUsage().rss)},250);',
+    'setTimeout(()=>{clearInterval(t); process.stdout.write(String(Math.floor(min/1048576)))},7000)',
+  ].join('')]);
+  let hogMinMB = '';
+  hog.stdout.on('data', (d) => { hogMinMB += d; });
   const w = spawn(process.execPath, [CLI, 'watch', '--pid', String(hog.pid), '--out', out], { stdio: 'ignore' });
   const exited = new Promise((r) => w.on('exit', r));
   await new Promise((r) => hog.on('exit', r));
   await Promise.race([exited, new Promise((_, rej) => setTimeout(() => rej(new Error('watcher outlived its process')), 8000))]);
-  assert.ok(Number(fs.readFileSync(out, 'utf8')) >= 100, fs.readFileSync(out, 'utf8'));
+  const peak = Number(fs.readFileSync(out, 'utf8'));
+  const floor = Math.floor(Number(hogMinMB) * 0.9);
+  assert.ok(Number(hogMinMB) > 0, `the hog reported no RSS: ${JSON.stringify(hogMinMB)}`);
+  assert.ok(peak > 0 && peak >= floor, `watcher peak ${peak} MB < 90% of the hog's lowest RSS ${hogMinMB} MB`);
 });
 
 // The ci.sh wiring, extracted and run against a fake `npm` that prints the width

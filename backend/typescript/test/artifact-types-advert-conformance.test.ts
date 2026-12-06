@@ -65,7 +65,7 @@ const compileDeclared = (ajv: Ajv2020): ReturnType<Ajv2020['compile']> => {
   // The v2 schemas `$ref` their siblings by bare filename, so the one the family
   // record references (`configurable.schema.json`) is registered beside it.
   // Every sibling is registered, the way `adr0670-v2-advert-validates` does it.
-  const caps = corpusSchema('v2/capabilities.schema.json') as { $id?: string };
+  const caps = corpusSchema('capabilities.schema.json') as { $id?: string };
   const dir = dirname(createRequire(`${process.cwd()}/`).resolve('@openwop/spec-artifacts/schemas/v2/capabilities.schema.json'));
   for (const f of readdirSync(dir).filter((n) => n.endsWith('.json'))) {
     try { ajv.addSchema(JSON.parse(readFileSync(join(dir, f), 'utf8')) as Record<string, unknown>); } catch { /* a malformed sibling is its own test's problem */ }

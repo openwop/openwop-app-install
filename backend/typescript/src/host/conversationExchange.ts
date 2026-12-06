@@ -736,6 +736,8 @@ export async function handleConversationResolve(
       if (toolAgent && hostDeps?.policyResolver) {
         const toolTurn = await runConversationAgentToolTurn({
           run, agent: toolAgent, systemPrompt: effectiveScaffold, history: messages.slice(1),
+          // ADR 1195 D1 — this turn's stored content (text or parts), for untrusted tools.
+          userTurnContent: userContent,
           runId: interrupt.runId, nodeId: interrupt.nodeId,
           conversationId, storage,
           // ADR 1017 D2 — the agent turn's id (the same `agentIndex` the turn is

@@ -106,7 +106,14 @@ interface SocialAdapter {
   pattern. A retry, a re-fire of the same job or a `:fork` can never post twice.
 - **Media.** v1 posts by **pull-from-URL** where the platform supports it (Instagram,
   Facebook, TikTok `PULL_FROM_URL`): the media asset is exposed through a short-lived,
-  single-asset capability URL (ADR 0448), revoked after the post. LinkedIn, YouTube and X
+  single-asset capability URL (ADR 0448), revoked after the post.
+
+  > **Correction (P1b, 2026-11-28):** the URL is ADR 1122 P2's signed asset URL, which
+  > cannot be revoked; it EXPIRES ten minutes after the post leg mints it (the signer
+  > caps any signature at 15). While `OPENWOP_ASSET_ACCESS` is `off` the serve token in
+  > it stays readable after that, as every serve token is. The image is being published
+  > on the Page anyway, so this exposes nothing the post does not; under `enforce`, only
+  > the signature admits the read. LinkedIn, YouTube and X
   need binary or resumable upload; the broker gains a `brokeredUpload` (Buffer body,
   chunked, same `apiHosts` pinning, ADR 0167's `authHeaderName` precedent). Until that
   ships those platforms are text/link-only and say so.
@@ -273,6 +280,25 @@ sends it into the gate). Neither has a publish tool. Each reads before it writes
 |---|---|---|
 | P0 | Feature skeleton, `SocialPost` store + CAS state machine, routes, erasure | route tests: cross-org 404; edit voids approval; `viewer` cannot schedule |
 | P1 | `socialAdapter` + Facebook Page strategy (text, link, image by URL); `EgressChannel 'social'`; `meta-ads` scope group | sandbox row green; double fire posts once |
+
+> **Correction (2026-11-27, P1 build): P1 is split, and the Page token needs a broker primitive.**
+> - **P1a** is the adapter, the Facebook Page strategy for text and link posts, the `'social'` ledger
+>   channel, the `meta-ads` `social.publish` group and the sandbox check. **P1b** is image by URL, which
+>   needs a new public single-asset media link (ADR 0448) and is its own piece of work.
+> - A Facebook Page post must be made with a **Page** access token, read with the user token from
+>   `GET /{page-id}?fields=access_token`; the user token is refused. D1's "tokens never leave the broker"
+>   would break if the adapter read that token, so the broker gained `brokeredDerivedPost`: it does both
+>   legs, pins both URLs to the provider's `apiHosts` before reading the secret, and drops the derived
+>   token. The adapter never sees it.
+> - A post leg that fails after it may have reached Meta keeps its ledger reservation (`outcome_unknown`),
+>   so a retry answers `publish_in_progress` instead of posting twice. D1's put-on-accept release applies
+>   only to definite failures.
+> - The ADR 0942 `social.post` chokepoint runs inside the adapter (the SMS precedent, ADR 0942 D5), not
+>   only in the P2 chain, so any caller of `ctx.social` meets it.
+> - Vendor setup (user decision, 2026-11-27): reuse the Meta app the ads connection uses; build and verify
+>   in development mode on an unpublished agency test Page; submit App Review for `pages_manage_posts`,
+>   `pages_read_engagement` and `pages_show_list` once P1a passes there; Instagram waits for P4. App
+>   credentials go in Connections → OAuth client setup (provider `meta-ads`), never in chat.
 | P2 | Scheduler wiring + `social.publish-post` chain + 0942 gate + content rules | stale-approval fire refused; reschedule re-registers one job |
 | P3 | D6 handoff from `campaign-channels`; calendar + composer UI | generated posts land as drafts; calendar edits round-trip |
 | P4 | Instagram, LinkedIn strategies | sandbox rows green |
@@ -286,6 +312,9 @@ sends it into the gate). Neither has a publish tool. Each reads before it writes
 | Phase | Part | PR | Commit | What landed |
 |---|---|---|---|---|
 | P0 | Feature skeleton, `SocialPost` store + CAS state machine, routes, erasure | (this PR) | (this PR) | New feature `social-publishing` (toggle OFF, tenant; recommends `campaign-channels`, `campaign-orchestration` and `media`). Seed coverage: acknowledged demo-data-free. Subject-eraser manifest +1. `features/social-publishing/postService.ts`: `DurableCollection('social:post')` keyed `tenant::org::postId`, every write a `compareAndSwap` on the read row. An edit to platform account, text, link or media (or the connection) changes `contentHash`, drops the approval and returns the post to `draft`; a schedule-only edit keeps the approval, which binds content, not time. `expectedVersion` makes a stale editor a 409. Text over the platform's documented limit (counted in characters, not UTF-16 units), a non-http(s) link, a schedule in the past or beyond 366 days, and more than 10 media are refused at save. A caption the secret scrub would alter is refused rather than saved altered, so a post can never go out with text its author did not write. Published / publishing posts cannot be edited, canceled or deleted; only draft and canceled posts are deletable. 2,000 posts per org cap. Routes `…/social/orgs/:orgId/posts` (list, create draft, get, patch, cancel, delete): read is `workspace:read`, every write `workspace:write`; a caller who cannot read the org gets the same 404 as a missing org. No publish route. Erasure keeps the post and tombstones `createdBy` and `approval.decidedBy`, tenant-scoped. Tests: `social-publishing-posts.test.ts` (6). Sabotage witnesses each turn it red: keeping the approval on a content edit, dropping the version compare, answering 403 to an outsider, counting UTF-16 units, deleting a published post, letting a viewer draft. |
+
+| P1a | `socialAdapter` + Facebook Page text/link strategy, `brokeredDerivedPost`, `'social'` ledger channel, `meta-ads` `social.publish` group (pack 1.3.0), sandbox check | (this PR) | (this PR) | `host/socialWire.ts` (pure: platform status, Graph builders, error map, caption label) and `host/socialAdapter.ts` (`makeSocialAdapter`). A platform without a strategy is `unsupported`; `facebook-page` is `unsupported: not_sandbox_verified` until listed in `OPENWOP_SOCIAL_VERIFIED_PLATFORMS`; media is `unsupported: media_not_supported` until P1b. A non-numeric Page id is refused before any request. The connection is pinned to the post's client org (`connectionId` + `orgOnly`), so another org's Page token can never serve it (the P0 residual). Dedup on the egress ledger under `social:<postId>:<contentHash>`; an unknown post outcome keeps the reservation. Graph errors map to `rate_limited` (4, 17, 32, 613, 80001, HTTP 429), `token_invalid` (190), `permission_denied` (10, 200–299), `page_not_accessible` (100, or an exchange without a token), `blocked_by_platform` (368), `duplicate_content` (506). AI-generated content gets the caption label (D9), recorded as `disclosure: 'caption_label'`. `scripts/social-sandbox-verify.mjs facebook-page post` posts once to a TEST Page with the same builders, reads the text back and deletes it; tokens redacted. Tests: `adr0953-p1-social-adapter.test.ts` (9). **Sandbox row: pending** (needs the user's Meta app in development mode and a test Page). |
+| P1b | Facebook Page: one library image per post by URL | (this PR) | (this PR) | `facebookPhotoRequest` (`POST /{page-id}/photos`, `url` + `caption`) and `parseFacebookPhotoPublish` (records `post_id`) in `host/socialWire.ts`. The image is read through a resolver the media feature registers (`registerSocialImageResolver`, the `registerAssetOrgResolver` precedent), which answers only from the post's own client org's library, so another org's asset is `media_not_found`. JPEG, BMP, PNG, GIF or TIFF (Meta's list) up to 4 MB (Meta allows 10; this host stays under it); anything else is refused before any request. Meta fetches the bytes from a signed single-asset URL (ADR 1122 P2 `signedAssetUrl`, ten minutes, minted at the post leg, on the https `OPENWOP_PUBLIC_BASE_URL` origin; unset or http is `no_public_base_url`). The content hash the `social.post` chokepoint binds now includes the image's asset id, so a grant for the text alone does not cover it with a picture. More than one image or a video is `unsupported: media_not_supported`; an image with a link is `unsupported: media_with_link` (a photo post has no link card). `scripts/social-sandbox-verify.mjs facebook-page photo` posts one image, reads back caption and picture, deletes it; the signature is redacted. Tests: `adr0953-p1-social-adapter.test.ts` (+4, 15), `adr0942-p3-chokepoints.test.ts` (+1), the derived-post ratchet updated. **Sandbox row: pending**, as for P1a. |
 
 Recovery correction (2026-10-21): the original eraser ignored a lost row CAS,
 which could report success while a concurrent edit kept the person's ids. It

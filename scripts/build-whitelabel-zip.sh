@@ -119,11 +119,14 @@ fi
 # Worse, it COLLIDES: an adopter running hyvemind writes its own pair at the same paths,
 # and every sync then conflicts on them. MEASURED 2026-10-26 on KickTodo's sync of
 # f3a80dd9e (both files `AA`, 13 skills vs the steward's 3).
+# `status/` is the per-session in-flight ledger (ADR 1230 D4): session coordination,
+# never an adopter deliverable, like the root STATUS.md pointer the allowlist drops.
 zip -q -d "$ZIP" \
   "${PREFIX}.claude/*" "${PREFIX}.agents/*" "${PREFIX}.github/*" \
   "${PREFIX}hyvemind.json" "${PREFIX}.hyve/*" \
   "${PREFIX}docs/steward/*" "${PREFIX}docs/research/*" \
   "${PREFIX}backend/typescript/test/steward/*" \
+  "${PREFIX}status/*" \
   || [[ $? -eq 12 ]]
 
 # Root-level markdown: an ALLOWLIST, enforced by construction. Anything at the

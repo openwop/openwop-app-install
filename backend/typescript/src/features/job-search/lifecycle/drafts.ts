@@ -32,8 +32,10 @@
  * lives on the KEY, not in a prose prefix a model could vary.
  */
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { declarePiiFields } from '../../../host/dataClassification.js';
 import { registerSubjectEraser } from '../../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../../host/subjectExport.js';
 import { registerRetentionPurger, purgeRowsByAge } from '../../../host/retentionPurger.js';
 import { subjectKeyForms } from '../../../host/subjectErasureRedaction.js';
 
@@ -65,6 +67,9 @@ export const drafts = new DurableCollection<Draft>(
   undefined,
   (d) => d.tenantId,
 );
+declareCollection('job-search:draft', { // ADR 1169 P2
+  owner: 'job-search', description: 'A proposed reply, prep sheet or warm intro for one person\'s job application, with the fenced source text it was grounded in and who approved it', tenantKey: 'indexed', pii: ['subjectId', 'body', 'groundedIn', 'approvedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it' }, references: [{ field: 'dealId', target: 'crm:deal', onDelete: 'cascade' }],
+});
 
 declarePiiFields('job-search.draft', ['body', 'groundedIn']);
 
@@ -77,6 +82,28 @@ export async function eraseSubjectDrafts(tenantId: string, subjectKey: string): 
   }
 }
 registerSubjectEraser(eraseSubjectDrafts);
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectDrafts`, matched the
+ * SAME way (this tenant's prefix, `subjectId` in `subjectKeyForms`).
+ *  - `jobSearchDrafts`: deal, kind, the drafted text, the fenced source it quotes
+ *    (the message the person received), times, and an approver masked as
+ *    `other-participant` when someone else approved it. Read only.
+ */
+export async function exportSubjectDrafts(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const out = (await drafts.listByPrefix(`${tenantId}:`))
+    .filter((d) => d.tenantId === tenantId && forms.has(d.subjectId))
+    .map((d) => ({
+      dealId: d.dealId, kind: d.kind, subjectId: d.subjectId, body: d.body,
+      ...(d.groundedIn !== undefined ? { groundedIn: d.groundedIn } : {}), createdAt: d.createdAt,
+      ...(d.approvedAt ? { approvedAt: d.approvedAt } : {}),
+      ...(d.approvedBy !== undefined ? { approvedBy: forms.has(d.approvedBy) ? d.approvedBy : 'other-participant' } : {}),
+    }));
+  return out.length ? { jobSearchDrafts: out } : {};
+}
+registerSubjectExporter(exportSubjectDrafts, { mirrors: ['eraseSubjectDrafts'] });
 
 /**
  * Fence third-party text.

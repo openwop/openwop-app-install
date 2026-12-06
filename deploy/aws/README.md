@@ -59,3 +59,31 @@ non-buffering-edge requirement every pack documents.
   Cognito (`https://cognito-idp.<region>.amazonaws.com/<pool>`) or any issuer.
 - Move off the default VPC and add private subnets + NAT for the Fargate tasks
   in a real deployment.
+
+## Backup and restore
+
+Pick a recovery tier with `recovery_tier` (ADR 1201, [`../RESTORE.md`](../RESTORE.md)).
+It sets the database's recovery settings and tells the app its tier
+(`OPENWOP_RECOVERY_TIER`), so the two agree.
+
+| | `small-team` (default) | `production` |
+|---|---|---|
+| Extra spend | None | Multi-AZ standby, about 2x the instance |
+| Backups | 7 days, with point-in-time recovery | 30 days, with point-in-time recovery |
+| Zone outage | Down until the zone returns or you restore | Fails over in minutes |
+| Deletion protection | On | On |
+| Targets | Lose at most 5 minutes (RDS keeps point-in-time recovery while backups are on); serve again within 4 hours | Lose at most 5 minutes; serve again within 60 minutes |
+
+```hcl
+recovery_tier = "production"
+```
+
+`db_multi_az`, `db_backup_retention_days` and `db_deletion_protection` default
+to the tier's values. Set one only to go beyond the tier: `production` refuses
+a plan that goes below its targets, and no tier accepts
+`db_backup_retention_days = 0`. Deletion protection is on in both tiers because
+it is free; to destroy a stack, set `db_deletion_protection = false` and apply
+first. `terraform destroy` takes a final snapshot unless
+`db_skip_final_snapshot = true` (only for a throwaway stack).
+
+Rehearse a restore: `scripts/restore-drill.sh --tier <your tier> --pitr on`.

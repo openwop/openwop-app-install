@@ -12,11 +12,12 @@ import { registerHostRunInterruptHandler } from '../../host/hostRunInterrupts.js
 import { getAgentRegistry } from '../../executor/agentRegistry.js';
 import { setAgentPackInstalledHook, setArchivePinnedVersions } from '../../packs/agentPackArchive.js';
 import { registerAgentServingResolver } from '../../host/agentServing.js';
-import { DEPLOYMENT_MANAGEMENT_WORKFLOW_ID, allNamedVersions, deleteAgentDeployments, deploymentApprovalHandler, hasStoredRows, isReservedAgent, listDeployments, mintDraft, mintInstalledDrafts, resolveChannel, versionsNamedByRows } from './service.js';
+import { DEPLOYMENT_MANAGEMENT_WORKFLOW_ID, abandonApprovalsOfDeletedAgent, allNamedVersions, deleteAgentDeployments, deploymentApprovalHandler, hasStoredRows, isReservedAgent, listDeployments, mintDraft, mintInstalledDrafts, resolveChannel, versionsNamedByRows } from './service.js';
 import { setUserAgentDeletedHook, setUserAgentPinnedRevisions, setUserAgentRevisedHook } from '../../host/userAgentRevisions.js';
 import { prefetchVersions } from './prefetch.js';
 import { agentDeploymentFacet } from './capability.js';
 import { registerAgentDeploymentPolicyRoutes } from './policyRoutes.js';
+import { clearPolicyOfDeletedAgent } from './policy.js';
 import { registerAgentDeploymentV2Routes } from './v2Routes.js';
 
 export const agentDeploymentsFeature: BackendFeature = {
@@ -67,7 +68,14 @@ export const agentDeploymentsFeature: BackendFeature = {
       if (!(await hasStoredRows(tenant, agentId))) return;
       await mintDraft(tenant, agentId, revision, 'agent-edit');
     });
-    setUserAgentDeletedHook((tenant, agentId) => deleteAgentDeployments(tenant, agentId));
+    // RI-13 — a user agent's id is derived from its persona, so a re-created agent
+    // reuses it: an open approval or a stored policy of the deleted one must not
+    // carry over. Approvals first, so none can commit between the two steps.
+    setUserAgentDeletedHook(async (tenant, agentId) => {
+      await abandonApprovalsOfDeletedAgent(deps.storage, tenant, agentId);
+      await deleteAgentDeployments(tenant, agentId);
+      await clearPolicyOfDeletedAgent(tenant, agentId);
+    });
     setAgentPackInstalledHook(async (_packName, version, agentIds) => {
       await mintInstalledDrafts(agentIds, version);
     });

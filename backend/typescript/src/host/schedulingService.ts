@@ -33,6 +33,7 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { onWorkflowForked } from './workflowsRegistry.js';
 import { casRepoint } from './forkRepoint.js';
 import type { Subject } from './subject.js';
@@ -41,6 +42,7 @@ import { OpenwopError } from '../types.js';
 import { legacyPrincipalOf } from '../features/users/usersService.js';
 import { createLogger } from '../observability/logger.js';
 import { registerSubjectEraser } from './subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 import { ERASED, subjectKeyForms } from './subjectErasureRedaction.js';
 import { registerIssuerRemovedHandler } from './delegatedSubject.js';
 import { membershipDefinesPresence } from './accessControlService.js';
@@ -315,6 +317,9 @@ export function missedWindow(missedTicks: number, jobId: string = DEMO_JOB_ID): 
 // it cannot fire a deleted, disabled or rescheduled job.
 const JOBS_GENERATION_ID = 'all';
 const jobsGeneration = new DurableCollection<{ id: string; token: string; at: string }>('scheduler:job-generation', (r) => r.id);
+declareCollection('scheduler:job-generation', { // ADR 1169 P2
+  owner: 'host', description: 'The single token that moves whenever the scheduled-job set changes, so the daemon re-lists jobs only when it has to', tenantKey: 'host-global', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row, overwritten on every job write' },
+});
 
 /** Most a cached candidate list may age before the daemon re-lists anyway. */
 export const DAEMON_LIST_MAX_STALE_MS = 5 * 60_000;
@@ -337,6 +342,9 @@ async function bumpJobsGeneration(): Promise<void> {
 }
 
 const jobs = new DurableCollection<ScheduledJob>('scheduler:job', (j) => j.jobId);
+declareCollection('scheduler:job', { // ADR 1169 P2
+  owner: 'host', description: 'One scheduled job of a tenant: cron or interval, the workflow it fires, its owning roster member, user or subject, enabled state, fire bookkeeping, metadata (including who it acts as), configurable and per-fire inputs', tenantKey: 'field', pii: ['ownerUserId', 'ownerSubject', 'metadata', 'inputs'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the job, its roster member or its owning project is deleted' }, references: [{ field: 'rosterId', target: 'roster', onDelete: 'cascade' }, { field: 'ownerSubject.id', target: 'projects:project', onDelete: 'cascade' }, { field: 'ownerSubject.id', target: 'roster', onDelete: 'keep' }, { field: 'workflowId', target: 'wfreg', onDelete: 'keep' }],
+});
 
 // Every successful write through THIS store also advances the job-set token
 // (row FIRST, token SECOND). Wrapped on the instance rather than subclassed so
@@ -1166,6 +1174,7 @@ async function pauseSchedulesOfRemovedIssuer(tenantId: string, subject: string):
 
 export function registerSchedulingErasure(): void {
   registerSubjectEraser(eraseSubjectSchedules);
+  registerSubjectExporter(exportSubjectSchedules, { mirrors: ['eraseSubjectSchedules'] });
   // ADR 0815 D4 — booted from the same explicit list (host/hostSubjectErasers.ts).
   registerIssuerRemovedHandler(pauseSchedulesOfRemovedIssuer);
 }
@@ -1191,3 +1200,42 @@ onWorkflowForked('scheduler:job', async (tenantId, from, to) => {
   }
   return n;
 });
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectSchedules`: the jobs it
+ * anonymizes and disables, matched the SAME way (`subjectKeyForms`, plus the
+ * person's unambiguous legacy `oidc:` principal from their own User row; owner,
+ * `metadata.actingUserId`, `metadata.orgScopeSubject`). A user id on the row
+ * that is SOMEONE ELSE (e.g. the owner of a job that only acts as this person)
+ * becomes the `other-participant` marker; agent and roster ids are kept.
+ * Read only.
+ */
+export async function exportSubjectSchedules(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const forms = new Set(subjectKeyForms(subjectKey).forms);
+  const legacy = await legacyPrincipalOf(tenantId, subjectKey);
+  if (legacy && !('ambiguous' in legacy)) forms.add(legacy.principalId);
+  const mask = (v: string): string => (forms.has(v) ? v : 'other-participant');
+  const rows: unknown[] = [];
+  for (const job of await listJobs(tenantId)) {
+    if (job.tenantId !== tenantId) continue;
+    const s = scheduleSubject(job);
+    const acting = typeof job.metadata?.actingUserId === 'string' && forms.has(job.metadata.actingUserId);
+    const firesFor = typeof job.metadata?.orgScopeSubject === 'string' && forms.has(job.metadata.orgScopeSubject);
+    const owned = (s?.kind === 'user' && forms.has(s.id)) || (job.ownerUserId !== undefined && forms.has(job.ownerUserId)) || acting || firesFor;
+    if (!owned) continue;
+    const metadata = job.metadata ? { ...job.metadata } : undefined;
+    if (metadata) {
+      for (const k of ['actingUserId', 'orgScopeSubject'] as const) {
+        if (typeof metadata[k] === 'string') metadata[k] = mask(metadata[k] as string);
+      }
+    }
+    rows.push({
+      ...job,
+      ...(job.ownerUserId !== undefined ? { ownerUserId: mask(job.ownerUserId) } : {}),
+      ...(job.ownerSubject?.kind === 'user' ? { ownerSubject: { kind: 'user', id: mask(job.ownerSubject.id) } } : {}),
+      ...(metadata ? { metadata } : {}),
+    });
+  }
+  return rows.length ? { scheduledJobs: rows } : {};
+}

@@ -15,6 +15,8 @@ export interface GrantView {
   /** ADR 1099 P4 — the portal chat is available on this grant (the kind names an
    *  agent and its switch is on). Absent on an older server ⇒ no chat. */
   chat?: boolean;
+  /** ADR 1197 P4 — files can be attached on this grant's chat. Absent ⇒ no attach control. */
+  chatFiles?: boolean;
 }
 export interface InviteView { collaboratorKind: string; displayName: string; clientName?: string }
 
@@ -114,8 +116,43 @@ export interface PortalTurn { role: 'collaborator' | 'agent'; text: string; at: 
 export async function listPortalTurns(grantId: string): Promise<PortalTurn[]> {
   return (await asJson<{ messages: PortalTurn[] }>(await fetch(`${base}/grants/${encodeURIComponent(grantId)}/turns`, fetchOpts({ headers: authedHeaders() })))).messages;
 }
-export async function sendPortalTurn(grantId: string, message: string): Promise<string> {
-  return (await asJson<{ reply: string }>(await fetch(`${base}/grants/${encodeURIComponent(grantId)}/turn`, fetchOpts({ method: 'POST', headers: authedHeaders({ 'content-type': 'application/json' }), body: JSON.stringify({ message }) })))).reply;
+export async function sendPortalTurn(grantId: string, message: string, attachmentIds: readonly string[] = []): Promise<string> {
+  const body = { message, ...(attachmentIds.length > 0 ? { attachmentIds } : {}) };
+  return (await asJson<{ reply: string }>(await fetch(`${base}/grants/${encodeURIComponent(grantId)}/turn`, fetchOpts({ method: 'POST', headers: authedHeaders({ 'content-type': 'application/json' }), body: JSON.stringify(body) })))).reply;
+}
+
+// ── ADR 1197 P4 — files on a portal turn ──
+
+/** What the server takes (it proves each type by the bytes). Mirrors `collabAttachments.ts`. */
+export const PORTAL_ATTACH_TYPES: readonly string[] = [
+  'application/pdf',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'text/csv', 'image/png', 'image/jpeg', 'image/webp', 'image/tiff',
+];
+export const PORTAL_ATTACH_ACCEPT = `${PORTAL_ATTACH_TYPES.join(',')},.pdf,.docx,.xlsx,.csv,.png,.jpg,.jpeg,.webp,.tif,.tiff`;
+export const PORTAL_ATTACH_MAX_BYTES = 10 * 1024 * 1024;
+export const PORTAL_ATTACH_MAX_PER_TURN = 3;
+
+const BY_EXTENSION: Readonly<Record<string, string>> = {
+  pdf: 'application/pdf', docx: PORTAL_ATTACH_TYPES[1]!, xlsx: PORTAL_ATTACH_TYPES[2]!, csv: 'text/csv',
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', tif: 'image/tiff', tiff: 'image/tiff',
+};
+/** The type to declare for `file`, or null when it is not one the portal takes. A
+ *  browser often leaves `type` empty or wrong (a CSV is `application/vnd.ms-excel`
+ *  on Windows), so the extension decides when the type is not on the list. */
+export function portalAttachType(file: { name: string; type: string }): string | null {
+  if (PORTAL_ATTACH_TYPES.includes(file.type)) return file.type;
+  const ext = /\.([a-z0-9]+)$/i.exec(file.name)?.[1]?.toLowerCase();
+  return (ext && BY_EXTENSION[ext]) ?? null;
+}
+
+export interface PortalAttachment { attachmentId: string; name: string; mime: string; bytes: number }
+export async function uploadPortalAttachment(grantId: string, file: File): Promise<PortalAttachment> {
+  const payload = { name: file.name, contentType: portalAttachType(file) ?? file.type, contentBase64: await fileToBase64(file) };
+  return (await asJson<{ attachment: PortalAttachment }>(await fetch(`${base}/grants/${encodeURIComponent(grantId)}/attachments`, fetchOpts({
+    method: 'POST', headers: authedHeaders({ 'content-type': 'application/json' }), body: JSON.stringify(payload),
+  })))).attachment;
 }
 export async function clearPortalTurns(grantId: string): Promise<void> {
   const res = await fetch(`${base}/grants/${encodeURIComponent(grantId)}/turns`, fetchOpts({ method: 'DELETE', headers: authedHeaders() }));

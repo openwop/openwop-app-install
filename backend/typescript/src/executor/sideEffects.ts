@@ -58,11 +58,26 @@
  * For a manifest node the fix is now the DECLARATION (`role: "side-effect"` in
  * its `pack.json`, which the generator reads); the backstop is what stops the
  * omission from being silent in the meantime.
+ *
+ * CORRECTED 2026-12-01 (ADR 1151, integration review against ADR 1002). The
+ * "WHAT THE DERIVED SET DELIBERATELY EXCLUDES" paragraph above still describes
+ * the GLOBAL generated set, which is unchanged. It no longer describes a pack
+ * module: the tarball loader now honours an accepted dispatchable module's
+ * explicit `role: "side-effect"` BEFORE the build's AI holdback
+ * (`classifyUnbuiltPackNode`), so such an AI node is served its source terminal
+ * rather than re-executed. The §B divergence scenario that holdback protected is
+ * major-1 only and major 1 is retired on this host; under ADR 1002's fail-closed
+ * miss the holdback turned a faithful replay into `replay_source_missing`. A
+ * node with no side-effect role still runs live under the invocation log, and a
+ * `pure` declaration still cannot subtract any floor. Current refusal,
+ * revocation and isolation admission precede serving (ADR 0826).
  */
 
 import { MANIFEST_DECLARED_TYPE_IDS, MANIFEST_FAST_PATH_SERVED } from './sideEffectFloor.generated.js';
 import { featureSideEffectingNodeTypes } from '../host/featureContributions.js';
 import { adopterDeclaredTypeIds, adopterServedTypeIds } from '../host/adopterPackManifest.js';
+import { getNodeRegistry } from './nodeRegistry.js';
+import type { NodeModule } from './types.js';
 
 /**
  * The pre-ADR-0572 hand-maintained list. RETAINED, not superseded, for two
@@ -87,10 +102,8 @@ const SIDE_EFFECTING_TYPE_PATTERNS: readonly RegExp[] = [
   // capability too. This resolves ONE gate; the generic gate holdback stays.
   /^feature\.campaign-orchestration\.nodes\.autonomy-gate$/,
   // ADR 0673 D1 — the workflow-author WRITE nodes, SCOPED to the three that may be served.
-  // `draft` is deliberately EXCLUDED: it calls `ctx.callAI`, so the generator holds it back
-  // as an `ai-invocation-log`, and every arm of `isSideEffectingNode` below is decisive —
-  // a pack-wide entry here would OVERRIDE that holdback and fast-path the model call,
-  // retiring RFC 0041 §B divergence injection for the one node that needs it.
+  // `draft` remains absent from this GLOBAL pattern. ADR 1151 separately honors
+  // its actual accepted module's explicit role; this list does not classify all AI ids.
   /^feature\.workflow-author\.nodes\.(validate|get|persist)$/,
   /^feature\.whatsapp\.nodes\.send$/, // ADR 0394 — a paid BSP message; a fork must reuse the recorded send
   /^core\.openwop\.http\.fetch$/,
@@ -271,9 +284,8 @@ export function isSideEffectingNode(typeId: string, module?: { sideEffecting?: b
   // ADR 1048 D5 — the ADOPTER build's served set, from its validated manifest.
   // Add-only: it can classify more, never fewer (replay.md requirement 4).
   if (adopterServedTypeIds().has(typeId)) return true;
-  // `sideEffecting` is set by programmatic modules AND, since ADR 1048, by the
-  // runtime manifest floor (`classifyUnbuiltPackNode` below) for pack nodes no
-  // build classified.
+  // `sideEffecting` is module-bound: programmatic declarations and the loader
+  // runtime floor, including explicit roles before build holdback (ADR 1151).
   if (module?.sideEffecting === true) return true;
   if (featureSideEffectingNodeTypes().includes(typeId)) return true;
   return SIDE_EFFECTING_TYPE_PATTERNS.some((re) => re.test(typeId));
@@ -288,27 +300,12 @@ export function isSideEffectingNode(typeId: string, module?: { sideEffecting?: b
  * twice. Measured, not inferred: `adr1048-replay-unclassified-pack-node.test.ts`
  * was written first and went red on the base exactly that way.
  *
- * Called by `packs/tarballLoader.ts` once per node as it registers a
- * DISPATCHABLE pack. Returns:
- *
- *   null         a build already classified this typeId (upstream's
- *                `MANIFEST_DECLARED_TYPE_IDS`, or the valid adopter manifest's
- *                `declared`). NEVER reclassified here: the build's static reach
- *                analysis held its AI nodes LIVE so the ADR 0326 invocation log
- *                serves the provider call (RFC 0041 §B). Setting the module flag —
- *                a decisive arm — would override that holdback.
- *   { served }   classified from the pack's OWN manifest entry. SERVED (the
- *                recorded outcome is reproduced, never re-executed) when the
- *                entry is ABSENT, its role is missing or outside the closed
- *                taxonomy, its role is `side-effect`, or it carries the
- *                `side-effectful` capability — except under `gate` /
- *                `streaming-output`, whose fast-path semantics ADR 0572 leaves
- *                unresolved and the build holds live too.
- *
- * It cannot run the build's AI-reach analysis, so an unknown AI node with a
- * side-effect declaration is SERVED rather than run live under the invocation
- * log: safe (no live spend, no duplicate), at the cost of §B divergence
- * detection for that node until a build classifies it.
+ * Called for dispatchable pack candidates. The loader applies the decision to
+ * that module and records it only after registerFromPack accepts it. An explicit
+ * side-effect role is binding BEFORE the known-type/build holdback. Other known
+ * types retain their static policy; unknown missing roles fail closed. Pure,
+ * read and action declarations cannot remove an existing hard type floor.
+ * Capability-only gate/streaming-output holdbacks remain unchanged (ADR 0572).
  */
 const RUNTIME_FLOOR_ROLES: ReadonlySet<string> = new Set(['pure', 'read', 'gate', 'action', 'side-effect', 'streaming-output']);
 const RUNTIME_FLOOR_HELD_ROLES: ReadonlySet<string> = new Set(['gate', 'streaming-output']);
@@ -322,25 +319,36 @@ export function classifyUnbuiltPackNode(
   typeId: string,
   decl: { role?: unknown; capabilities?: unknown } | undefined,
 ): RuntimeFloorDecision | null {
+  // ADR 1151 — an actual pack module's explicit role is binding even when a
+  // build held this bare typeId live. It cannot remove any hard type floor.
+  if (decl?.role === 'side-effect') return { served: true, why: 'role-side-effect' };
   if (MANIFEST_DECLARED_TYPE_IDS.has(typeId) || adopterDeclaredTypeIds().has(typeId)) return null;
   if (!decl) return { served: true, why: 'no-manifest-entry' };
   const role = typeof decl.role === 'string' ? decl.role : null;
   if (role === null || !RUNTIME_FLOOR_ROLES.has(role)) return { served: true, why: 'role-unknown' };
-  if (role === 'side-effect') return { served: true, why: 'role-side-effect' };
   const caps = Array.isArray(decl.capabilities) ? decl.capabilities : [];
   if (caps.includes('side-effectful') && !RUNTIME_FLOOR_HELD_ROLES.has(role)) return { served: true, why: 'capability-side-effectful' };
   return { served: false, why: 'live' };
 }
 
 /** Every node the runtime floor classified, for readiness and the census. */
-const runtimeClassified = new Map<string, RuntimeFloorDecision & { pack: string }>();
+const runtimeClassified = new Map<string, {
+  module: NodeModule;
+  decision: RuntimeFloorDecision & { pack: string };
+}>();
 
-export function recordRuntimeFloorDecision(typeId: string, pack: string, d: RuntimeFloorDecision): void {
-  runtimeClassified.set(typeId, { ...d, pack });
+export function recordRuntimeFloorDecision(module: NodeModule, pack: string, d: RuntimeFloorDecision): void {
+  // A constructed/rejected candidate is not the selected owner. This map is
+  // reporting only; classification stays on the actual module/type floors.
+  if (getNodeRegistry().get(module.typeId) !== module) return;
+  runtimeClassified.set(module.typeId, { module, decision: { ...d, pack } });
 }
 
 export function runtimeClassifiedNodes(): ReadonlyMap<string, RuntimeFloorDecision & { pack: string }> {
-  return runtimeClassified;
+  const registry = getNodeRegistry();
+  return new Map([...runtimeClassified]
+    .filter(([typeId, value]) => registry.get(typeId) === value.module)
+    .map(([typeId, value]) => [typeId, value.decision] as const));
 }
 
 /** One node's recorded terminal outcome in the source run's event log. */
@@ -432,9 +440,9 @@ export class ExecutionOrdinals {
   }
 
   /** Fold a log (oldest first). `onTerminal` sees each non-orphan terminal event. */
-  static fold(
-    events: ReadonlyArray<{ type: string; nodeId?: string; payload: unknown }>,
-    onTerminal?: (ev: { type: string; nodeId?: string; payload: unknown }, nodeId: string, n: number) => void,
+  static fold<T extends { type: string; nodeId?: string; payload: unknown }>(
+    events: ReadonlyArray<T>,
+    onTerminal?: (ev: T, nodeId: string, n: number) => void,
   ): ExecutionOrdinals {
     const ord = new ExecutionOrdinals();
     for (const ev of events) {
@@ -447,6 +455,19 @@ export class ExecutionOrdinals {
     }
     return ord;
   }
+}
+
+/** The actual non-orphan terminal at (nodeId,n), preserving event provenance.
+ * Uses the SAME open-execution fold as suppression; no marker/first-match rule
+ * and no independent retry/visit counter. */
+export function sourceTerminalAt<T extends { type: string; nodeId?: string; payload: unknown }>(
+  events: ReadonlyArray<T>, nodeId: string, n: number,
+): T | undefined {
+  let terminal: T | undefined;
+  ExecutionOrdinals.fold(events, (event, id, ordinal) => {
+    if (id === nodeId && ordinal === n) terminal = event;
+  });
+  return terminal;
 }
 
 /** `nodeId → (execution ordinal → recorded terminal outcome)`. */

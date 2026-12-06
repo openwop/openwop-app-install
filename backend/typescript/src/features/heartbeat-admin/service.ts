@@ -9,6 +9,8 @@
  * (byte-identical to pre-0318 behavior).
  */
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
+import { declarePiiFields } from '../../host/dataClassification.js';
 import { OpenwopError } from '../../types.js';
 import type { ResolvedHeartbeatConfig } from '../../host/heartbeatService.js';
 import type { HeartbeatAdminConfig, HeartbeatAdminView } from './types.js';
@@ -47,6 +49,11 @@ function tighterBudget(cached: number | null): number | null {
 
 /** Durable store — one singleton row keyed `'default'` (rows `hostext:heartbeat-admin:default`). */
 const store = new DurableCollection<HeartbeatAdminConfig>('heartbeat-admin', (c) => c.id);
+declareCollection('heartbeat-admin', { // ADR 1169 P2
+  owner: 'heartbeat-admin', description: 'The singleton host-wide heartbeat work-loop setting: on or off, auto-disable time, default cadence, run budget override and the super admin who last saved it', tenantKey: 'host-global', pii: ['updatedBy'], erasure: 'tenant-only', retention: { kind: 'permanent', reason: 'host configuration singleton, overwritten in place' },
+});
+// Census wave G — declared so the census sees it. Host-global operator config: a tenant-scoped DSAR must not rewrite it (subjectErasure.ts, WF-TWIN-3), so no eraser reaches it; REVIEWED_EXEMPT in the census (user decision 2026-11-30).
+declarePiiFields('heartbeat-admin', ['updatedBy'], { maskGloballyByFieldName: false });
 
 const SINGLETON_ID = 'default' as const;
 

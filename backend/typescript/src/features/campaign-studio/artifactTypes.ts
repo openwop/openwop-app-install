@@ -1,7 +1,7 @@
 /**
  * Campaign-studio canvas artifact type (ADR 0153 Phase 3). `canvas.campaign` is a
  * structured multi-channel marketing campaign — channels, a funnel, and content
- * assets — emitted by the Campaign Strategist agent or a run, rendered inline in the
+ * assets — emitted by the Campaign Planner agent or a run, rendered inline in the
  * chat artifact workbench. Constrained typed JSON, never code. Same host-pinned
  * artifact-type pattern as slides (ADR 0055); no new wire surface.
  */

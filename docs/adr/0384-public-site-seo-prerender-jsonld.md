@@ -300,6 +300,12 @@ adding a publish→cache-purge hook in v1.
 | 4 — hreflang + platform-origin rewrite + cache | hreflang alternates from `getContentLanguageSettings`; the Firebase Hosting document-rewrite (`/`, `/p/**` → backend prerender) that passes humans through to the SPA shell; `Cache-Control` TTL. Confirm the CDN/SSE topology is undisturbed (document requests only, never assets/SSE). | `firebase.json` (hosting rewrite), `DEPLOY.md` (operator note), prerender response headers |
 | 5 — Verification | Live crawler-UA smoke (curl with `User-Agent: ClaudeBot`/`Slackbot` against `/`, `/p/:slug`, a custom domain) asserting a full `<head>` + JSON-LD + semantic body; a human `curl` still gets the SPA shell; Slack/LinkedIn unfurl inspectors; Google Rich Results test on the JSON-LD. Add to `DEPLOY-SMOKE.md`. | `DEPLOY-SMOKE.md` |
 
+> **CORRECTED 2026-12-03 (ADR 1224):** row "4 — hreflang + platform-origin rewrite +
+> cache": the shell cache this phase added is per instance and stays per instance. A
+> shared cache key was weighed and rejected (the hosting origin is the shared truth; each
+> instance checks it at most every 10 s, #5840). The post-release window and how it is
+> measured are in ADR 1224 D2–D3.
+
 ## Alternatives weighed
 
 1. **Full server-side rendering (SSR) + hydration for every request.** Rejected.

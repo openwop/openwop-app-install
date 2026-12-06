@@ -32,7 +32,8 @@ import { OpenwopError } from '../../types.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
 import { type ShareableKbProvider } from '../../host/shareableKb.js';
-import { createCollection, deleteDocument, getCollection, upsertDocument, KB_MAINTENANCE_CALLER } from '../kb/kbService.js';
+import { createCollection, deleteDocument, getCollection, getDocument, upsertDocument, KB_MAINTENANCE_CALLER } from '../kb/kbService.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { kbMutated, type KbEmitOptions } from '../kb/emit.js'; // ADR 0643 D3 — silent per-row sweeps + ONE batch event
 import { PREAUTHORIZED_CALLER } from '../../host/subjectAccess.js'; // ADR 0643 R4 NIT 2 — the DSAR remover is an eraser lane
 import { listProfiles, type Profile } from './profilesService.js';
@@ -166,6 +167,21 @@ export async function backfillTeamPortfolioKb(tenantId: string): Promise<void> {
 // swallowed KB error would make the fan-out report a complete erasure over an
 // incomplete one — the CONS-G1 class.
 registerSubjectEraser(async function eraseProfileKnowledge(tenantId, subjectKey) { await removeProfileStrict(tenantId, subjectKey); });
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseProfileKnowledge`: the ONE
+ * Team Portfolio KB document `removeProfileStrict` deletes (`profile:<key>` in this
+ * tenant's managed collection, read through the same maintenance caller):
+ *  - `teamPortfolioKbDocument`: its title and the text indexed from the profile.
+ * Read only.
+ */
+export async function exportProfileKnowledgeSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const doc = await getDocument(tenantId, TEAM_ORG, collectionIdFor(tenantId), docIdFor(subjectKey), KB_MAINTENANCE_CALLER);
+  if (!doc || doc.tenantId !== tenantId) return {};
+  return { teamPortfolioKbDocument: [{ documentId: doc.documentId, collectionId: doc.collectionId, title: doc.title, text: doc.text, createdAt: doc.createdAt }] };
+}
+registerSubjectExporter(exportProfileKnowledgeSubject, { mirrors: ['eraseProfileKnowledge'] });
 
 /**
  * ADR 0100 D2 — the Team Portfolio KB as a bindable Board-of-Advisors knowledge

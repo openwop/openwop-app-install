@@ -22,6 +22,7 @@
  * change and pass the decided one.
  */
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { resolveHeadlessAi } from '../../host/headlessAi.js';
 import { fenceUntrustedBlock, neutralizeUntrusted } from '../../host/untrustedContent.js';
 import { listRunArtifactsForRun } from '../../host/runArtifactStore.js';
@@ -50,7 +51,13 @@ export const driftDailyBudget = (): number => {
 
 interface Pending { key: string; tenantId: string; runId: string; createdAt: string }
 const queue = new DurableCollection<Pending>('team-ledger:drift-queue', (p) => p.key, undefined, (p) => p.tenantId);
+declareCollection('team-ledger:drift-queue', { // ADR 1169 P2
+  owner: 'team-intent-ledger', description: 'A completed ledger-stamped run waiting for the drift check', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'deleted when the drift worker takes it; no age-out' },
+});
 const budget = new DurableCollection<{ key: string; tenantId: string; day: string; count: number }>('team-ledger:drift-budget', (c) => c.key, undefined, (c) => c.tenantId);
+declareCollection('team-ledger:drift-budget', { // ADR 1169 P2
+  owner: 'team-intent-ledger', description: 'How many drift checks ran for a tenant on one UTC day, enforcing the daily cap', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per tenant per day, never deleted' },
+});
 const today = (): string => new Date().toISOString().slice(0, 10);
 
 /** Enqueue a completed, ledger-stamped run (idempotent per run). */
@@ -249,7 +256,7 @@ export function startDriftWorker(storage: Storage): void {
   const timer = setInterval(() => {
     if (running) return;
     running = true;
-    void runUnderWorkerContract(() => processDriftQueue(storage)).catch((err) => log.warn('drift_tick_failed', { error: err instanceof Error ? err.message : String(err) })).finally(() => { running = false; });
+    void runUnderWorkerContract(() => processDriftQueue(storage), { job: 'intent-drift-check' }).catch((err) => log.warn('drift_tick_failed', { error: err instanceof Error ? err.message : String(err) })).finally(() => { running = false; });
   }, pollMs);
   if (typeof timer.unref === 'function') timer.unref();
 }

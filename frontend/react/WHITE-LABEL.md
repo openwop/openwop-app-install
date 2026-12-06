@@ -85,11 +85,11 @@ default in `src/brand/defaults.ts`.
 | `VITE_BRAND_PRIMARY_DOMAIN` | `app.openwop.dev` | Domain shown in the privacy disclosure |
 | `VITE_BRAND_INSTANCE_NAME` | `OpenWOP` | Workspace / instance name shown in the sidebar chrome |
 | `VITE_BRAND_HOME_URL` | `https://openwop.dev/` | "Learn more" link (privacy footer) |
-| `VITE_BRAND_PRIVACY_URL` | `/privacy` | Where the app's own "Privacy" links go (footers, demo banner, visitor-consent banner). An app path, e.g. `/p/privacy` for a CMS policy page; anything else falls back to `/privacy`. The built-in `/privacy` route still exists, so redirect it at the edge if you replace it |
+| `VITE_BRAND_PRIVACY_URL` | `/privacy` | Where the app's own "Privacy" links go (footers, demo banner, visitor-consent banner). An app path, e.g. `/p/privacy` for a CMS policy page; anything else falls back to `/privacy`. When it names another page, the app itself redirects `/privacy` there (`privacyRedirect`), so no edge rule is needed. That page is the adopter seam for the policy's title, body, contact address and effective date: author them in the CMS. To keep the visitor's analytics choices, render `VisitorConsentChoices` on it |
 | `VITE_BRAND_CONSENT_CLEARANCE` | *(unset: pad)* | `off` = while the visitor-consent banner shows, the page gets no bottom padding, so its height does not change and the banner lies over the page foot until closed (ADR 1153 D5). Unset, the page is padded by the banner's height so its end can scroll clear |
 | `VITE_BRAND_CONSENT_FOOTER` | *(unset: panel)* | `link` = the footer's "Privacy choices" is a link to the built-in `/privacy` page's `#privacy-choices` section instead of reopening the banner (ADR 1153 D7). Applies only while `VITE_BRAND_PRIVACY_URL` is unset (`/privacy`); with another privacy page it stays the button. An adopter policy page can render the same section with `VisitorConsentChoices` |
 | `VITE_BRAND_APP_HOME_PATH` | `/dashboard` | Where a signed-in visitor lands: "Open app" on the public site, the app shell's `/`, and the canvas editor's exit after a delete. An in-app route such as `/decktalk`: one leading `/`, no `//`, backslash, whitespace, scheme, query or fragment, else `/dashboard`. At navigation time it must also be a registered workspace route, or a `site` route that requires sign-in (`auth` `required`, the default; a white-label's own signed-in desk), whose feature is on and unlocked for the visitor, else `/dashboard`. When set, "Open app" goes through the reserved `/open-app` entry, which does that check; `/open-app` itself is not a valid value. The sidebar's Dashboard link is unchanged |
-| `VITE_BRAND_SITE_PUBLIC_MENU` | *(unset: off)* | `true` or `1` = the site-tier product header (`SiteShell`, the shell of `site` routes such as a white-label's own signed-in desk) also shows the public site's grouped menu: the same published-pages, blog and docs read as the public header, first among the header actions, without its theme/language row (the header has its own). Grouped sites only (ADR 1049): on a site whose pages name no `siteNav` group it shows nothing. Any other value is off. Loaded on demand, so off adds nothing to the app's first download (ADR 0641, note of 2026-11-24) |
+| `VITE_BRAND_SITE_PUBLIC_MENU` | *(retired)* | No effect since ADR 1213: the site-tier pages (`SiteShell`) and the public pages (`PublicShell`) render the same header, with the grouped menu and theme and language in its closing row. Still accepted, so a build that sets it is not refused; delete it when convenient. |
 | `VITE_BRAND_REPO_URL` | `https://github.com/openwop/openwop` | Source-repo link (privacy footer) |
 | `VITE_BRAND_THEME_COLOR` | `#1a1a17` | PWA manifest + mobile browser chrome color |
 | `VITE_BRAND_DEFAULT_THEME` | `system` | Initial app theme when the visitor has not chosen one (`system`, `light`, or `dark`) |
@@ -277,6 +277,36 @@ into a flat, editorial one:
 | Icon mark, optional lockup, favicon, document title, fonts, instance name, default theme | The **in-memory host banner** (`src/builder/InMemoryHostBanner.tsx`) — "anonymous / resets after 24h" copy is tied to the in-memory deployment mode; review if you run a persistent backend |
 | Accent + surface palette, typography, status/trace colors | Backend-set strings (e.g. the `openwop.session` cookie name) live in the server, not this SPA |
 | Privacy domain + home/repo links | `package.json` `name`/`description` — internal, not user-facing; rename if forking |
+
+### Your own chrome on chosen public pages (#6288)
+
+To show a page under your customer's name, with no product menu, nav,
+Pricing link or wordmark (for example the signing page, a shared link, or a
+public form), declare a `publicChrome` entry on one of your frontend features
+(`src/features/registry.ts`, beside `publicRoutes`):
+
+```ts
+const FirmHeader = lazy(() => import('./FirmHeader.js'));
+const FirmFooter = lazy(() => import('./FirmFooter.js'));
+
+export const myFeature: FrontendFeature = {
+  id: 'my-feature',
+  routes: [],
+  publicChrome: [{
+    match: (p) => /^\/(sign|shared|f)\//.test(p),
+    Header: FirmHeader,
+    Footer: FirmFooter,
+  }],
+};
+```
+
+`Header` renders inside the shell's `<header>` and `Footer` inside its
+`<footer>`; keep both `lazy(...)`, because the declaration ships in the first
+download. The skip link, the page body, page actions and a legal row always
+stay. The legal row is the privacy link (`VITE_BRAND_PRIVACY_URL`), plus
+"Privacy choices" when `VITE_BRAND_CONSENT_FOOTER=link`. Two declarations may
+not claim the same path: `chrome/__tests__/publicChrome.test.tsx` fails if they
+do. Pages no declaration matches keep the stock chrome.
 
 Vendor brand marks (the Google `g` and GitHub octocat in the sign-in
 buttons) are **never re-colored** — they must render in their canonical

@@ -17,7 +17,9 @@
  * pointer and reads brands through it.
  */
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { registerSubjectEraser } from './subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 import { ERASED, subjectKeyForms } from './subjectErasureRedaction.js';
 import { OpenwopError } from '../types.js';
 import { createLogger } from '../observability/logger.js';
@@ -36,6 +38,9 @@ export interface SiteBrandSetting {
 }
 
 const siteBrand = new DurableCollection<SiteBrandSetting>('site:brand', (s) => `${s.tenantId}:${s.orgId}`);
+declareCollection('site:brand', { // ADR 1169 P2
+  owner: 'host', description: 'Which brand a workspace public site uses for its theme, and who set it', tenantKey: 'id-prefix', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'workspace configuration, kept until cleared' }, references: [{ field: 'brandId', target: 'brand:brand', onDelete: 'keep' }],
+});
 
 /** The brand this workspace's site uses, or null when it chose none. */
 export async function getSiteBrandId(tenantId: string, orgId: string): Promise<string | null> {
@@ -144,6 +149,24 @@ export async function eraseSubjectSiteBrand(tenantId: string, subjectKey: string
 /** ADR 0464 — called from `registerHostSubjectErasers()` (one explicit boot list). */
 export function registerSiteBrandErasure(): void {
   registerSubjectEraser(eraseSubjectSiteBrand);
+  registerSubjectExporter(exportSubjectSiteBrand, { mirrors: ['eraseSubjectSiteBrand'] }); // ADR 1170 P2
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectSiteBrand`, matched the
+ * SAME way (this tenant's rows, `subjectKeyForms` on `updatedBy`):
+ *  - `siteBrandChoices`: each workspace whose site brand the person last set:
+ *    the org, the brand id and when.
+ * Read only.
+ */
+export async function exportSubjectSiteBrand(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const out = (await siteBrand.listByPrefix(`${tenantId}:`))
+    .filter((r) => r.tenantId === tenantId && !!r.updatedBy && forms.has(r.updatedBy))
+    .sort((a, b) => a.orgId.localeCompare(b.orgId))
+    .map((r) => ({ orgId: r.orgId, brandId: r.brandId, updatedBy: r.updatedBy, updatedAt: r.updatedAt }));
+  return out.length ? { siteBrandChoices: out } : {};
 }
 
 export function __resetSiteBrandForTests(): void {

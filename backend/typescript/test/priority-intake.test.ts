@@ -22,10 +22,26 @@ import { buildPriorityMatrixSurface } from '../src/features/priority-matrix/surf
 import { DurableCollection } from '../src/host/hostExtPersistence.js';
 import { addIdeaEvidence, listIdeaEvidence } from '../src/features/priority-matrix/intake.js';
 import { getList } from '../src/features/priority-matrix/priorityMatrixService.js';
+import type { IdeaIntake, IdeaEvidence } from '../src/features/priority-matrix/intake.js';
+import type { PriorityList } from '../src/features/priority-matrix/types.js';
+import type { Organization } from '../src/host/accessControlService.js';
+import type { Project } from '../src/features/projects/projectsService.js';
+import type { Strategy } from '../src/features/strategy/types.js';
+import type { HostErrorEnvelope } from '../src/types.js';
 
 /** The `GET …/ideas` row fields these cases read (the harness body is untyped JSON). */
 type IdeaRow = { card: { id: string; title: string; columnId: string }; status: { columnId: string; terminal: boolean } };
 type LinkRow = { kind: string; cardId?: string };
+/** `GET …/ideas/:cardId/intake` — `intake` is null until an overlay is written. */
+type IntakeRead = { intake: IdeaIntake | null; evidence: IdeaEvidence[] };
+/** The same read once an overlay exists (the cases below assert it was written). */
+type IntakeReadSet = { intake: IdeaIntake; evidence: IdeaEvidence[] };
+/** The same read once the idea was promoted (`promotedTo` stamped). */
+type IntakeReadPromoted = { intake: IdeaIntake & Required<Pick<IdeaIntake, 'promotedTo'>> };
+/** `POST …/promote-to-project` (PM routes). */
+type PromoteProjectRes = { projectId: string; cardId: string; moved: boolean; movedToColumnId?: string };
+/** `POST /strategy/:id/initiatives/from-idea` (strategy routes). */
+type PromoteInitiativeRes = { strategy: Strategy; initiativeId: string; moved: boolean; movedToColumnId?: string };
 
 /** The surface contract returns `Record<string, unknown>`; the JSON round-trip
  *  narrows it to the test's expected shape without a type assertion. */
@@ -51,11 +67,11 @@ async function setup(): Promise<{ c: ReturnType<typeof client>; orgId: string; t
   const tenantId = `org:intake-${Date.now()}-${n++}`;
   const c = client();
   expect((await c.post('/host/openwop-app/test/login', { email: `in-${Date.now()}-${n++}@acme.test`, tenantId })).status).toBe(201);
-  const orgId = (await c.post('/host/openwop-app/orgs', { name: 'Acme' })).body.orgId;
-  const listId = (await c.post(`${PM}/lists`, { orgId, name: 'Bets', presetId: 'weighted' })).body.id;
+  const orgId = (await c.post<Organization>('/host/openwop-app/orgs', { name: 'Acme' })).body.orgId;
+  const listId = (await c.post<PriorityList>(`${PM}/lists`, { orgId, name: 'Bets', presetId: 'weighted' })).body.id;
   await c.post(`${PM}/lists/${encodeURIComponent(listId)}/ideas`, { title: 'Expand to EU', description: 'The EU push' });
   await c.post(`${PM}/lists/${encodeURIComponent(listId)}/ideas`, { title: 'EU expansion (dupe)' });
-  const ideas: IdeaRow[] = (await c.get(`${PM}/lists/${encodeURIComponent(listId)}/ideas`)).body.ideas;
+  const ideas: IdeaRow[] = (await c.get<{ ideas: IdeaRow[] }>(`${PM}/lists/${encodeURIComponent(listId)}/ideas`)).body.ideas;
   const cardA = ideas.find((r) => r.card.title === 'Expand to EU')!.card.id;
   const cardB = ideas.find((r) => r.card.title === 'EU expansion (dupe)')!.card.id;
   return { c, orgId, tenantId, listId, cardA, cardB };
@@ -64,22 +80,22 @@ async function setup(): Promise<{ c: ReturnType<typeof client>; orgId: string; t
 describe('idea intake + evidence (ADR 0232)', () => {
   it('upserts intake, validates, and manages evidence links', async () => {
     const { c, listId, cardA } = await setup();
-    const up = await c.patch(`${PM}/lists/${listId}/ideas/${cardA}/intake`, { requester: 'dana@acme', sourceChannel: 'form', estimatedValue: 250000, estimatedValueUnit: 'USD' });
+    const up = await c.patch<IdeaIntake>(`${PM}/lists/${listId}/ideas/${cardA}/intake`, { requester: 'dana@acme', sourceChannel: 'form', estimatedValue: 250000, estimatedValueUnit: 'USD' });
     expect(up.status, JSON.stringify(up.body)).toBe(200);
     expect(up.body.estimatedValue).toBe(250000);
     expect((await c.patch(`${PM}/lists/${listId}/ideas/${cardA}/intake`, { sourceChannel: 'carrier-pigeon' })).status).toBe(400);
     expect((await c.patch(`${PM}/lists/${listId}/ideas/${cardA}/intake`, { estimatedValue: 'lots' })).status).toBe(400);
 
-    const ev = await c.post(`${PM}/lists/${listId}/ideas/${cardA}/evidence`, { kind: 'url', ref: 'https://example.com/research', label: 'Market study' });
+    const ev = await c.post<IdeaEvidence>(`${PM}/lists/${listId}/ideas/${cardA}/evidence`, { kind: 'url', ref: 'https://example.com/research', label: 'Market study' });
     expect(ev.status, JSON.stringify(ev.body)).toBe(201);
     expect((await c.post(`${PM}/lists/${listId}/ideas/${cardA}/evidence`, { kind: 'url', ref: 'javascript:alert(1)' })).status).toBe(400);
 
-    const read = await c.get(`${PM}/lists/${listId}/ideas/${cardA}/intake`);
+    const read = await c.get<IntakeReadSet>(`${PM}/lists/${listId}/ideas/${cardA}/intake`);
     expect(read.body.intake.requester).toBe('dana@acme');
     expect(read.body.evidence).toHaveLength(1);
 
     expect((await c.del(`${PM}/lists/${listId}/ideas/${cardA}/evidence/${ev.body.evidenceId}`)).status).toBe(204);
-    expect((await c.get(`${PM}/lists/${listId}/ideas/${cardA}/intake`)).body.evidence).toHaveLength(0);
+    expect((await c.get<IntakeRead>(`${PM}/lists/${listId}/ideas/${cardA}/intake`)).body.evidence).toHaveLength(0);
   });
 
   it('merges a duplicate: overlays union, duplicate marked + moved to wont-do', async () => {
@@ -91,12 +107,12 @@ describe('idea intake + evidence (ADR 0232)', () => {
     expect(merged.status, JSON.stringify(merged.body)).toBe(200);
     expect((await c.post(`${PM}/lists/${listId}/ideas/${cardA}/merge`, { duplicateCardId: cardA })).status).toBe(400);
 
-    const canonical = await c.get(`${PM}/lists/${listId}/ideas/${cardA}/intake`);
+    const canonical = await c.get<IntakeReadSet>(`${PM}/lists/${listId}/ideas/${cardA}/intake`);
     expect(canonical.body.intake.requester).toBe('lee@acme'); // unioned from the dupe
     expect(canonical.body.evidence).toHaveLength(1);          // evidence moved over
-    const dupe = await c.get(`${PM}/lists/${listId}/ideas/${cardB}/intake`);
+    const dupe = await c.get<IntakeReadSet>(`${PM}/lists/${listId}/ideas/${cardB}/intake`);
     expect(dupe.body.intake.mergedInto).toBe(cardA);
-    const ideas: IdeaRow[] = (await c.get(`${PM}/lists/${listId}/ideas`)).body.ideas;
+    const ideas: IdeaRow[] = (await c.get<{ ideas: IdeaRow[] }>(`${PM}/lists/${listId}/ideas`)).body.ideas;
     expect(ideas.find((r) => r.card.id === cardB)?.card.columnId).toBe('wont-do');
   });
 
@@ -107,45 +123,45 @@ describe('idea intake + evidence (ADR 0232)', () => {
     const ghost = await c.post(`${PM}/lists/${listId}/ideas/not-a-real-card/merge`, { duplicateCardId: cardB });
     expect(ghost.status, JSON.stringify(ghost.body)).toBe(404);
     // The ghost canonical must have NO intake overlay (the write was refused).
-    expect((await c.get(`${PM}/lists/${listId}/ideas/not-a-real-card/intake`)).body.intake).toBeNull();
+    expect((await c.get<IntakeRead>(`${PM}/lists/${listId}/ideas/not-a-real-card/intake`)).body.intake).toBeNull();
     // A bogus DUPLICATE id is rejected the same way.
     expect((await c.post(`${PM}/lists/${listId}/ideas/${cardA}/merge`, { duplicateCardId: 'nope' })).status).toBe(404);
     // …and wrote NOTHING: the route's own move-null 404 would mask a bypassed duplicate
     // guard, so read the rows that bypass would write (cardA has no intake in setup()).
-    expect((await c.get(`${PM}/lists/${listId}/ideas/nope/intake`)).body.intake).toBeNull();
-    expect((await c.get(`${PM}/lists/${listId}/ideas/${cardA}/intake`)).body.intake).toBeNull();
+    expect((await c.get<IntakeRead>(`${PM}/lists/${listId}/ideas/nope/intake`)).body.intake).toBeNull();
+    expect((await c.get<IntakeRead>(`${PM}/lists/${listId}/ideas/${cardA}/intake`)).body.intake).toBeNull();
     // The real duplicate was never touched (still a live idea, not mergedInto).
-    expect((await c.get(`${PM}/lists/${listId}/ideas/${cardB}/intake`)).body.intake).toBeNull();
+    expect((await c.get<IntakeRead>(`${PM}/lists/${listId}/ideas/${cardB}/intake`)).body.intake).toBeNull();
   });
 });
 
 describe('promotion (ADR 0232 §5)', () => {
   it('promotes to a project (PM side): project created, intake stamped, card done', async () => {
     const { c, listId, cardA } = await setup();
-    const r = await c.post(`${PM}/lists/${listId}/ideas/${cardA}/promote-to-project`);
+    const r = await c.post<PromoteProjectRes>(`${PM}/lists/${listId}/ideas/${cardA}/promote-to-project`);
     expect(r.status, JSON.stringify(r.body)).toBe(201);
     expect(r.body.projectId).toBeTruthy();
-    const intake = await c.get(`${PM}/lists/${listId}/ideas/${cardA}/intake`);
+    const intake = await c.get<IntakeReadSet>(`${PM}/lists/${listId}/ideas/${cardA}/intake`);
     expect(intake.body.intake.promotedTo).toEqual({ kind: 'project', id: r.body.projectId });
-    const proj = await c.get(`/host/openwop-app/projects/${r.body.projectId}`);
+    const proj = await c.get<Project>(`/host/openwop-app/projects/${r.body.projectId}`);
     expect(proj.status).toBe(200);
     expect(proj.body.name).toBe('Expand to EU');
   });
 
   it('promotes to an initiative (strategy side): initiative + link + stamp + done lane', async () => {
     const { c, orgId, listId, cardA } = await setup();
-    const s = (await c.post(S, { orgId, title: 'Growth 2027', scope: 'org' })).body;
-    const r = await c.post(`${S}/${s.id}/initiatives/from-idea`, { listId, cardId: cardA });
+    const s = (await c.post<Strategy>(S, { orgId, title: 'Growth 2027', scope: 'org' })).body;
+    const r = await c.post<PromoteInitiativeRes>(`${S}/${s.id}/initiatives/from-idea`, { listId, cardId: cardA });
     expect(r.status, JSON.stringify(r.body)).toBe(201);
     expect(r.body.initiativeId).toBeTruthy();
     const initiatives: Array<{ title: string }> = r.body.strategy.initiatives;
     const links: LinkRow[] = r.body.strategy.links;
     expect(initiatives.map((i) => i.title)).toContain('Expand to EU');
     expect(links.some((l) => l.kind === 'priority-idea' && l.cardId === cardA)).toBe(true);
-    const intake = await c.get(`${PM}/lists/${listId}/ideas/${cardA}/intake`);
+    const intake = await c.get<IntakeReadPromoted>(`${PM}/lists/${listId}/ideas/${cardA}/intake`);
     expect(intake.body.intake.promotedTo.kind).toBe('initiative');
     expect(intake.body.intake.promotedTo.strategyId).toBe(s.id);
-    const ideas: IdeaRow[] = (await c.get(`${PM}/lists/${listId}/ideas`)).body.ideas;
+    const ideas: IdeaRow[] = (await c.get<{ ideas: IdeaRow[] }>(`${PM}/lists/${listId}/ideas`)).body.ideas;
     expect(ideas.find((x) => x.card.id === cardA)?.card.columnId).toBe('done');
   });
 });
@@ -196,17 +212,17 @@ describe('PMX-5 — reference lanes survive verbatim; free-text lanes stay scrub
   it('a Google-Docs-style URL (≥40-char id segment) round-trips byte-identical', async () => {
     const { c, listId, cardA } = await setup();
     const ref = `https://docs.google.com/document/d/${DOC_ID}/edit`;
-    const ev = await c.post(`${PM}/lists/${listId}/ideas/${cardA}/evidence`, { kind: 'url', ref });
+    const ev = await c.post<IdeaEvidence>(`${PM}/lists/${listId}/ideas/${cardA}/evidence`, { kind: 'url', ref });
     expect(ev.status, JSON.stringify(ev.body)).toBe(201);
     expect(ev.body.ref).toBe(ref);
-    const read = await c.get(`${PM}/lists/${listId}/ideas/${cardA}/intake`);
+    const read = await c.get<IntakeReadSet>(`${PM}/lists/${listId}/ideas/${cardA}/intake`);
     expect(read.body.evidence[0].ref).toBe(ref);
   });
 
   it('a document/kb evidence ref that is a long opaque id round-trips; a non-token ref is refused loudly', async () => {
     const { c, listId, cardA } = await setup();
     const docRef = `doc:${DOC_ID}`;
-    const ev = await c.post(`${PM}/lists/${listId}/ideas/${cardA}/evidence`, { kind: 'document', ref: docRef });
+    const ev = await c.post<IdeaEvidence>(`${PM}/lists/${listId}/ideas/${cardA}/evidence`, { kind: 'document', ref: docRef });
     expect(ev.status, JSON.stringify(ev.body)).toBe(201);
     expect(ev.body.ref).toBe(docRef);
     // An id-lane value that is not token-shaped is a 400, never a silent mangle.
@@ -216,7 +232,7 @@ describe('PMX-5 — reference lanes survive verbatim; free-text lanes stay scrub
   it('sourceSubmissionId (forms→intake provenance) round-trips through the intake patch', async () => {
     const { c, listId, cardA } = await setup();
     const sub = `sub:${DOC_ID}`;
-    const up = await c.patch(`${PM}/lists/${listId}/ideas/${cardA}/intake`, { sourceSubmissionId: sub });
+    const up = await c.patch<IdeaIntake>(`${PM}/lists/${listId}/ideas/${cardA}/intake`, { sourceSubmissionId: sub });
     expect(up.status, JSON.stringify(up.body)).toBe(200);
     expect(up.body.sourceSubmissionId).toBe(sub);
     expect((await c.patch(`${PM}/lists/${listId}/ideas/${cardA}/intake`, { sourceSubmissionId: 'not a token!' })).status).toBe(400);
@@ -225,7 +241,7 @@ describe('PMX-5 — reference lanes survive verbatim; free-text lanes stay scrub
   it('NEGATIVE CONTROL — free-text lanes (evidence label) still scrub a secret-shaped blob', async () => {
     const { c, listId, cardA } = await setup();
     const blob = 'A'.repeat(44); // secret-shaped: bare 40+-char run
-    const ev = await c.post(`${PM}/lists/${listId}/ideas/${cardA}/evidence`, { kind: 'url', ref: 'https://example.com/x', label: `key ${blob} end` });
+    const ev = await c.post<IdeaEvidence>(`${PM}/lists/${listId}/ideas/${cardA}/evidence`, { kind: 'url', ref: 'https://example.com/x', label: `key ${blob} end` });
     expect(ev.status).toBe(201);
     expect(ev.body.label).toContain('[REDACTED:secret-shaped]');
     expect(ev.body.label).not.toContain(blob);
@@ -240,11 +256,11 @@ describe('PMX-5 — reference lanes survive verbatim; free-text lanes stay scrub
 describe('PMX-2 — promote reports its move + the double-promote window leaves no orphan project', () => {
   it('a promote lands the card in the resolved completion lane and says so', async () => {
     const { c, listId, cardA } = await setup();
-    const res = await c.post(`${PM}/lists/${listId}/ideas/${cardA}/promote-to-project`);
+    const res = await c.post<PromoteProjectRes>(`${PM}/lists/${listId}/ideas/${cardA}/promote-to-project`);
     expect(res.status, JSON.stringify(res.body)).toBe(201);
     expect(res.body.moved).toBe(true);
     expect(res.body.movedToColumnId).toBe('done');
-    const ideas: IdeaRow[] = (await c.get(`${PM}/lists/${listId}/ideas`)).body.ideas;
+    const ideas: IdeaRow[] = (await c.get<{ ideas: IdeaRow[] }>(`${PM}/lists/${listId}/ideas`)).body.ideas;
     const idea = ideas.find((r) => r.card.id === cardA);
     expect(idea?.status.columnId).toBe('done');
     expect(idea?.status.terminal).toBe(true);
@@ -283,34 +299,34 @@ describe('F1/F2 — a lost promote stamp AFTER minting compensates the target (d
 
   it('PM route: the freshly-minted PROJECT is deleted, the 409 surfaces, the idea stays unstamped', async () => {
     const { c, orgId, listId, cardA } = await setup();
-    const before = (await c.get(`/host/openwop-app/projects?orgId=${encodeURIComponent(orgId)}`)).body.projects.length;
+    const before = (await c.get<{ projects: unknown[] }>(`/host/openwop-app/projects?orgId=${encodeURIComponent(orgId)}`)).body.projects.length;
     const { restore } = await failPromoteStamp();
     try {
-      const r = await c.post(`${PM}/lists/${listId}/ideas/${cardA}/promote-to-project`);
+      const r = await c.post<HostErrorEnvelope>(`${PM}/lists/${listId}/ideas/${cardA}/promote-to-project`);
       expect(r.status, JSON.stringify(r.body)).toBe(409);
     } finally { restore(); }
-    const after = (await c.get(`/host/openwop-app/projects?orgId=${encodeURIComponent(orgId)}`)).body.projects.length;
+    const after = (await c.get<{ projects: unknown[] }>(`/host/openwop-app/projects?orgId=${encodeURIComponent(orgId)}`)).body.projects.length;
     expect(after - before, 'the minted project must be compensated away').toBe(0);
-    expect((await c.get(`${PM}/lists/${listId}/ideas/${cardA}/intake`)).body.intake?.promotedTo).toBeUndefined();
+    expect((await c.get<IntakeRead>(`${PM}/lists/${listId}/ideas/${cardA}/intake`)).body.intake?.promotedTo).toBeUndefined();
     // Recovery: with the fault gone the same promote succeeds.
     expect((await c.post(`${PM}/lists/${listId}/ideas/${cardA}/promote-to-project`)).status).toBe(201);
   });
 
   it('STRATEGY route (the F2 sibling): the initiative AND the link are compensated, the cap slot is returned', async () => {
     const { c, orgId, listId, cardA } = await setup();
-    const s = (await c.post(S, { orgId, title: 'Growth 2027', scope: 'org' })).body;
+    const s = (await c.post<Strategy>(S, { orgId, title: 'Growth 2027', scope: 'org' })).body;
     const { restore } = await failPromoteStamp();
     try {
       const r = await c.post(`${S}/${s.id}/initiatives/from-idea`, { listId, cardId: cardA });
       expect(r.status, JSON.stringify(r.body)).toBe(409);
     } finally { restore(); }
-    const after = (await c.get(`${S}/${s.id}`)).body;
+    const after = (await c.get<Strategy>(`${S}/${s.id}`)).body;
     expect(after.initiatives, 'the minted initiative must be compensated away').toHaveLength(0);
     const afterLinks: LinkRow[] = after.links;
     expect(afterLinks.some((l) => l.kind === 'priority-idea' && l.cardId === cardA), 'the link must be compensated away').toBe(false);
-    expect((await c.get(`${PM}/lists/${listId}/ideas/${cardA}/intake`)).body.intake?.promotedTo).toBeUndefined();
+    expect((await c.get<IntakeRead>(`${PM}/lists/${listId}/ideas/${cardA}/intake`)).body.intake?.promotedTo).toBeUndefined();
     // Recovery: the cap slot came back — the same promote now succeeds and reports its move.
-    const ok = await c.post(`${S}/${s.id}/initiatives/from-idea`, { listId, cardId: cardA });
+    const ok = await c.post<PromoteInitiativeRes>(`${S}/${s.id}/initiatives/from-idea`, { listId, cardId: cardA });
     expect(ok.status, JSON.stringify(ok.body)).toBe(201);
     expect(ok.body.moved).toBe(true);
     expect(ok.body.movedToColumnId).toBe('done');

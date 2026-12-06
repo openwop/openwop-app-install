@@ -1,0 +1,21 @@
+{
+  "_comment": "ADR 1201 — recovery targets per tier, for scripts/restore-drill.sh. A test-pinned COPY of RECOVERY_TIER_TARGETS in backend/typescript/src/host/recoveryTier.ts (the source). Change both together; adr1201-recovery-tier.test.ts fails when they differ. The evaluation tier has no targets.",
+  "tiers": ["evaluation", "small-team", "production"],
+  "targets": {
+    "production": {
+      "rpoSeconds": 300, "rtoMinutes": 60, "failoverMinutes": null, "drillRestoreBudgetMinutes": 30,
+      "newestBackupMaxAgeHours": 25, "backupRetentionDays": 30, "pitrLogRetentionDays": 7,
+      "ha": true, "pitr": true, "deletionProtection": true
+    },
+    "small-team": {
+      "rpoSeconds": 86400, "rtoMinutes": 240, "failoverMinutes": null, "drillRestoreBudgetMinutes": 120,
+      "newestBackupMaxAgeHours": 25, "backupRetentionDays": 7, "pitrLogRetentionDays": null,
+      "ha": false, "pitr": false, "deletionProtection": true
+    },
+    "small-team+pitr": {
+      "rpoSeconds": 300, "rtoMinutes": 240, "failoverMinutes": null, "drillRestoreBudgetMinutes": 120,
+      "newestBackupMaxAgeHours": 25, "backupRetentionDays": 7, "pitrLogRetentionDays": 7,
+      "ha": false, "pitr": true, "deletionProtection": true
+    }
+  }
+}

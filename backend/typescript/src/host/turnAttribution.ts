@@ -21,6 +21,7 @@
  * @see docs/adr/0986-evals-attributed-leaderboard-and-bound-arena.md
  */
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { registerKvAgeOut } from './kvAgeOut.js';
 import { mockProviderEnabled } from '../aiProviders/aiProvidersHost.js';
 import { conversationMessageId } from './conversationMessageId.js';
@@ -48,6 +49,9 @@ export interface TurnAttribution extends ServedModel {
 export const TURN_ATTRIBUTION_TTL_DAYS = 180;
 
 const rows = new DurableCollection<TurnAttribution>('chat:turn-model', (r) => `${r.tenantId}:${r.messageId}`);
+declareCollection('chat:turn-model', { // ADR 1169 P2
+  owner: 'host', description: 'Which provider and model answered one chat agent turn, with the run and chat session ids', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 180 },
+});
 registerKvAgeOut({ id: 'chat:turn-model', prefix: 'hostext:chat:turn-model:', ttlDays: TURN_ATTRIBUTION_TTL_DAYS, timestampField: 'at' });
 
 /** Record what answered one agent turn. Best-effort: a failure is logged and

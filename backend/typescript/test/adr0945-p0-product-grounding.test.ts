@@ -169,7 +169,7 @@ describe('the node surface stamps grounding from the HOST record (D4)', () => {
   };
 
   it('adapter-minted bytes get run + node, even when the node passes no lineage; a forged grounding is ignored', async () => {
-    const stored = await storeMediaAsset(TENANT, { contentBase64: PHOTO_PNG, contentType: 'image/png', aiOrigin: { provider: 'replicate', model: 'flux', op: 'text-to-video', runId: 'run-a', nodeId: 'n-reel', promptHash: 'b'.repeat(64) } });
+    const stored = await storeMediaAsset(TENANT, { owner: { orgId: TENANT }, contentBase64: PHOTO_PNG, contentType: 'image/png', aiOrigin: { provider: 'replicate', model: 'flux', op: 'text-to-video', runId: 'run-a', nodeId: 'n-reel', promptHash: 'b'.repeat(64) } });
     const out = await surface('run-a').createAssetFromServeUrl!({ orgId: ORG, url: stored.url, lineage: { grounding: { mode: 'composite', productId: 'prod:lie' } } });
     const row = await getAsset(TENANT, ORG, assetIdOf(out));
     expect(row?.lineage?.grounding).toEqual({ mode: 'none', sources: [], promptHash: 'b'.repeat(64), provider: 'replicate', model: 'flux', op: 'text-to-video', runId: 'run-a', nodeId: 'n-reel' });
@@ -177,7 +177,7 @@ describe('the node surface stamps grounding from the HOST record (D4)', () => {
   });
 
   it('plain bytes with no AI claim get no grounding (an export is not a generation)', async () => {
-    const stored = await storeMediaAsset(TENANT, { contentBase64: MOCK_PNG, contentType: 'image/png' });
+    const stored = await storeMediaAsset(TENANT, { owner: { orgId: TENANT }, contentBase64: MOCK_PNG, contentType: 'image/png' });
     const out = await surface('run-b').createAssetFromServeUrl!({ orgId: ORG, url: stored.url });
     expect((await getAsset(TENANT, ORG, assetIdOf(out)))?.lineage?.grounding).toBeUndefined();
   });
@@ -186,7 +186,7 @@ describe('the node surface stamps grounding from the HOST record (D4)', () => {
 describe('media lookups (D1)', () => {
   const TENANT = `org:g945-media-${uniq()}`;
   async function asset(orgId: string, b64: string, marketing?: unknown) {
-    const stored = await mediaStorage.put(TENANT, { contentBase64: b64, contentType: 'image/png' });
+    const stored = await mediaStorage.put(TENANT, { owner: { orgId: TENANT }, contentBase64: b64, contentType: 'image/png' });
     return createAsset({ tenantId: TENANT, orgId, name: 'x.png', contentType: 'image/png', sizeBytes: stored.sizeBytes, storageRef: stored.storageRef, serveToken: stored.serveToken, uploadedBy: 'u', contentHash: sha(b64), ...(marketing ? { marketing } : {}) });
   }
 
@@ -243,7 +243,7 @@ describe('existing media mutations preserve concurrent provenance', () => {
   const ORG = 'org-cas';
   const grounding: MediaGrounding = { mode: 'none', sources: [], provider: 'mock', model: 'm', op: 'generate', fidelity: { verdictId: 'v1', outcome: 'pass', rulesetVersion: 'r1' } };
   async function asset(collectionId?: string, lineage?: unknown): Promise<MediaAsset> {
-    const stored = await mediaStorage.put(TENANT, { contentBase64: PHOTO_PNG, contentType: 'image/png' });
+    const stored = await mediaStorage.put(TENANT, { owner: { orgId: TENANT }, contentBase64: PHOTO_PNG, contentType: 'image/png' });
     return createAsset({ tenantId: TENANT, orgId: ORG, name: 'before.png', contentType: 'image/png',
       sizeBytes: stored.sizeBytes, storageRef: stored.storageRef, serveToken: stored.serveToken, uploadedBy: 'u', lineage, ...(collectionId ? { collectionId } : {}) });
   }

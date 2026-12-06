@@ -23,7 +23,7 @@ const get = async (url: string): Promise<{ status: number; cache: string | null;
   const res = await fetch(`${BASE}${url}`);
   return { status: res.status, cache: res.headers.get('cache-control'), body: await res.text() };
 };
-const image = async (): Promise<string> => (await storeMediaAsset(T, { contentBase64: PNG, contentType: 'image/png' })).token;
+const image = async (): Promise<string> => (await storeMediaAsset(T, { owner: { orgId: T }, contentBase64: PNG, contentType: 'image/png' })).token;
 
 beforeAll(async () => {
   process.env.OPENWOP_STORAGE_DSN = 'memory://';

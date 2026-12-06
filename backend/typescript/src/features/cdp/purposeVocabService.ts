@@ -25,6 +25,7 @@
  */
 
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 
 /**
@@ -63,6 +64,9 @@ const store = new DurableCollection<TenantPurposeVocab>(
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('cdp:purpose-vocab', { // ADR 1169 P2
+  owner: 'cdp', description: 'The consent purpose vocabulary delta of a tenant: added codes, disabled seed codes and the strict flag', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per tenant, overwritten in place' },
+});
 
 /** A purpose code is an opaque, trimmed, non-empty string. Case is preserved
  *  (the wire treats purposes as opaque — we do NOT case-fold). */

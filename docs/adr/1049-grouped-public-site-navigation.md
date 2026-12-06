@@ -213,3 +213,7 @@ The grouped menu can also render in the site-tier product header, behind
 `VITE_BRAND_SITE_PUBLIC_MENU` (default off). It shows in grouped mode only, without
 its utilities row. Decision and reasoning: ADR 0641, the extension note of
 2026-11-24.
+
+> **Superseded 2026-12-03 by ADR 1213 D1:** both shells render one header, so the
+> grouped menu (with its utilities row) shows on every site-tier page. The key above
+> is retired and has no effect.

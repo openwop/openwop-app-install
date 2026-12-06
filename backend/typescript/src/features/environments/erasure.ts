@@ -45,9 +45,11 @@
 
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { registerRetentionPurger, purgeRowsByAge } from '../../host/retentionPurger.js';
 import { createLogger } from '../../observability/logger.js';
-import type { ConfigSnapshotRecord, EnvironmentRecord } from './environmentsService.js';
+import { listPromotions, type ConfigSnapshotRecord, type EnvironmentRecord } from './environmentsService.js';
+import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 
 const log = createLogger('features.environments.erasure');
 
@@ -61,9 +63,11 @@ const environments = new DurableCollection<EnvironmentRecord>('env:environment',
 export async function eraseEnvironmentsSubject(tenantId: string, subjectKey: string): Promise<void> {
   if (!subjectKey) return;
   let touched = 0;
+  // CAT-9 — every key form (`alice` and `user:alice`), not only the exact key.
+  const { forms } = subjectKeyForms(subjectKey);
 
   for (const snap of await snapshots.list()) {
-    if (snap.tenantId !== tenantId || snap.createdBy !== subjectKey) continue;
+    if (snap.tenantId !== tenantId || !forms.has(snap.createdBy)) continue;
     await snapshots.put({ ...snap, createdBy: ERASED_SUBJECT });
     touched += 1;
   }
@@ -73,8 +77,38 @@ export async function eraseEnvironmentsSubject(tenantId: string, subjectKey: str
   log.info('environments_subject_erased', { tenantId, rows: touched, promotionLedger: 'preserved' });
 }
 
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseEnvironmentsSubject`, matched
+ * the SAME way (this tenant's snapshots, `createdBy` equal to the key):
+ *  - `configSnapshotsCreated`: each config snapshot the person captured, by id,
+ *    hash, source environment and time; not the config domains themselves
+ *    (tenant configuration, which the eraser keeps).
+ *  - `configPromotionsMade` (ADR 1169/1170 CAT-9): each promotion or rollback the
+ *    person made: environments, snapshot hash, disposition and time. The eraser
+ *    KEEPS these rows (the production-change audit ledger the module docstring
+ *    preserves), which is exactly why the person must be able to see them: a
+ *    right of access does not lapse because the data is retained.
+ * Read only.
+ */
+export async function exportEnvironmentsSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const promotionsMade = (await listPromotions(tenantId))
+    .filter((p) => p.tenantId === tenantId && forms.has(p.actor))
+    .map((p) => ({ promotionId: p.promotionId, fromEnv: p.fromEnv, toEnv: p.toEnv, snapshotHash: p.snapshotHash, actor: p.actor, status: p.status ?? 'applied', createdAt: p.createdAt }));
+  const out = (await snapshots.listForTenantIndexed(tenantId))
+    .filter((snap) => snap.tenantId === tenantId && forms.has(snap.createdBy))
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.snapshotId.localeCompare(b.snapshotId))
+    .map((snap) => ({ snapshotId: snap.snapshotId, hash: snap.hash, sourceEnv: snap.sourceEnv, domains: Object.keys(snap.domains).sort(), createdBy: snap.createdBy, createdAt: snap.createdAt }));
+  return {
+    ...(out.length ? { configSnapshotsCreated: out } : {}),
+    ...(promotionsMade.length ? { configPromotionsMade: promotionsMade } : {}),
+  };
+}
+
 export function registerEnvironmentsErasure(): void {
   registerSubjectEraser(eraseEnvironmentsSubject);
+  registerSubjectExporter(exportEnvironmentsSubject, { mirrors: ['eraseEnvironmentsSubject'] }); // ADR 1170 P2
 
   // R3 (the R2 known-open, closed on the documents precedent #3248) — age-based
   // retention now REACHES config-snapshot history. The AGE stays the operator's:

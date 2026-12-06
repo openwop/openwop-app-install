@@ -13,6 +13,7 @@
  * @see docs/adr/0073-embeddable-conversation-view.md
  */
 
+import type { UploadOwner } from '../client/mediaClient.js';
 import { lazy, Suspense, useCallback, useEffect, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { MessageFeed } from './MessageFeed.js';
@@ -32,7 +33,7 @@ import { MessageFeed } from './MessageFeed.js';
 // that falsified it.
 const BoardDisclaimerNotice = lazy(() => import('./conversations/BoardDisclaimerNotice.js').then((m) => ({ default: m.BoardDisclaimerNotice })));
 import { WelcomeCard } from './WelcomeCard.js';
-import { ChatInput } from './ChatInput.js';
+import { ChatInput, type ComposerFileLane } from './ChatInput.js';
 import { SignInRequiredNotice } from './SignInRequiredNotice.js';
 import { Notice } from '../ui/Notice.js';
 import { NeedsYouTray } from './NeedsYouTray.js';
@@ -195,6 +196,8 @@ export interface ConversationViewProps {
   onOpenArtifact?: (a: { artifactId: string }) => void;
   /** ADR 0768 P6 — a narrow host (the Pocket): compact composer. */
   composerCompact?: boolean;
+  /** ADR 1211 D5.2 — the conversation's org/project for uploaded attachments. */
+  uploadOwner?: UploadOwner | undefined;
   /** ADR 1099 P4 — the conversation belongs to an OUTSIDER lane (a collaborator
    *  talking to a firm's project agent on their grant), not to the viewer's own
    *  workspace. Everything that would reach the viewer's own workspace is off:
@@ -202,6 +205,9 @@ export interface ConversationViewProps {
    *  attachments, no sign-in / own-key notice, no needs-you tray. Plain text in,
    *  the lane's replies out. */
   outsider?: boolean;
+  /** ADR 1197 P4 — with `outsider`, the lane's own attach control: files go to the
+   *  lane's store (the lane's limits), never to the model or the member media store. */
+  outsiderFiles?: ComposerFileLane;
 }
 
 /** Does the newest failed turn already carry this exact error text? */
@@ -224,7 +230,7 @@ export function ConversationView(props: ConversationViewProps): JSX.Element {
     hasOlderMessages, isLoadingEarlier, onLoadEarlier, isHydrating = false, progress, footerSlot,
     renderEmptyState, composerModifiers, voiceAgentId, voiceConversationId, voiceBoardActive, onVoiceSpeakingAgent, draftKey, commentsContext, onLiveTranscript, onReloadConversation,
     composerPlaceholder, composerReadOnlyReason, mentionEntries, authorDirectory, viewerSubjectRef, messageActions,
-    unreadFromIndex, onSummarize, summarizeBusy, boardId, onOpenArtifact, composerCompact = false, outsider = false,
+    unreadFromIndex, onSummarize, summarizeBusy, boardId, onOpenArtifact, composerCompact = false, outsider = false, uploadOwner, outsiderFiles,
   } = props;
   const [composerSeed, setComposerSeed] = useState<{ text: string; nonce: number } | undefined>(undefined);
   const fillComposer = useCallback((text: string) => {
@@ -369,7 +375,9 @@ export function ConversationView(props: ConversationViewProps): JSX.Element {
           // explains the lock and links to the bundles).
           boardSigil={!outsider && boardsAccess.enabled && !boardsAccess.locked}
           plainText={outsider}
+          {...(outsider && outsiderFiles ? { fileLane: outsiderFiles } : {})}
           compact={composerCompact}
+          uploadOwner={uploadOwner}
           {...(leadingControls ? { leadingControls } : {})}
           {...(voiceAccess.enabled && liveVoice ? { liveVoice } : {})}
         />

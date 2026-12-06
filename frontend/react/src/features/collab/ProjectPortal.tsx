@@ -25,7 +25,9 @@ import { featurePortalSections } from '../featureExtensions.js';
 import type { FeaturePortalSection } from '../registry.js';
 import {
   clearPortalTurns, CollabError, listPortalSections, listPortalTurns, readPortalSection, sendPortalTurn, type PortalTurn,
+  PORTAL_ATTACH_ACCEPT, PORTAL_ATTACH_MAX_BYTES, PORTAL_ATTACH_MAX_PER_TURN, portalAttachType, uploadPortalAttachment,
 } from './collabClient.js';
+import type { ComposerFileLane } from '../../chat/ChatInput.js';
 
 type TFn = ReturnType<typeof useTranslation>['t'];
 
@@ -134,6 +136,21 @@ const toMessage = (m: PortalTurn, i: number): ChatMessage => ({
   createdAt: m.at,
 });
 
+/** ADR 1197 P4 — a refused file, by the server's typed reason. */
+function attachError(e: unknown, name: string, t: TFn): string {
+  const reason = e instanceof CollabError ? e.reason : undefined;
+  switch (reason) {
+    case 'attachment_type': return t('portalAttachType', { name });
+    case 'attachment_too_large': return t('portalAttachTooLarge', { name, mb: PORTAL_ATTACH_MAX_BYTES / (1024 * 1024) });
+    case 'attachments_per_grant_day': return t('portalAttachDaily');
+    case 'attachment_quota': return t('portalAttachQuota');
+    case 'scanner_required': return t('portalAttachNoScanner');
+    case 'scan_infected': return t('portalAttachInfected', { name });
+    case 'scan_unavailable': return t('portalAttachScanDown');
+    default: return e instanceof CollabError && e.status === 404 ? t('portalChatGone') : t('portalAttachFailed', { name });
+  }
+}
+
 function turnError(e: unknown, t: TFn): string {
   if (e instanceof CollabError && e.status === 429) return t('portalChatLimit');
   if (e instanceof CollabError && e.status === 503) return t('portalChatUnavailable');
@@ -143,7 +160,12 @@ function turnError(e: unknown, t: TFn): string {
 }
 
 /** The conversation with the project agent. `onAnswered` runs after each answered turn. */
-export function PortalChat({ grantId, onAnswered }: { grantId: string; onAnswered: () => void }): JSX.Element {
+/** A file the server refused; its message is already the person's sentence. */
+class AttachRefused extends Error {}
+
+/** The conversation with the project agent. `onAnswered` runs after each answered turn.
+ *  `chatFiles` (ADR 1197 P4) offers the attach control; absent on an older server. */
+export function PortalChat({ grantId, onAnswered, chatFiles = false }: { grantId: string; onAnswered: () => void; chatFiles?: boolean }): JSX.Element {
   const { t } = useTranslation('collab');
   const [messages, setMessages] = useState<ChatMessage[] | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
@@ -157,14 +179,26 @@ export function PortalChat({ grantId, onAnswered }: { grantId: string; onAnswere
   }, [grantId]);
   useEffect(load, [load]);
 
-  const send = useCallback((text: string): void => {
+  const send = useCallback((text: string, files: readonly File[] = []): void => {
     const message = text.trim();
-    if (!message || sending) return;
+    if ((!message && files.length === 0) || sending) return;
     setError(null);
     setSending(true);
     const n = ++seq.current;
-    setMessages((prev) => [...(prev ?? []), { id: `portal-out-${n}`, role: 'user', content: message, createdAt: new Date().toISOString() }]);
-    void sendPortalTurn(grantId, message)
+    const shown = files.length > 0 ? `${message}${message ? '\n\n' : ''}${t('portalAttachSent', { names: files.map((f) => f.name).join(', ') })}` : message;
+    setMessages((prev) => [...(prev ?? []), { id: `portal-out-${n}`, role: 'user', content: shown, createdAt: new Date().toISOString() }]);
+    // Each file is stored first, one at a time; the turn then names them. A file
+    // the server refuses stops the send with its reason, and nothing is asked.
+    const upload = async (): Promise<string[]> => {
+      const ids: string[] = [];
+      for (const f of files) {
+        try { ids.push((await uploadPortalAttachment(grantId, f)).attachmentId); }
+        catch (e) { throw new AttachRefused(attachError(e, f.name, t)); }
+      }
+      return ids;
+    };
+    void upload()
+      .then((ids) => (ids.length > 0 ? sendPortalTurn(grantId, message, ids) : sendPortalTurn(grantId, message)))
       .then((reply) => {
         setMessages((prev) => [...(prev ?? []), { id: `portal-in-${n}`, role: 'assistant', content: reply, createdAt: new Date().toISOString() }]);
         onAnswered();
@@ -172,10 +206,24 @@ export function PortalChat({ grantId, onAnswered }: { grantId: string; onAnswere
       .catch((e: unknown) => {
         // The host remembers only answered exchanges, so the unanswered line goes.
         setMessages((prev) => (prev ?? []).filter((m) => m.id !== `portal-out-${n}`));
-        setError(turnError(e, t));
+        setError(e instanceof AttachRefused ? e.message : turnError(e, t));
       })
       .finally(() => setSending(false));
   }, [grantId, onAnswered, sending, t]);
+
+  const mb = PORTAL_ATTACH_MAX_BYTES / (1024 * 1024);
+  const fileLane = useMemo<ComposerFileLane>(() => ({
+    accept: PORTAL_ATTACH_ACCEPT,
+    hint: t('portalAttachHint', { count: PORTAL_ATTACH_MAX_PER_TURN, mb }),
+    refuse: (file, picked) => {
+      if (picked >= PORTAL_ATTACH_MAX_PER_TURN) return t('portalAttachTooMany', { count: PORTAL_ATTACH_MAX_PER_TURN });
+      if (!portalAttachType(file)) return t('portalAttachType', { name: file.name });
+      if (file.size > PORTAL_ATTACH_MAX_BYTES) return t('portalAttachTooLarge', { name: file.name, mb });
+      if (file.size === 0) return t('portalAttachEmpty', { name: file.name });
+      return null;
+    },
+    onSend: (text, files) => send(text, files),
+  }), [mb, send, t]);
 
   const startOver = async (): Promise<void> => {
     const ok = await confirm({ title: t('portalChatClearTitle'), body: t('portalChatClearBody'), confirmLabel: t('portalChatClear'), danger: true });
@@ -216,6 +264,7 @@ export function PortalChat({ grantId, onAnswered }: { grantId: string; onAnswere
             isLoadingEarlier={false}
             onLoadEarlier={() => { /* the host keeps the last 40 lines, all loaded */ }}
             composerPlaceholder={t('portalChatPlaceholder')}
+            {...(chatFiles ? { outsiderFiles: fileLane } : {})}
           />
         </div>
       ) : null}

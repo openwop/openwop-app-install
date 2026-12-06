@@ -62,6 +62,48 @@ describe('the OAuth client admin read carries the server’s own redirect URIs',
     expect(r.body.redirectUris[google.id]).toBe(`https://casavoga.example${unversioned ? '' : '/v1'}/host/openwop-app/connections/${google.id}/callback`);
   });
 
+  // ADR 1194 O0 — the NEXT (unversioned) URI, so the operator registers it
+  // beside the current one before the flag flips. Built by the same builder with
+  // the unversioned variant forced, never in the route. Sabotage: build it in the
+  // route (e.g. `${origin}/host/openwop-app/connections/${p.id}/callback`, the
+  // casavoga guess) and both assertions below go red.
+  it('flag off: nextRedirectUris is exactly redirectUri(…, "unversioned") for every provider (ADR 1194 O0)', async () => {
+    await asSuperadmin();
+    vi.stubEnv('OPENWOP_OAUTH_CALLBACK_BASE_URL', 'https://casavoga.example');
+    vi.stubEnv('OPENWOP_OAUTH_REDIRECT_UNVERSIONED', '');
+    const r = await get<{ redirectUris: Record<string, string>; nextRedirectUris?: Record<string, string> }>('/host/openwop-app/connections-oauth-clients');
+    expect(r.status).toBe(200);
+    expect(r.body.nextRedirectUris).toBeDefined();
+    for (const p of listProviders()) {
+      expect(r.body.nextRedirectUris![p.id], p.id).toBe(redirectUri(p.id, 'http://unused', 'unversioned'));
+      expect(r.body.nextRedirectUris![p.id], p.id).not.toBe(r.body.redirectUris[p.id]);
+    }
+    expect(r.body.nextRedirectUris!.gmail).toBe('https://casavoga.example/host/openwop-app/connections/gmail/callback');
+    expect(r.body.redirectUris.gmail).toBe('https://casavoga.example/v1/host/openwop-app/connections/gmail/callback');
+  });
+
+  // When the host already sends the unversioned URI, current IS next: the field
+  // is omitted (the panel then shows one URI). Sabotage: drop the `showNext`
+  // guard and this goes red.
+  it('flag on: nextRedirectUris is omitted and redirectUris is already the unversioned URI (ADR 1194 O0)', async () => {
+    await asSuperadmin();
+    vi.stubEnv('OPENWOP_OAUTH_CALLBACK_BASE_URL', 'https://casavoga.example');
+    vi.stubEnv('OPENWOP_OAUTH_REDIRECT_UNVERSIONED', 'true');
+    const r = await get<Record<string, unknown> & { redirectUris: Record<string, string> }>('/host/openwop-app/connections-oauth-clients');
+    expect(r.status).toBe(200);
+    expect('nextRedirectUris' in r.body).toBe(false);
+    for (const p of listProviders()) expect(r.body.redirectUris[p.id], p.id).toBe(redirectUri(p.id, 'http://unused', 'unversioned'));
+  });
+
+  it('the variant is a parameter: an explicit variant ignores the env (ADR 1194 O0)', () => {
+    vi.stubEnv('OPENWOP_OAUTH_CALLBACK_BASE_URL', 'https://casavoga.example');
+    vi.stubEnv('OPENWOP_OAUTH_REDIRECT_UNVERSIONED', '');
+    expect(redirectUri('gmail', 'http://unused', 'unversioned')).toBe('https://casavoga.example/host/openwop-app/connections/gmail/callback');
+    vi.stubEnv('OPENWOP_OAUTH_REDIRECT_UNVERSIONED', 'true');
+    expect(redirectUri('gmail', 'http://unused', 'versioned')).toBe('https://casavoga.example/v1/host/openwop-app/connections/gmail/callback');
+    expect(redirectUri('gmail', 'http://unused')).toBe('https://casavoga.example/host/openwop-app/connections/gmail/callback');
+  });
+
   it('is superadmin-only', async () => {
     vi.stubEnv('OPENWOP_SUPERADMIN_TENANTS', '');
     expect((await get('/host/openwop-app/connections-oauth-clients')).status).toBe(403);

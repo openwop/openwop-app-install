@@ -21,7 +21,7 @@ import { hasBotMention, registerRelayConversationalIngress, type RelayConversati
 import { admitConnectionMessage, admitRelayMessage, ingestConnectionMessage, ingestRelayMessage, makeSettledObserver } from './ingress.js';
 import { registerChannelReplyTransports } from './transports.js';
 import { registerChannelIngressRoutes, CHANNEL_INGRESS_TOGGLE } from './routes.js';
-import { isChannelConversation, laneKeyOf, purgeLane } from './stores.js';
+import { isChannelConversation, laneKeyOf, purgeLane, registerChannelConversationCascade } from './stores.js';
 import { registerChannelConversationCheck } from '../../host/channelConversationGuard.js';
 import { registerChannelIngressErasure } from './erasure.js';
 import { isRelayGroup } from '../../messaging/groupDetection.js';
@@ -74,6 +74,8 @@ export const channelIngressFeature: BackendFeature = {
     onConnectionRevoked('channel-ingress', async ({ tenantId, connectionId }) => {
       await purgeLane(tenantId, laneKeyOf({ kind: 'connection', connectionId, provider: '' }));
     });
+    // ADR 1169 RI-9 — a deleted conversation takes its thread mapping with it.
+    registerChannelConversationCascade();
     // ADR 1042 D8 — subject erasure for the owner AND the external person.
     registerChannelIngressErasure();
     registerChannelIngressRoutes(deps);

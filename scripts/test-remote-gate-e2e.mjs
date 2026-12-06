@@ -32,12 +32,12 @@ function git(cwd, ...args) {
 function stubs(dir) {
   const bin = privateDir(dir, 'bin');
   writeFileSync(join(bin, 'npm'), '#!/bin/sh\n[ "$1" = --version ] && { echo 10.9.8; exit 0; }\nexit 0\n');
-  // `npx -y hyvemind@0.2.0 gate`: evidence + ledger row inside the gate interval.
+  // `npx -y hyvemind@0.5.0 gate`: evidence + ledger row inside the gate interval.
   writeFileSync(join(bin, 'npx'), `#!${process.execPath}
 const { execFileSync } = require('node:child_process');
 const { appendFileSync, mkdirSync, writeFileSync } = require('node:fs');
 const sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-if (!process.argv.includes('hyvemind@0.2.0')) process.exit(0); // e.g. playwright install
+if (!process.argv.includes('hyvemind@0.5.0')) process.exit(0); // e.g. playwright install
 const mode = process.env.STUB_GATE || 'green';
 if (mode === 'slow') sleep(60000);
 const startedAt = new Date(); const g = a => execFileSync('/usr/bin/git', a, { encoding: 'utf8' }).trim();
@@ -48,7 +48,7 @@ appendFileSync('.openwop-ci-e2e-ledger', rowAt.toISOString().replace('.000Z', 'Z
 sleep(50); const finishedAt = new Date(); const pass = mode !== 'red';
 mkdirSync('.hyve/evidence', { recursive: true });
 writeFileSync('.hyve/evidence/gate-' + startedAt.toISOString().replace(/[:.]/g, '-') + '.json', JSON.stringify({
-  tool: 'hyvemind', version: '0.2.0', head: mode === 'wrong-head' ? '0'.repeat(40) : head,
+  tool: 'hyvemind', version: '0.5.0', head: mode === 'wrong-head' ? '0'.repeat(40) : head,
   treeBefore: tree, treeAfter: tree, partial: false, verdict: pass ? 'green' : 'red',
   startedAt: startedAt.toISOString(), finishedAt: finishedAt.toISOString(),
   gates: [{ run: 'npm run ci', exitCode: pass ? 0 : 3, pass, durationMs: finishedAt - startedAt }] }));

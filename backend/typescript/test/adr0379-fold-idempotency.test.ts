@@ -99,13 +99,19 @@ describe('ADR 0379 P4 — double-fold idempotency (new-scheme)', () => {
     expect((await storage.listUserAgents('u-t')).filter((a) => a.agentId === 'user.iris-chen')).toHaveLength(1);
   });
 
-  it('without the dedup the fold REFUSES on the composite PK, atomically (why the dedup must run first)', async () => {
+  // CORRECTED (ADR 1175): this case used to pin that a fold WITHOUT the dedup
+  // REFUSES on the composite PK and rolls back. That refusal is what stranded a
+  // person's anonymous work on every sign-in whenever any keyed row collided, so
+  // ADR 1175 makes the fold resolve the collision itself: the account's row wins
+  // and the drop is counted. The persona dedup still has to run first, for the
+  // ROSTER rows in the host-ext KV that the SQL fold does not reconcile; this case
+  // now pins the safety net, not the refusal.
+  it('without the dedup the fold still completes on the composite PK: the account copy wins, counted (ADR 1175)', async () => {
     await storage.insertUserAgent(AGENT('u-t', 'iris', 'Iris'));
     await storage.insertUserAgent(AGENT('anon:s3', 'iris', 'Iris'));
-    // No dedup — the blanket tenant UPDATE hits (u-t, user.iris) already existing.
-    await expect(storage.reassignTenant('anon:s3', 'u-t')).rejects.toThrow(/UNIQUE|PRIMARY KEY/);
-    // One transaction: nothing moved, nothing duplicated.
-    expect(await storage.listUserAgents('anon:s3')).toHaveLength(1);
+    const res = await storage.reassignTenant('anon:s3', 'u-t');
+    expect(res.foldCollisions?.user_agents).toBe(1);
+    expect(await storage.listUserAgents('anon:s3')).toHaveLength(0);
     expect((await storage.listUserAgents('u-t')).filter((a) => a.persona === 'Iris')).toHaveLength(1);
   });
 });

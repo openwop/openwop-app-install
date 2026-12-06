@@ -48,6 +48,9 @@ export OPENWOP_RELEASE_BUS=off
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# One Node for the whole gate: the major .nvmrc pins (scripts/lib/pin-node.sh says why).
+# shellcheck source=lib/pin-node.sh
+if [ -f "$ROOT/scripts/lib/pin-node.sh" ]; then . "$ROOT/scripts/lib/pin-node.sh"; pin_node "$ROOT"; fi
 # ADR 0976 — quick mode runs no suite, so it neither queues behind a running gate
 # nor registers with the broker as one.
 QUICK="${OPENWOP_CI_QUICK:-0}"
@@ -62,6 +65,24 @@ QUICK="${OPENWOP_CI_QUICK:-0}"
 # shellcheck source=lib/broker-observe.sh
 # (Guarded: a test fixture may copy this script without the helper.)
 if [ "$QUICK" != 1 ] && [ -f "$ROOT/scripts/lib/broker-observe.sh" ]; then . "$ROOT/scripts/lib/broker-observe.sh"; broker_observe gate gate "gate $(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null)"; fi
+
+# >>> heavy slot (ADR 1166 D2)
+# The gate takes the machine-wide heavy slot itself. MEASURED 2026-12-01..02: 21
+# of 63 gates ran "contended" because suites ran OUTSIDE the slot (ci:quick from
+# a wrapper, worktree vitests), and contended gates are the ones that red on
+# timing. ci:quick builds everything, so it is heavy too. `exec` keeps this PID
+# (the broker observer above watches it) and makes this process `heavy.sh …`,
+# which the preflight detector never counts as a suite while it waits. Under a
+# holder already (a train wrapped by drain/night-run/heartbeat) heavy.sh runs
+# the gate at once, so nothing acquires twice. OPENWOP_HEAVY_SLOT=off skips it;
+# OPENWOP_CI_HEAVY_DONE stops the re-entry after the exec (and the preflight
+# exec back into this script).
+if [ "${OPENWOP_HEAVY_SLOT:-on}" != off ] && [ -z "${OPENWOP_CI_HEAVY_DONE:-}" ] && [ -f "$ROOT/scripts/heavy.sh" ]; then
+  export OPENWOP_CI_HEAVY_DONE=1
+  if [ "$QUICK" = 1 ]; then CI_HEAVY_STEP=ci-quick; else CI_HEAVY_STEP=ci; fi
+  exec bash "$ROOT/scripts/heavy.sh" "$(basename "$ROOT"):$CI_HEAVY_STEP" -- bash "$ROOT/scripts/ci.sh" "$@"
+fi
+# <<< heavy slot
 
 # Contention FIRST, before anything else runs. Since 2026-09-28 this gate WAITS
 # by default behind any live suite from another checkout of this repo, under an
@@ -105,6 +126,11 @@ tree_fingerprint() {
   git -C "$ROOT" status --porcelain 2>/dev/null || true
 }
 CI_TREE_AT_START="$(tree_fingerprint | shasum -a 256 | cut -d' ' -f1)"
+# ADR 1231 (review round 3): the quarantine counts an outcome as evidence about
+# main's tree only if the tree was clean at START as well as at record time, on
+# the same HEAD. A failed `git status` counts as dirty.
+export OPENWOP_QUARANTINE_START_HEAD="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo none)"
+if q_dirty="$(git -C "$ROOT" status --porcelain --untracked-files=no 2>/dev/null)" && [ -z "$q_dirty" ]; then export OPENWOP_QUARANTINE_START_CLEAN=1; else export OPENWOP_QUARANTINE_START_CLEAN=0; fi
 # Returns 0 when the tree is exactly as it was at gate start.
 tree_unchanged() {
   [ "$(tree_fingerprint | shasum -a 256 | cut -d' ' -f1)" = "$CI_TREE_AT_START" ]
@@ -325,6 +351,7 @@ for d in backend/typescript frontend/react; do
   shasum -a 256 "$ROOT/$d/package-lock.json" | cut -d' ' -f1 > "$ROOT/$d/node_modules/.openwop-ci-lock-sha"
 done
 
+# >>> static checks (ADR 1228: scripts/lib/docs-lane-static.sh runs exactly this block for the docs lane)
 step "vendored schemas: load-bearing drift guard"
 node "$ROOT/scripts/check-vendored-schemas.mjs"
 
@@ -482,7 +509,19 @@ if [ "$STEWARD_LANE" = 1 ]; then
 else
   echo "check-steward-probes: SKIPPED — docs/steward/ absent (adopter bundle)"
 fi
+# <<< static checks
 
+# ADR 1230 D3 — the gate's own tooling self-tests (this in-line block and the
+# `selftests` background lane below) run only when gate tooling changed, plus a
+# daily backstop; see scripts/lib/selftests-lane.sh. OPENWOP_CI_SELFTESTS=always
+# runs them in every gate, as before.
+# shellcheck source=lib/selftests-lane.sh
+. "$ROOT/scripts/lib/selftests-lane.sh"
+selftests_decide "$ROOT" "$QUICK"
+if [ "$SELFTESTS_RUN" != 1 ]; then
+  skip "gate tooling self-tests (in-line + background lane): $SELFTESTS_WHY (ADR 1230 D3; OPENWOP_CI_SELFTESTS=always runs them)"
+else
+step "gate tooling self-tests: RUN — $SELFTESTS_WHY (ADR 1230 D3)"
 step "gate tooling: the gate's own port/process helpers (GATE-5)"
 # Cheap and early on purpose. Four defects shipped in this tooling — including a
 # guard that would have refused its own server, and a ratchet that read "tsc could
@@ -496,11 +535,30 @@ step "heavy slot: one heavy step at a time machine-wide (ADR 1166 D2)"
 # reds. A slot that does not serialise, or that silently runs after giving up,
 # is worse than none — so the arbitration itself is asserted, not trusted.
 bash "$ROOT/scripts/test-heavy.sh"
+step "node pin: the gate runs the Node major .nvmrc names, whatever PATH starts with"
+bash "$ROOT/scripts/test-pin-node.sh"
+
+step "night window: the window is a mechanism, not a convention (ADR 1166 P4)"
+# It refuses outside the window, picks PRs smallest-first, runs nothing on a
+# dry-run, and refuses to deploy without the user's approval file.
+bash "$ROOT/scripts/test-night-run.sh"
+step "drain: no train while bare main is red on the quick checks; one bus note per red sha"
+# Stub npm/gh/gcloud/heavy and HOME: never the real bus, slot or ~/.config/openwop.
+bash "$ROOT/scripts/test-drain-main-health.sh"
+step "packs:prune: removes dangling links, reports stale registry chain packs (parks only with --park-stale), --check changes nothing"
+# Never run against ~/.openwop-packs: the test points OPENWOP_PACK_DIR at a temp dir.
+bash "$ROOT/scripts/test-prune-dangling-packs.sh"
+
+step "firebase identity: a service-account key is used for the frontend half (ADR 1166 D11)"
+# firebase-tools prefers a signed-in user over ADC and refuses `--account <sa>`.
+# Both are asserted because the failure lands BETWEEN the deploy halves.
+bash "$ROOT/scripts/test-firebase-identity.sh"
 
 step "custom-domain edge script: plan/apply/verify against a stub gcloud (ADR 0906 P3)"
 # Pure shell, no network: the real gcloud is never reached. `apply` creates billable
 # resources, so its confirmation guard and idempotence are asserted here, not trusted.
 bash "$ROOT/scripts/test-custom-domain-edge.sh" </dev/null
+fi # ADR 1230 D3: end of the in-line gate tooling self-tests
 
 step "deploy gates + contention detector: started in the BACKGROUND, joined after backend vitest (ADR 0863 D6)"
 # The deploy-gate suite: pure shell + fixture repos + a local stub, needing no build.
@@ -528,6 +586,12 @@ run_selftests() {
   bash "$ROOT/scripts/test-deploy-gates.sh"
   node --test --test-concurrency=1 "$ROOT/scripts/test-owned-deploy.mjs"
   echo
+  echo "▶ healthy deploys: the canary rolls back by name, the migration guard holds what it must (ADR 1169 F5/F6; all fakes)"
+  node --test --test-concurrency=1 "$ROOT/scripts/test-healthy-deploys.mjs"
+  echo
+  echo "▶ deploy smoke + auto-rollback: a BLANK release is caught and undone by name (fake gcloud/Hosting/browser)"
+  bash "$ROOT/scripts/test-deploy-smoke.sh"
+  echo
   echo "▶ guard: the contention detector actually fires (preflight-suite)"
   bash "$ROOT/scripts/test-preflight-suite.sh"
   echo
@@ -542,10 +606,13 @@ run_selftests() {
   node --test --test-concurrency=1 "$ROOT/scripts/test-tracegate-report.mjs"
   bash "$ROOT/scripts/test-tracegate-package-shadow.sh"
   bash "$ROOT/scripts/test-tracegate-daemon-portability.sh"
-  bash "$ROOT/scripts/test-check-inert-mocks.sh"
   echo
   echo "▶ payload ratchet: a subset run never judges an admission stale (ADR 0702 × ADR 0880)"
   node --test "$ROOT/scripts/test-audit-event-payloads.mjs"
+  echo
+  echo "▶ machine preflight + tooling-lane rule: fail fast on an unfit Mac; self-tests run when tooling changed (ADR 1230)"
+  bash "$ROOT/scripts/test-preflight-machine.sh"
+  bash "$ROOT/scripts/test-selftests-lane.sh"
   echo
   echo "▶ e2e ledger: required and advisory results are reported separately (ADR 0509)"
   node --test "$ROOT/scripts/test-e2e-ledger-report.mjs"
@@ -558,8 +625,16 @@ run_selftests() {
   node --test --test-concurrency=1 "$ROOT/scripts/test-remote-gate-e2e.mjs"
   node --test "$ROOT/scripts/test-remote-gate-gcp.mjs" "$ROOT/scripts/test-remote-gate-budget-stop.mjs"
   echo
+  echo "▶ cost sentinel: a tagged warm revision, an idle burner or unlisted capacity is a FAIL (ADR 1234)"
+  node --test "$ROOT/scripts/test-cost-sentinel.mjs"
+  echo
   echo "▶ adaptive width: shadow changes nothing, a broken tool narrows nothing (ADR 0971)"
   node --test --test-concurrency=1 "$ROOT/scripts/test-ci-width.mjs"
+  echo
+  echo "▶ serial lane: load-sensitive files leave the parallel run, run on one worker, and a red one fails the gate"
+  bash "$ROOT/scripts/test-serial-lane.sh"
+  echo "▶ quarantine: joins on N flakes in the window, leaves on M clean full-load runs, never makes a critical file non-blocking (ADR 1231)"
+  node "$ROOT/scripts/lib/quarantine-selftest.mjs"
   echo
   echo "▶ broker observe: vendored bytes match, never blocks, never double-registers (ADR 0974)"
   node --test --test-concurrency=1 "$ROOT/scripts/test-broker-observe.mjs"
@@ -567,11 +642,26 @@ run_selftests() {
   echo "▶ merge-train: a red train bisects itself and lands the green PRs (ADR 0880 P0)"
   bash "$ROOT/scripts/test-merge-train-bisect.sh"
   echo
+  echo "▶ merge-train: the train allocates pack versions; what lands is still the gated tree (ADR 1199)"
+  bash "$ROOT/scripts/test-merge-train-allocate.sh"
+  echo
+  echo "▶ merge-train: a flaky red lands as GREEN-WITH-FLAKY, critical and wrong-value reds never do; adaptive batches, one-sided bisect, delta re-gate (ADR 1229)"
+  bash "$ROOT/scripts/test-merge-train-flaky.sh"
+  echo
+  echo "▶ docs lane: a docs-only PR merges on a small exact gate; a train skips its re-gate only for docs no test can see (ADR 1228)"
+  bash "$ROOT/scripts/test-docs-lane.sh"
+  echo
   echo "▶ release bus: advisory, never blocks, never changes a train's exit (ADR 0991; fake gcloud, offline)"
   bash "$ROOT/scripts/test-release-bus.sh"
   echo
   echo "▶ batch branches: quick-checked merges, one gate at close, a red close bisects and reverts (ADR 0976)"
   bash "$ROOT/scripts/test-batch.sh"
+  echo
+  echo "▶ integrator: ready PRs by status, footprint sub-batches, fix requests, the off switch (ADR 1169 F2a/F3/F7)"
+  bash "$ROOT/scripts/test-batch-auto.sh"
+  echo
+  echo "▶ review lane: a risky PR passes only with a sabotage witness per area, on its exact head (ADR 1169 F4; fake gh, offline)"
+  node --test --test-concurrency=1 "$ROOT/scripts/test-review-lane.mjs"
   echo
   echo "▶ /qualify-live runner: outcomes stay honest and keys rotate (loopback fake host, no key, no spend)"
   # build-whitelabel-zip.sh strips .claude/ (steward meta) but ships this script, so a white-label tree has no skill to test.
@@ -582,7 +672,7 @@ run_selftests() {
   fi
 }
 # ADR 0976: quick mode skips the gate's own tooling tests; the batch's closing gate runs them.
-[ "$QUICK" = 1 ] || bg_lane_start selftests run_selftests
+[ "$QUICK" = 1 ] || [ "$SELFTESTS_RUN" != 1 ] || bg_lane_start selftests run_selftests
 
 step "frontend: lint + build + unit-test types — BACKGROUND, joined before backend vitest (ADR 0863 D7)"
 # ADR 0863 D7 — the backend preamble below (typecheck, distributions, esbuild
@@ -684,11 +774,6 @@ step "distributions: catalog + manifest validity, and composition"
 # adopter's terminal after they built a distribution that "excluded" a feature
 # whose public page still shipped in their entry chunk (#3627).
 ( cd "$ROOT" && node scripts/check-feature-import-boundary.mjs )
-# A vi.mock override the target module does not export is DEAD: the component
-# uses the real module and a "mocked" read can hit the network. The zero gate
-# lived only in `build:steward`, so main went red on it silently (f3bb33c4a5,
-# found by an adopter's sync). Pure node, ~1s; walks src/ when there is no .git.
-( cd "$ROOT/frontend/react" && node scripts/check-inert-mocks.mjs )
 
 step "backend: build (esbuild bundle)"
 ( cd "$ROOT/backend/typescript" && npm run build )
@@ -721,8 +806,19 @@ bg_lane_join frontend-static
 # Tracegate footprint, no full-run marker), so a quick pass can never be read
 # later as a gated commit.
 if [ "$QUICK" = 1 ]; then
+  # One cheap steward test does run here: an ADR left "Proposed" after its
+  # implementing commit used to be caught only by the full gate, and reds trains
+  # repeatedly (release manager, 2026-12-02). It reads docs/adr and `git log` and
+  # imports no src module, so it needs no build; alone it takes seconds. It is
+  # in the steward lane, which an adopter bundle strips.
+  if [ "$STEWARD_LANE" = 1 ]; then
+    step "quick: ADR status not stale (test/steward/adr-status-not-stale.test.ts, alone)"
+    ( cd "$ROOT/backend/typescript" && OPENWOP_VITEST_NO_WAIT=1 npm run test -- test/steward/adr-status-not-stale.test.ts )
+  else
+    skip "quick: ADR status check (docs/steward/ absent — adopter bundle; the steward lane is stripped)"
+  fi
   printf '\n\033[1;32m✓ quick checks green\033[0m in %ss — statics, typechecks, lint and builds.\n' "$(( $(date +%s) - CI_T0 ))"
-  printf '\033[33m  This is NOT the gate: no test suite ran. A batch branch is gated once, at close (scripts/batch.sh close).\033[0m\n'
+  printf '\033[33m  This is NOT the gate: no test suite ran (only the ADR-status steward test). A batch branch is gated once, at close (scripts/batch.sh close).\033[0m\n'
   exit 0
 fi
 
@@ -740,8 +836,10 @@ fi
 # shows the ledger and the entry bar. NOTHING here can turn a red lane green:
 # if Tracegate itself fails, the lane runs whole and records nothing.
 TG="$ROOT/scripts/tracegate.mjs"
+# ADR 1233 D4 — the sharded backend lane hook (off unless OPENWOP_VITEST_SHARDS>=2 and OPENWOP_GATE_POOL=on).
+[ ! -f "$ROOT/scripts/lib/vitest-shard-hook.sh" ] || . "$ROOT/scripts/lib/vitest-shard-hook.sh"
 CI_HEAD_AT_START="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo none)"
-TG_MISSES=() # filled by tg_end from the lane's report (tg_recheck_misses)
+TG_MISSES=() # filled by tg_end from the lane's report (tg_recheck_reds reads misses.txt itself)
 tg_begin() { # tg_begin <lane> → TG_LANE TG_MODE TG_RUN TG_ARGS
   TG_LANE="$1"; TG_RUN=""; TG_ARGS=()
   TG_MODE="$(node "$TG" mode --lane "$1" 2>/dev/null || echo off)"
@@ -800,31 +898,27 @@ tg_ingest_frontend() { tg_ingest frontend "$TG_INGEST_RUN_frontend"; }
 # alone, at this tree. A footprint hole is a deterministic function of the tree,
 # so it fails again and stays a MISS. One that passes is triaged a flake (the
 # ledger says so). The gate stays RED either way: the file did fail here.
-tg_recheck_misses() { # tg_recheck_misses <lane> <lane dir> [VAR=value…] — after tg_end, lane red
-  local ln="$1" dir="$2" f rel h log; shift 2
-  [ "${#TG_MISSES[@]}" -gt 0 ] || return 0
-  h="$(git -C "$ROOT" rev-parse HEAD | cut -c1-12)" # the ledger's head key
-  for f in "${TG_MISSES[@]}"; do
-    rel="${f#"$dir"/}"
-    echo "tracegate ($ln): re-running the MISS $rel alone at $h …"
-    log="$(mktemp "${TMPDIR:-/tmp}/owp-tg-recheck.XXXXXX")"
-    if ( cd "$ROOT/$dir" && env ${@+"$@"} npm run test -- "$rel" ) > "$log" 2>&1; then
-      node "$TG" triage --lane "$ln" --file "$f" --head "$h" --verdict flake || true
-      [ -n "$TG_RED_RUN" ] && printf '%s\tpassed\n' "$f" >> "$TG_RED_RUN/rechecks.tsv"
-      echo "tracegate ($ln): $rel PASSED alone at this tree, so it was a flake, not a footprint hole; it does not suspend the lane. The gate is still red: fix or quarantine the flake."
-    else
-      printf '\033[31mtracegate (%s): %s FAILS alone at this tree too, so it is a real MISS (a recorder hole, P0). The lane stays suspended. Log: %s\033[0m\n' "$ln" "$rel" "$log"
-      [ -n "$TG_RED_RUN" ] && printf '%s\tfailed\n' "$f" >> "$TG_RED_RUN/rechecks.tsv"
-    fi
-  done
+# 2026-12-01 (tracegate-ci 720b219): EVERY failing file is re-run alone, not only
+# misses, so the red packet can class each one real | load |
+# unexplained-pass-alone | unchecked, and merge-train.sh can ask whether
+# bisecting can find a PR at all (`tracegate.mjs red verdict`). The machine is
+# recorded first, as the lane failed. Bounded by the vendored red.recheck: 10
+# ordinary files, 300 s each, 900 s in all; misses always run.
+# TRACEGATE_RED_RECHECK=off re-runs misses only, as before. `tracegate.mjs red
+# recheck` does the work; it prints the same PASSED/FAILS-alone lines as before.
+tg_recheck_reds() { # tg_recheck_reds <lane> <lane dir> [VAR=value…] — after tg_end, lane red
+  local ln="$1" dir="$2"; shift 2
   TG_MISSES=()
+  [ -n "$TG_RED_RUN" ] || return 0
+  env ${@+"$@"} node "$TG" red recheck --lane "$ln" --run "$TG_RED_RUN" --dir "$dir" || echo "tracegate: solo re-check failed (ignored; the lane is red either way)"
+  return 0
 }
 # ADR 0980 P1 — every red lane leaves a Red Reader packet in the ledger: each
 # failing file's text, its prediction, whether it was a MISS and how its recheck
 # went, its history, and the change. An agent session reads it and may ESCALATE a
 # miss the recheck called a flake (`node scripts/tracegate.mjs red …`). Never fails
 # the gate, which is already red.
-tg_red_packet() { # tg_red_packet <lane> — after tg_recheck_misses, lane red
+tg_red_packet() { # tg_red_packet <lane> — after tg_recheck_reds, lane red
   [ -n "$TG_RED_RUN" ] || return 0
   local rc_file=()
   [ -f "$TG_RED_RUN/rechecks.tsv" ] && rc_file=(--rechecks "$TG_RED_RUN/rechecks.tsv")
@@ -867,12 +961,150 @@ tg_vitest() { # tg_vitest <lane dir> [VAR=value…] — runs `npm run test` with
     echo "tracegate: every $TG_LANE verdict is reusable at this tree — no file needs to run."
     return 0
   fi
+  # ADR 1233 D4 — the sharded backend lane (a no-op returning 10 unless switched on).
+  if [ "$TG_LANE" = backend ] && declare -F vitest_shard_lane >/dev/null; then vitest_shard_lane "$dir" "$@" || rc=$?; [ "$rc" -eq 10 ] || return "$rc"; rc=0; fi
   cw_begin "$TG_LANE" "$@"
   # The adaptive width goes LAST, so under `on` it wins over a cap among "$@".
   ( cd "$ROOT/$dir" && cw_watch && env "$@" ${CW_ENV[@]+"${CW_ENV[@]}"} OPENWOP_TRACEGATE_RECORD="$TG_RUN" npm run test -- ${TG_ARGS[@]+"${TG_ARGS[@]}"} ) || rc=$?
   cw_end "$TG_LANE" "$rc"
   return "$rc"
 }
+
+# >>> serial load-sensitive lane (scripts/test-serial-lane.sh extracts this block)
+# MEASURED 2026-12-02 from the Tracegate red packets since 2026-11-28: four
+# backend files failed trains under load and passed alone at the same tree
+# (deploy-gates-harness alone: 13 of 30 packets). They are listed, each with its
+# reason, in ONE file. The parallel run EXCLUDES them (OPENWOP_VITEST_EXCLUDE_LIST,
+# read by backend/typescript/vitest.config.ts) and they run right after it in
+# their own vitest with one worker and no file parallelism. Same gate, same
+# Tracegate run dir (their results land in results-serial.json and are merged
+# into results.json before `report`, so prediction, misses, ingest, the solo
+# recheck and the red packet all see them), and a red one fails the gate.
+# Under enforce, only the list files Tracegate selected run; otherwise all do.
+BE_SERIAL_LIST="$ROOT/scripts/lib/load-sensitive-tests.txt"
+# ADR 1231 P2 — the MACHINE-WRITTEN quarantine (scripts/lib/quarantine.mjs) adds
+# to the hand list above, which is being retired: tier `serial` joins the serial
+# lane; tier `nonblocking` runs in its own one-worker lane after it, whose red is
+# reported loudly but does not fail the gate (a critical-area file is never in
+# that tier). Both stay under Tracegate (same run dir, results merged). The gate
+# writes the evidence itself (`tracegate.mjs report` / `red recheck`), so nothing
+# here edits a list. OPENWOP_QUARANTINE=off → the hand list alone, as before.
+BE_QUAR="$ROOT/scripts/lib/quarantine.mjs"
+
+# ADR 1229 D1: a merge train's FLAKY re-gate adds the files it proved pass alone
+# (same format, one path relative to backend/typescript per line). They leave
+# the parallel run and run here, so they still run in this gate, and a red one
+# still fails it. Every entry must exist, exactly as for the list above.
+if [ -n "${OPENWOP_CI_EXTRA_SERIAL_LIST:-}" ]; then
+  [ -r "$OPENWOP_CI_EXTRA_SERIAL_LIST" ] || { echo "serial lane: OPENWOP_CI_EXTRA_SERIAL_LIST ($OPENWOP_CI_EXTRA_SERIAL_LIST) is unreadable" >&2; exit 1; }
+  BE_SERIAL_COMBINED="$(mktemp "${TMPDIR:-/tmp}/owp-serial-list.XXXXXX")"
+  cat "$BE_SERIAL_LIST" "$OPENWOP_CI_EXTRA_SERIAL_LIST" > "$BE_SERIAL_COMBINED"
+  echo "▶ serial lane: + $(grep -cv '^[[:space:]]*$' "$OPENWOP_CI_EXTRA_SERIAL_LIST") file(s) from a merge train's FLAKY re-gate (ADR 1229): $(tr '\n' ' ' < "$OPENWOP_CI_EXTRA_SERIAL_LIST")"
+  BE_SERIAL_LIST="$BE_SERIAL_COMBINED"
+  BE_SERIAL_SRC="scripts/lib/load-sensitive-tests.txt or the merge train's OPENWOP_CI_EXTRA_SERIAL_LIST ($OPENWOP_CI_EXTRA_SERIAL_LIST)"
+fi
+be_serial_entries() { sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$BE_SERIAL_LIST" | grep -v '^$' || true; }
+be_quarantine_entries() { # be_quarantine_entries serial|nonblocking — lane-relative, existing files only; never fails
+  [ -f "$BE_QUAR" ] || return 0
+  node "$BE_QUAR" list --lane backend --tier "$1" 2>/dev/null || echo "quarantine: reading the $1 set failed — only the hand list applies to this gate" >&2
+  return 0
+}
+be_split_selection() { # TG_MODE TG_ARGS → BE_PAR_ARGS BE_SER_ARGS BE_NB_ARGS BE_EXCLUDE_FILE (fails on a stale hand-list entry)
+  local e a hit q; BE_PAR_ARGS=(); BE_SER_ARGS=(); BE_SER_ALL=(); BE_NB_ARGS=(); BE_NB_ALL=(); BE_EXCLUDE_FILE="$BE_SERIAL_LIST"
+  [ -f "$BE_SERIAL_LIST" ] || { echo "serial lane: $BE_SERIAL_LIST is missing" >&2; return 1; }
+  while IFS= read -r e; do
+    [ -f "$ROOT/backend/typescript/$e" ] || { echo "serial lane: stale entry '$e' in ${BE_SERIAL_SRC:-scripts/lib/load-sensitive-tests.txt} (no such file under backend/typescript) — fix the list" >&2; return 1; }
+    BE_SER_ALL+=("$e")
+  done < <(be_serial_entries)
+  q=0
+  while IFS= read -r e; do
+    [ -n "$e" ] || continue
+    case " ${BE_SER_ALL[*]-} " in *" $e "*) continue ;; esac
+    BE_SER_ALL+=("$e"); q=1; echo "quarantine: $e runs in the serial lane (machine-written, ADR 1231)"
+  done < <(be_quarantine_entries serial)
+  while IFS= read -r e; do
+    [ -n "$e" ] || continue
+    case " ${BE_SER_ALL[*]-} " in *" $e "*) continue ;; esac
+    BE_NB_ALL+=("$e"); q=1; echo "quarantine: $e runs NON-BLOCKING (machine-written, ADR 1231)"
+  done < <(be_quarantine_entries nonblocking)
+  if [ "$q" = 1 ]; then # the parallel run excludes the hand list AND the quarantine
+    BE_EXCLUDE_FILE="$(mktemp "${TMPDIR:-/tmp}/owp-vitest-exclude.XXXXXX")"
+    for e in ${BE_SER_ALL[@]+"${BE_SER_ALL[@]}"} ${BE_NB_ALL[@]+"${BE_NB_ALL[@]}"}; do printf '%s\n' "$e"; done > "$BE_EXCLUDE_FILE"
+  fi
+  if [ "$TG_MODE" != enforce ]; then # whole lane: the parallel run takes no file args
+    for e in ${BE_SER_ALL[@]+"${BE_SER_ALL[@]}"}; do BE_SER_ARGS+=("$ROOT/backend/typescript/$e"); done
+    for e in ${BE_NB_ALL[@]+"${BE_NB_ALL[@]}"}; do BE_NB_ARGS+=("$ROOT/backend/typescript/$e"); done
+    return 0
+  fi
+  for a in ${TG_ARGS[@]+"${TG_ARGS[@]}"}; do
+    hit=0
+    for e in ${BE_SER_ALL[@]+"${BE_SER_ALL[@]}"}; do case "$a" in */backend/typescript/"$e") hit=1 ;; esac; done
+    for e in ${BE_NB_ALL[@]+"${BE_NB_ALL[@]}"}; do case "$a" in */backend/typescript/"$e") hit=2 ;; esac; done
+    if [ "$hit" = 1 ]; then BE_SER_ARGS+=("$a"); elif [ "$hit" = 2 ]; then BE_NB_ARGS+=("$a"); else BE_PAR_ARGS+=("$a"); fi
+  done
+}
+be_merge_serial_results() { # [results name] → results.json in the Tracegate run dir (default results-serial.json)
+  local name="${1:-results-serial.json}"
+  [ -n "$TG_RUN" ] && [ -f "$TG_RUN/$name" ] || return 0
+  node -e '
+    const fs = require("fs"); const [main, ser] = process.argv.slice(1);
+    const b = JSON.parse(fs.readFileSync(ser, "utf8"));
+    let a = null; try { a = JSON.parse(fs.readFileSync(main, "utf8")); } catch { /* parallel run wrote none */ }
+    if (a) {
+      a.testResults = [...(a.testResults ?? []), ...(b.testResults ?? [])];
+      for (const k of Object.keys(b)) if (k.startsWith("num") && typeof b[k] === "number") a[k] = (a[k] ?? 0) + b[k];
+      a.success = Boolean(a.success && b.success);
+    }
+    fs.writeFileSync(main, JSON.stringify(a ?? b));
+  ' "$TG_RUN/results.json" "$TG_RUN/$name" && rm -f "$TG_RUN/$name" \
+    || echo "tracegate: merging the $name results failed (ignored; the lane reads incomplete, its rc stands)"
+}
+be_vitest_lanes() { # be_vitest_lanes [VAR=value…] — parallel lane, then the serial one, then the non-blocking one; rc = first red of the first two
+  local rc=0 src=0 nrc=0; local -a saved
+  saved=(${TG_ARGS[@]+"${TG_ARGS[@]}"})
+  be_split_selection || return 1
+  TG_ARGS=(${BE_PAR_ARGS[@]+"${BE_PAR_ARGS[@]}"})
+  if [ "$TG_MODE" = enforce ] && [ "${#BE_PAR_ARGS[@]}" -eq 0 ] && [ "$(( ${#BE_SER_ARGS[@]} + ${#BE_NB_ARGS[@]} ))" -gt 0 ]; then
+    echo "tracegate: no parallel-lane backend file needs to run; the serial lane runs ${#BE_SER_ARGS[@]}, the non-blocking lane ${#BE_NB_ARGS[@]}."
+  else
+    tg_vitest backend/typescript OPENWOP_VITEST_EXCLUDE_LIST="$BE_EXCLUDE_FILE" "$@" || rc=$?
+  fi
+  TG_ARGS=(${saved[@]+"${saved[@]}"})
+  step "backend: serial load-sensitive lane (scripts/lib/load-sensitive-tests.txt + the quarantine's serial tier — one worker, after the parallel run)"
+  if [ "${#BE_SER_ARGS[@]}" -eq 0 ]; then
+    echo "serial lane: Tracegate selected none of the load-sensitive files at this tree."
+  else
+    ( cd "$ROOT/backend/typescript" && env "$@" OPENWOP_TRACEGATE_RECORD="$TG_RUN" OPENWOP_TRACEGATE_RESULTS_NAME=results-serial.json \
+        npm run test -- --maxWorkers=1 --no-file-parallelism "${BE_SER_ARGS[@]}" ) || src=$?
+    be_merge_serial_results results-serial.json
+    [ "$src" -eq 0 ] || echo "backend serial load-sensitive lane FAILED (exit $src) — these files ran alone on one worker, so this is not load"
+  fi
+  if [ "${#BE_NB_ARGS[@]}" -gt 0 ]; then
+    step "backend: NON-BLOCKING quarantined lane (ADR 1231 — ${#BE_NB_ARGS[@]} file(s); a red is re-run alone: a flake is reported, a real failure fails the gate)"
+    local nb_run="$TG_RUN"; [ -n "$nb_run" ] || nb_run="$(mktemp -d "${TMPDIR:-/tmp}/owp-nonblocking.XXXXXX")"
+    ( cd "$ROOT/backend/typescript" && env "$@" OPENWOP_TRACEGATE_RECORD="$nb_run" OPENWOP_TRACEGATE_RESULTS_NAME=results-nonblocking.json \
+        npm run test -- --maxWorkers=1 --no-file-parallelism "${BE_NB_ARGS[@]}" ) || nrc=$?
+    if [ "$nrc" -ne 0 ]; then
+      # The same solo re-check a red lane gets (review lane, 2026-12-03): each red
+      # file re-runs ALONE. Only if every one passes alone is the red a flake the
+      # gate may carry; a file that fails alone (or times out) fails this gate and
+      # goes back to the blocking serial lane.
+      local nb_files; nb_files="$(IFS=,; echo "${BE_NB_ARGS[*]}")"
+      if ( cd "$ROOT" && env "$@" node "$BE_QUAR" nb-verdict --lane backend --results "$nb_run/results-nonblocking.json" --files "$nb_files" ); then
+        printf '\033[33mbackend NON-BLOCKING quarantined lane RED (exit %s), and every red file PASSED alone: a flake, NOT failing the gate (ADR 1231). Fix it: `node scripts/lib/quarantine.mjs status`\033[0m\n' "$nrc"
+        nrc=0
+      else
+        echo "backend NON-BLOCKING quarantined lane FAILED (exit $nrc) and a file failed ALONE — a real failure, so this gate fails (ADR 1231)"
+      fi
+    fi
+    if [ -n "$TG_RUN" ]; then be_merge_serial_results results-nonblocking.json; else rm -rf "$nb_run"; fi
+  fi
+  [ "$BE_EXCLUDE_FILE" = "$BE_SERIAL_LIST" ] || rm -f "$BE_EXCLUDE_FILE"
+  [ "$rc" -ne 0 ] || rc="$src"
+  [ "$rc" -ne 0 ] || rc="$nrc"
+  return "$rc"
+}
+# <<< serial load-sensitive lane
 
 step "vendored runtime: CPython-WASI for the sandbox escape suite (WASI-GATE-1)"
 # Without the asset the ADR 0146 escape suite (test/wasi-sandbox.test.ts) and the
@@ -903,12 +1135,15 @@ OPENWOP_PAYLOAD_AUDIT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/owp-payload-audit.XXXXXX
 tg_begin backend
 BE_TG_MODE="$TG_MODE"
 be_rc=0
-tg_vitest backend/typescript OPENWOP_SKIP_TESTCONTAINERS=1 OPENWOP_PAYLOAD_AUDIT="$OPENWOP_PAYLOAD_AUDIT_DIR" || be_rc=$?
+# The parallel run, then the serial load-sensitive lane (see be_vitest_lanes).
+be_vitest_lanes OPENWOP_SKIP_TESTCONTAINERS=1 OPENWOP_PAYLOAD_AUDIT="$OPENWOP_PAYLOAD_AUDIT_DIR" || be_rc=$?
 tg_end "$be_rc"
-[ "$be_rc" -eq 0 ] || { tg_recheck_misses backend backend/typescript OPENWOP_SKIP_TESTCONTAINERS=1; tg_red_packet backend; echo "backend vitest FAILED (exit $be_rc)"; exit "$be_rc"; }
+[ "$be_rc" -eq 0 ] || { tg_recheck_reds backend backend/typescript OPENWOP_SKIP_TESTCONTAINERS=1; tg_red_packet backend; echo "backend vitest FAILED (exit $be_rc)"; exit "$be_rc"; }
 
 step "deploy gates + contention detector: background result (ADR 0863 D6)"
 bg_lane_join selftests
+# ADR 1230 D3: both halves ran green in a full gate — the daily backstop resets.
+if [ "$QUICK" != 1 ] && [ "$SELFTESTS_RUN" = 1 ]; then selftests_record "$ROOT"; fi
 
 # ADR 0702 — do the persisted event payloads validate against the corpus `$def`
 # the codemap names for each type?
@@ -1006,7 +1241,7 @@ FE_SECS=$(( $(date +%s) - FE_T0 ))
 echo "  (frontend vitest ran ${FE_SECS}s${FE_BG_LIVE:+ with a worker cap, beside: $FE_BG_LIVE})"
 tg_end "$fe_rc"
 FE_ALL_FILES_PASSED="$TG_ALL_FILES_PASSED"
-[ "$fe_rc" -eq 0 ] || { tg_recheck_misses frontend frontend/react; tg_red_packet frontend; echo "frontend vitest FAILED (exit $fe_rc)"; exit "$fe_rc"; }
+[ "$fe_rc" -eq 0 ] || { tg_recheck_reds frontend frontend/react; tg_red_packet frontend; echo "frontend vitest FAILED (exit $fe_rc)"; exit "$fe_rc"; }
 
 step "frontend: live-fetch allowlist has no STALE entries (ADR 0661 phase 2)"
 if [ "$FE_TG_MODE" = enforce ] && [ "$FE_ALL_FILES_PASSED" != 1 ]; then
@@ -1486,7 +1721,16 @@ node "$ROOT/scripts/check-clockshift-armed.mjs"
 # The BACKEND arm stays opt-in — 14.5k tests is a real doubling.
 if [ "${OPENWOP_CI_CLOCKSHIFT:-0}" = "1" ]; then
   step "backend: date-bomb sweep (clock advanced ${OPENWOP_CLOCKSHIFT_DAYS:-365} days)"
-  ( cd "$ROOT/backend/typescript" && OPENWOP_CI_CLOCKSHIFT=1 OPENWOP_SKIP_TESTCONTAINERS=1 npm run test )
+  # Same split as the backend lane: the load-sensitive files run after, on one worker.
+  # The quarantine's tiers run here too, both BLOCKING: a date bomb is deterministic,
+  # so the sweep has no flake to forgive (ADR 1231). The merged exclude file is removed.
+  ( TG_MODE=off; TG_ARGS=(); be_split_selection || exit 1
+    sweep_rc=0
+    ( cd "$ROOT/backend/typescript" \
+      && OPENWOP_VITEST_EXCLUDE_LIST="$BE_EXCLUDE_FILE" OPENWOP_CI_CLOCKSHIFT=1 OPENWOP_SKIP_TESTCONTAINERS=1 npm run test \
+      && { [ "$(( ${#BE_SER_ARGS[@]} + ${#BE_NB_ARGS[@]} ))" -eq 0 ] || OPENWOP_CI_CLOCKSHIFT=1 OPENWOP_SKIP_TESTCONTAINERS=1 npm run test -- --maxWorkers=1 --no-file-parallelism ${BE_SER_ARGS[@]+"${BE_SER_ARGS[@]}"} ${BE_NB_ARGS[@]+"${BE_NB_ARGS[@]}"}; } ) || sweep_rc=$?
+    [ "$BE_EXCLUDE_FILE" = "$BE_SERIAL_LIST" ] || rm -f "$BE_EXCLUDE_FILE"
+    exit "$sweep_rc" )
 else
   skip "date-bomb sweep, BACKEND (set OPENWOP_CI_CLOCKSHIFT=1; the frontend arm above always runs)"
 fi
@@ -1520,6 +1764,23 @@ if [ "${OPENWOP_CI_LIVE:-0}" = "1" ]; then
   ( cd "$ROOT/backend/typescript" && OPENWOP_PG_RETENTION_LIVE=1 npm run test -- test/retention-sweep-pg-concurrency.test.ts )
 else
   skip "backend live adapters + storage parity (set OPENWOP_CI_LIVE=1; needs Docker)"
+fi
+
+# ADR 1200 (SEC-6) — every `*-postgres-live` file against a REAL Postgres, each
+# in its own scratch database. Opt-in: the suite above runs with
+# OPENWOP_SKIP_TESTCONTAINERS=1 and no OPENWOP_PG_TEST_DSN, so these 25 files
+# report SKIPPED in every gate, and a skip reads as a pass (the H59 class). The
+# lane fails a file that skips. Making it required is blocked on Postgres being
+# provisioned on every gate machine (ADR 1200 §SEC-6).
+if [ "${OPENWOP_CI_PG_LIVE:-0}" = "1" ]; then
+  step "backend: real-Postgres lane (every *-postgres-live file, OPENWOP_PG_TEST_DSN)"
+  if [ -z "${OPENWOP_PG_TEST_DSN:-}" ]; then
+    echo "OPENWOP_CI_PG_LIVE=1 needs OPENWOP_PG_TEST_DSN (a superuser DSN on a local or scratch Postgres)." >&2
+    exit 1
+  fi
+  bash "$ROOT/scripts/pg-live-lane.sh"
+else
+  skip "real-Postgres lane (set OPENWOP_CI_PG_LIVE=1 and OPENWOP_PG_TEST_DSN; ADR 1200 SEC-6)"
 fi
 
 if [ "${OPENWOP_CI_LIVE:-0}" = "1" ]; then

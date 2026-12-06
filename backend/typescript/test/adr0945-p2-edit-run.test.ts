@@ -166,10 +166,10 @@ describe('edit-product-scene through a run', () => {
     const media = buildHostSurfaceBundle({ tenantId: TENANT, runId: 'run-hint' }).features.media;
     if (!media?.createAssetFromServeUrl) throw new Error('the media surface is not registered');
     const sha = (b64: string): string => createHash('sha256').update(Buffer.from(b64, 'base64')).digest('hex');
-    const honest = await storeMediaAsset(TENANT, { contentBase64: png('<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20" fill="#123456"/></svg>'), contentType: 'image/png', aiOrigin: { provider: 'mock', op: 'background-remove', runId: 'run-hint', nodeId: 'n', inputSha256: sha(mugB64) } });
+    const honest = await storeMediaAsset(TENANT, { owner: { orgId: TENANT }, contentBase64: png('<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20" fill="#123456"/></svg>'), contentType: 'image/png', aiOrigin: { provider: 'mock', op: 'background-remove', runId: 'run-hint', nodeId: 'n', inputSha256: sha(mugB64) } });
     const a = await media.createAssetFromServeUrl({ orgId, url: honest.url, productId });
     expect((await getAsset(TENANT, orgId, assetIdOf(a)))?.lineage?.grounding?.productId).toBe(productId);
-    const forged = await storeMediaAsset(TENANT, { contentBase64: png('<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20" fill="#654321"/></svg>'), contentType: 'image/png', aiOrigin: { provider: 'mock', op: 'background-remove', runId: 'run-hint', nodeId: 'n', inputSha256: sha(otherPhoto.b64) } });
+    const forged = await storeMediaAsset(TENANT, { owner: { orgId: TENANT }, contentBase64: png('<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20" fill="#654321"/></svg>'), contentType: 'image/png', aiOrigin: { provider: 'mock', op: 'background-remove', runId: 'run-hint', nodeId: 'n', inputSha256: sha(otherPhoto.b64) } });
     const b = await media.createAssetFromServeUrl({ orgId, url: forged.url, productId });
     const grounding = (await getAsset(TENANT, orgId, assetIdOf(b)))?.lineage?.grounding;
     // The source IS in the library, so only the catalog's answer can refuse the hint.

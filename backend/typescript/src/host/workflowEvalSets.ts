@@ -9,11 +9,13 @@
  */
 
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { stripSecretsFromPersisted } from '../byok/ephemeralRunSecrets.js';
 import { sanitizeFreeTextDeep } from '../byok/textRedaction.js';
 import { onWorkflowDeleted, onWorkflowForked } from './workflowsRegistry.js';
 import { moveKeyedRows } from './forkRepoint.js';
 import { registerSubjectEraser } from './subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 import { ERASED, subjectKeyForms } from './subjectErasureRedaction.js';
 import { OpenwopError } from '../types.js';
 
@@ -102,12 +104,18 @@ const sets = new DurableCollection<WorkflowEvalSet>(
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('workflow:eval-set', { // ADR 1169 P2
+  owner: 'host', description: 'An eval set of a workflow: name, promote-gate flag, online scoring settings, the test cases with inputs, pinned outputs and assertions, and the creating user', tenantKey: 'indexed', pii: ['cases', 'createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes it or the workflow is deleted' }, references: [{ field: 'workflowId', target: 'wfreg', onDelete: 'cascade' }],
+});
 const results = new DurableCollection<WorkflowEvalResult>(
   'workflow:eval-result',
   (r) => r.key,
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('workflow:eval-result', { // ADR 1169 P2
+  owner: 'host', description: 'One run of an eval set against a workflow revision: per-case run ids, statuses and assertion details, and the starting user', tenantKey: 'indexed', pii: ['cases', 'startedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the newest 20 results per eval set are kept; deleted with the eval set or the workflow' }, references: [{ field: 'evalSetId', target: 'workflow:eval-set', onDelete: 'cascade' }, { field: 'workflowId', target: 'wfreg', onDelete: 'cascade' }],
+});
 
 const setKey = (tenantId: string, workflowId: string, evalSetId: string): string =>
   `${tenantId}:${encodeURIComponent(workflowId)}:${evalSetId}`;
@@ -300,10 +308,18 @@ export async function listEvalSets(tenantId: string, workflowId: string): Promis
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
+/** Stores keyed under an eval set that live in modules this one cannot import
+ *  (the online-eval day buckets import THIS module). Each runs on delete. */
+const evalSetDeleteHooks: Array<(tenantId: string, workflowId: string, evalSetId: string) => Promise<unknown>> = [];
+export function onEvalSetDeleted(hook: (tenantId: string, workflowId: string, evalSetId: string) => Promise<unknown>): void {
+  if (!evalSetDeleteHooks.includes(hook)) evalSetDeleteHooks.push(hook);
+}
+
 export async function deleteEvalSet(tenantId: string, workflowId: string, evalSetId: string): Promise<boolean> {
   for (const r of await results.listByPrefix(`${setKey(tenantId, workflowId, evalSetId)}:`)) {
     await results.delete(r.key);
   }
+  for (const hook of evalSetDeleteHooks) await hook(tenantId, workflowId, evalSetId);
   return sets.delete(setKey(tenantId, workflowId, evalSetId));
 }
 
@@ -493,8 +509,48 @@ export async function eraseSubjectEvalRows(tenantId: string, subjectKey: string)
   }
 }
 
+/** How many strings `scrubDeep` would change: the read half of its walk. */
+function countMentions(v: unknown, forms: ReadonlySet<string>): number {
+  if (typeof v === 'string') return [...forms].some((f) => f && v.includes(f)) ? 1 : 0;
+  if (Array.isArray(v)) return v.reduce<number>((n, x) => n + countMentions(x, forms), 0);
+  if (v && typeof v === 'object') return Object.values(v).reduce<number>((n, x) => n + countMentions(x, forms), 0);
+  return 0;
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectEvalRows`, matched the
+ * SAME way (this tenant's rows, `subjectKeyForms`; `scrubDeep`'s rule through
+ * `countMentions`):
+ *  - `workflowEvalSets`: each eval set the person created, or whose cases mention
+ *    them: workflow, set, name, whether they created it, and how many case
+ *    strings hold one of their identifiers.
+ *  - `workflowEvalResults`: the same for each eval result they started or that
+ *    mentions them.
+ * The count, not the surrounding text: the eraser replaces only the identifier,
+ * and the rest of a fixture or assertion is run output that is not theirs.
+ * Read only.
+ */
+export async function exportSubjectEvalRows(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const setsOut: unknown[] = [];
+  for (const r of (await sets.listByPrefix(`${tenantId}:`)).filter((x) => x.tenantId === tenantId).sort((a, b) => a.key.localeCompare(b.key))) {
+    const mentions = countMentions(r.cases, forms);
+    const created = r.createdBy !== undefined && forms.has(r.createdBy);
+    if (mentions || created) setsOut.push({ workflowId: r.workflowId, evalSetId: r.evalSetId, name: r.name, createdByThem: created, caseStringsMentioningThem: mentions, createdAt: r.createdAt });
+  }
+  const resultsOut: unknown[] = [];
+  for (const r of (await results.listByPrefix(`${tenantId}:`)).filter((x) => x.tenantId === tenantId).sort((a, b) => a.key.localeCompare(b.key))) {
+    const mentions = countMentions(r.cases, forms);
+    const started = r.startedBy !== undefined && forms.has(r.startedBy);
+    if (mentions || started) resultsOut.push({ workflowId: r.workflowId, evalSetId: r.evalSetId, resultId: r.resultId, status: r.status, startedByThem: started, caseStringsMentioningThem: mentions, startedAt: r.startedAt });
+  }
+  return { ...(setsOut.length ? { workflowEvalSets: setsOut } : {}), ...(resultsOut.length ? { workflowEvalResults: resultsOut } : {}) };
+}
+
 export function registerEvalSetErasure(): void {
   registerSubjectEraser(eraseSubjectEvalRows);
+  registerSubjectExporter(exportSubjectEvalRows, { mirrors: ['eraseSubjectEvalRows'] }); // ADR 1170 P2
 }
 
 // ADR 0789 — eval SETS are the tenant's test cases for "the workflow" and move to

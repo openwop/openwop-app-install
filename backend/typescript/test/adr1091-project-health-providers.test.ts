@@ -24,10 +24,10 @@ beforeEach(() => { __resetProjectHealthProviders(); });
 async function firm(): Promise<{ tenantId: string; owner: Client; ownerId: string; orgId: string; viewer: Client }> {
   const tenantId = `org:h1091-${Date.now()}-${n++}`;
   const owner = makeClient(() => BASE);
-  const ownerId = (await owner.post(`${H}/test/login`, { email: `o-${Date.now()}-${n++}@acme.test`, tenantId })).body.user.userId as string;
-  const orgId = (await owner.post(`${H}/orgs`, { name: 'Studio' })).body.orgId as string;
+  const ownerId = (await owner.post<{ user: { userId: string } }>(`${H}/test/login`, { email: `o-${Date.now()}-${n++}@acme.test`, tenantId })).body.user.userId;
+  const orgId = (await owner.post<{ orgId: string }>(`${H}/orgs`, { name: 'Studio' })).body.orgId;
   const viewer = makeClient(() => BASE);
-  const viewerId = (await viewer.post(`${H}/test/login`, { email: `v-${Date.now()}-${n++}@acme.test`, tenantId })).body.user.userId as string;
+  const viewerId = (await viewer.post<{ user: { userId: string } }>(`${H}/test/login`, { email: `v-${Date.now()}-${n++}@acme.test`, tenantId })).body.user.userId;
   await owner.post(`${H}/test/orgs/${encodeURIComponent(orgId)}/members`, { displayName: 'Vic', subject: viewerId, roles: ['viewer'] });
   return { tenantId, owner, ownerId, orgId, viewer };
 }
@@ -48,7 +48,7 @@ describe('ADR 1091 — project health providers', () => {
     expect(r.status).toBe(200);
     expect(r.body).toMatchObject({ manual: 'on-track', computed: { level: 'at-risk', reason: 'Two decisions are late.', source: 'Test records', providerId: 'real' }, failed: ['throws', 'invalid'] });
     // The single-project read carries it too, so the page needs no second request.
-    expect((await f.owner.get(`${H}/projects/${encodeURIComponent(p.id)}`)).body.computedHealth).toMatchObject({ level: 'at-risk', providerId: 'real' });
+    expect((await f.owner.get<{ computedHealth?: unknown }>(`${H}/projects/${encodeURIComponent(p.id)}`)).body.computedHealth).toMatchObject({ level: 'at-risk', providerId: 'real' });
   });
 
   it('no providers: computed is null; a private project hides from a non-member', async () => {

@@ -202,7 +202,7 @@ export OPENWOP_REQUIRE_WASI=1
 
 TG() { OPENWOP_TRACEGATE_ROOT="$WORK" node "$ROOT/scripts/tracegate.mjs" "$@"; }
 
-# recheck_misses <lane> <dir> <run> — the gate's tg_recheck_misses, for the daemon.
+# recheck_misses <lane> <dir> <run> — the gate's miss re-check, for the daemon (the gate's tg_recheck_reds also re-runs ordinary reds; the nightly does not).
 # A MISS suspends the lane for 14 days. The gate re-runs each miss ONCE, alone, at
 # the same tree, and triages a pass as `flake`; the daemon did not, so a nightly
 # miss stayed untriaged and suspended enforcement for everyone (four on

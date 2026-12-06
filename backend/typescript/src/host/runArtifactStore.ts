@@ -28,6 +28,7 @@
  */
 
 import { DurableCollection, hostExtStorage } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { runClientStamp } from './runClientOrg.js';
 import { getOrg } from './accessControlService.js';
 import { createLogger } from '../observability/logger.js';
@@ -92,6 +93,9 @@ export interface RunArtifactRecord {
 }
 
 const runArtifacts = new DurableCollection<RunArtifactRecord>('runartifact', (a) => a.artifactKey);
+declareCollection('runartifact', { // ADR 1169 P2
+  owner: 'host', description: 'One artifact a run node produced or announced: title, kind, format, the serialized output body, its artifact type, or a link to the media asset or document that holds it', tenantKey: 'field', pii: ['content'], erasure: 'tenant-only', retention: { kind: 'permanent', reason: 'kept with its run; deleted by the run delete and by the terminal-run retention sweep in both storage adapters' }, references: [{ field: 'runId', target: 'run', onDelete: 'cascade' }, { field: 'linkedArtifactId', target: 'media:asset', onDelete: 'keep' }],
+});
 
 export function runArtifactKey(runId: string, nodeId: string): string {
   return `${runId}:${nodeId}`;
@@ -423,7 +427,7 @@ async function mintMedia(input: PersistRunArtifactInput, b64: MediaBytes): Promi
   const orgId = await artifactOrg(input);
   const estBytes = Math.floor((b64.contentBase64.length * 3) / 4);
   await assertOrgCapacity(input.tenantId, orgId, estBytes); // throws if over org quota → caller catches
-  const stored = await putMediaBytes(input.tenantId, { contentBase64: b64.contentBase64, contentType: b64.contentType });
+  const stored = await putMediaBytes(input.tenantId, { contentBase64: b64.contentBase64, contentType: b64.contentType, owner: { orgId } }); // ADR 1211 D4 — the library row's org
   const asset = await createAsset({
     tenantId: input.tenantId,
     orgId,

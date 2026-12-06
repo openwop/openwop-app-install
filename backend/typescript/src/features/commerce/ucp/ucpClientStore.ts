@@ -18,6 +18,7 @@
  */
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { hashToken, mintToken } from '../../../host/capabilityToken.js';
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
 import { OpenwopError } from '../../../types.js';
 import { cleanString } from '../../../host/boundedStrings.js';
@@ -43,7 +44,14 @@ interface UcpToken {
 export interface UcpPrincipal { tenantId: string; orgId: string; clientId: string; subject: string; scopes: UcpScope[] }
 
 const clients = new DurableCollection<UcpClient>('commerce:ucp-client', (c) => c.clientId, undefined, (c) => c.tenantId);
+declareCollection('commerce:ucp-client', { // ADR 1169 P2
+  owner: 'commerce', description: 'An inbound UCP agent OAuth client of a merchant org: agent name, hashed secret and scopes', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept until an operator deletes the client' },
+});
 const tokens = new DurableCollection<UcpToken>('commerce:ucp-token', (t) => t.tokenHash, undefined, (t) => t.tenantId);
+declareCollection('commerce:ucp-token', { // ADR 1169 P2
+  owner: 'commerce', description: 'An issued UCP bearer token, stored hashed, with its client, org, subject and scopes', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'scratch', hours: 1 },
+  references: [{ field: 'clientId', target: 'commerce:ucp-client', onDelete: 'cascade' }],
+});
 
 const nowIso = (): string => new Date().toISOString();
 const eq = (a: string, b: string): boolean => { const x = Buffer.from(a); const y = Buffer.from(b); return x.length === y.length && timingSafeEqual(x, y); };

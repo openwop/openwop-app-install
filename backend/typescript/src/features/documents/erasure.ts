@@ -44,6 +44,7 @@ import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { registerRetentionPurger, purgeRowsByAge } from '../../host/retentionPurger.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { createLogger } from '../../observability/logger.js';
 import { mutateDocument, deleteDocument, type DocumentRecord, type DocumentVersion, type DocumentTemplate } from './documentsService.js';
 import { getRetentionHold } from '../../host/retentionHold.js';
@@ -164,6 +165,7 @@ export async function eraseDocumentSubject(tenantId: string, subjectKey: string)
 
 export function registerDocumentsErasure(): void {
   registerSubjectEraser(eraseDocumentSubject);
+  registerSubjectExporter(exportDocumentSubject, { mirrors: ['eraseDocumentSubject'] });
 
   // R3 (the R2 known-open) — age-based retention now REACHES document versions.
   // R2 deferred this because "the correct retention age for a business document
@@ -202,4 +204,53 @@ export function registerDocumentsErasure(): void {
   // document version's `content` is exactly comments' `body` case — prose a
   // person wrote, which may name people.
   declarePiiFields('documents:version', ['content']);
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseDocumentSubject`, matched the
+ * SAME way (exact key equality on the same fields):
+ *  - `documents`: documents the person owns, created, last updated or produced.
+ *    The header (id, kind, title, status, times) and their attribution;
+ *    `createdBy`/`updatedBy`/`producedBy` that name someone else become the
+ *    `other-participant` marker;
+ *  - `documentVersions`: versions the person produced, with the content they
+ *    wrote. Rendered-media capability tokens and the idempotency key are left out;
+ *  - `documentTemplates`: templates the person created.
+ * Read only.
+ */
+export async function exportDocumentSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const mask = (v: string): string => (v === subjectKey ? v : 'other-participant');
+  const docRows: unknown[] = [];
+  for (const d of await docs.list()) {
+    if (d.tenantId !== tenantId) continue;
+    const owned = d.ownerSubject?.kind === 'user' && d.ownerSubject.id === subjectKey;
+    const authored = d.createdBy === subjectKey || d.updatedBy === subjectKey;
+    const produced = d.provenance?.producedBy?.kind === 'user' && d.provenance.producedBy.id === subjectKey;
+    if (!owned && !authored && !produced) continue;
+    const pb = d.provenance?.producedBy;
+    docRows.push({
+      documentId: d.documentId, orgId: d.orgId, kind: d.kind, format: d.format, title: d.title, status: d.status,
+      createdAt: d.createdAt, updatedAt: d.updatedAt,
+      createdBy: mask(d.createdBy), updatedBy: mask(d.updatedBy),
+      ...(owned ? { ownerSubject: d.ownerSubject } : {}),
+      ...(pb ? { producedBy: { kind: pb.kind, id: pb.kind === 'user' ? mask(pb.id) : pb.id } } : {}),
+    });
+  }
+  const versionRows: unknown[] = [];
+  for (const v of await versions.list()) {
+    if (v.tenantId !== tenantId) continue;
+    if (!(v.producedBy?.kind === 'user' && v.producedBy.id === subjectKey)) continue;
+    versionRows.push({ versionId: v.versionId, documentId: v.documentId, orgId: v.orgId, version: v.version, content: v.content, producedBy: v.producedBy, createdAt: v.createdAt });
+  }
+  const templateRows: unknown[] = [];
+  for (const t of await templates.list()) {
+    if (t.tenantId !== tenantId || t.createdBy !== subjectKey) continue;
+    templateRows.push(t);
+  }
+  return {
+    ...(docRows.length ? { documents: docRows } : {}),
+    ...(versionRows.length ? { documentVersions: versionRows } : {}),
+    ...(templateRows.length ? { documentTemplates: templateRows } : {}),
+  };
 }

@@ -23,6 +23,7 @@ import { Awareness, applyAwarenessUpdate, encodeAwarenessUpdate, removeAwareness
 import type { WebSocket } from 'ws';
 import { randomUUID } from 'node:crypto';
 import { DurableCollection, publishHostExtEvent, subscribeHostExtEvent } from '../hostExtPersistence.js';
+import { declareCollection } from '../dataCatalog.js';
 import { createLogger } from '../../observability/logger.js';
 import { collabCanvasType } from './collabRegistry.js';
 import { defaultDeriveState, replaceRootFromState, type CollabShape } from './collabStateMirror.js';
@@ -66,6 +67,9 @@ const snapshots = new DurableCollection<CollabSnapshot>(
   },
   (s) => s.tenantId ?? UNTAGGED_TENANT,
 );
+declareCollection('collab:snapshot', { // ADR 1169 P2
+  owner: 'host', description: 'The persisted CRDT state of one live-collaboration canvas or workflow room: base64 bytes with no author field', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'deleted with its canvas or workflow, or when an external write invalidates it' }, references: [{ field: 'canvasId', target: 'canvas', onDelete: 'cascade' }],
+});
 
 // ── Phase 1b-ii — cross-instance fan-out (signal-not-payload) ──────────────
 // The Postgres NOTIFY payload is capped at 8 KB, and a Yjs update can exceed it,
@@ -81,6 +85,9 @@ const INSTANCE_ID = randomUUID();
 const FANOUT_PRUNE_MS = 30_000;
 interface CollabUpdate { updateId: string; canvasId: string; tenantId?: string; update: string; createdAt: string }
 const collabUpdates = new DurableCollection<CollabUpdate>('collab:update', (u) => u.updateId, undefined, (u) => u.tenantId ?? UNTAGGED_TENANT);
+declareCollection('collab:update', { // ADR 1169 P2
+  owner: 'host', description: 'One fanned-out CRDT edit of a collaboration room, held for peers on other instances to fetch', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'scratch', hours: 1 },
+});
 let fanoutSubscribed = false;
 
 /** Publish a genuinely-local edit to the other instances (signal-not-payload). */
@@ -293,6 +300,9 @@ export function hasLiveRoom(canvasId: string): boolean { return rooms.has(canvas
 // invalidates the store out from under a live room — a silent lost update.
 interface CollabLease { id: string; canvasId: string; tenantId?: string; instanceId: string; expiresAt: string }
 const leases = new DurableCollection<CollabLease>('collab:lease', (l) => l.id, undefined, (l) => l.tenantId ?? UNTAGGED_TENANT);
+declareCollection('collab:lease', { // ADR 1169 P2
+  owner: 'host', description: 'The liveness lease of one collaboration room on one server instance', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'scratch', hours: 1 },
+});
 const LEASE_TTL_MS = 60_000;
 const LEASE_REFRESH_MS = 20_000;
 let leaseTimer: ReturnType<typeof setInterval> | null = null;

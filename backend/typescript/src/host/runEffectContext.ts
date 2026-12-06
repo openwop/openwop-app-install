@@ -107,7 +107,8 @@ export type EffectKind =
   | 'email'
   | 'payment'
   | 'dispatch'
-  | 'blob-write';
+  | 'blob-write'
+  | 'cms-write';
 
 export interface RunEffectContext {
   readonly runId: string;

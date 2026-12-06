@@ -17,6 +17,7 @@
 import { managedUsageBucket } from '../providers/managedUsageScope.js';
 import type { Storage } from '../storage/storage.js';
 import { DurableCollection } from '../host/hostExtPersistence.js';
+import { declareCollection } from '../host/dataCatalog.js';
 import { createLogger } from '../observability/logger.js';
 
 const log = createLogger('aiProviders.mediaBudget');
@@ -155,6 +156,9 @@ function capForKind(resolved: { tts: number; stt: number; images: number; video:
 // so existing rows, the GEN-6 tenant purge, and the GEN-1b fold keep working.
 interface ImageCount { key: string; tenantId: string; count: number }
 const imageCounts = new DurableCollection<ImageCount>('imagegen:budget', (c) => c.key);
+declareCollection('imagegen:budget', { // ADR 1169 P2
+  owner: 'host', description: 'The number of images one tenant generated on one UTC day, counted against the daily image cap', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per tenant per day; no age-out is registered, so rows are deleted only by tenant teardown' },
+});
 
 async function imagesUsedToday(tenantId: string): Promise<number> {
   return (await imageCounts.get(`${tenantId}:${todayUtc()}`))?.count ?? 0;
@@ -175,6 +179,9 @@ async function recordImagesUsed(tenantId: string, n: number): Promise<void> {
 // (a count does not justify an SQL migration). Video is metered per JOB. ──
 interface VideoCount { key: string; tenantId: string; count: number }
 const videoCounts = new DurableCollection<VideoCount>('creative-video:budget', (c) => c.key);
+declareCollection('creative-video:budget', { // ADR 1169 P2
+  owner: 'host', description: 'The number of video jobs one tenant started on one UTC day, counted against the daily video cap', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per tenant per day; no age-out is registered, so rows are deleted only by tenant teardown' },
+});
 
 async function videoUsedToday(tenantId: string): Promise<number> {
   return (await videoCounts.get(`${tenantId}:${todayUtc()}`))?.count ?? 0;

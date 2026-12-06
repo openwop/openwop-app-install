@@ -11,6 +11,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { cleanString, optionalCleanString } from '../../host/boundedStrings.js';
 import { createLogger } from '../../observability/logger.js';
@@ -28,7 +29,13 @@ const MAX = {
 const log = createLogger('creative-briefs');
 
 const briefs = new DurableCollection<CreativeBrief>('creative-briefs:brief', (b) => `${b.tenantId}:${b.orgId}:${b.briefId}`);
+declareCollection('creative-briefs:brief', { // ADR 1169 P2
+  owner: 'creative-briefs', description: 'One visual creative brief of an org: scene, composition, palette, directions, mood board of media assets, platform spec, status and content revision', tenantKey: 'id-prefix', pii: ['createdBy', 'updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'org creative record, kept until the brief is deleted' }, references: [{ field: 'campaignBriefId', target: 'campaign-brief:brief', onDelete: 'keep' }],
+});
 const versions = new DurableCollection<CreativeBriefVersion>('creative-briefs:version', (v) => `${v.tenantId}:${v.orgId}:${v.versionId}`);
+declareCollection('creative-briefs:version', { // ADR 1169 P2
+  owner: 'creative-briefs', description: 'An immutable snapshot of the content fields of one creative brief revision, with who captured it', tenantKey: 'id-prefix', pii: ['capturedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'revision history, capped at the newest 50 per brief and deleted with the brief' }, references: [{ field: 'briefId', target: 'creative-briefs:brief', onDelete: 'cascade' }],
+});
 
 const nowIso = (): string => new Date().toISOString();
 const str = (v: unknown, max: number = MAX.str): string | undefined => optionalCleanString(v, max);
@@ -427,4 +434,13 @@ export function extractBriefContent(input: { title?: string; assetType?: string;
 export async function __clearCreativeBriefs(): Promise<void> {
   for (const b of await briefs.list()) await briefs.delete(`${b.tenantId}:${b.orgId}:${b.briefId}`);
   for (const v of await versions.list()) await versions.delete(`${v.tenantId}:${v.orgId}:${v.versionId}`);
+}
+
+/** ADR 1170 P2 — the read twin of `tombstoneBriefActors`: the tenant's briefs and
+ *  version snapshots, over the same prefixes and tenant check. Read only. */
+export async function listBriefRowsForSubjectExport(tenantId: string): Promise<{ briefs: CreativeBrief[]; versions: CreativeBriefVersion[] }> {
+  return {
+    briefs: (await briefs.listByPrefix(`${tenantId}:`)).filter((b) => b.tenantId === tenantId),
+    versions: (await versions.listByPrefix(`${tenantId}:`)).filter((v) => v.tenantId === tenantId),
+  };
 }

@@ -1,0 +1,259 @@
+/**
+ * ADR 1168 — media bytes live in the blob backend, not in `host_ext_kv`.
+ *
+ * WHY THIS EXISTS. Every upload and every generated image used to be a base64
+ * string inside a `media:bytes` row — inside the one Postgres table every
+ * feature shares — even on a host with an object store selected. This file pins
+ * the move: where new bytes go, that every read path still returns them, that
+ * the row never silently gets the bytes copied back into it, that deleting an
+ * asset removes its object, and that rows written before the upgrade are moved
+ * without ever dropping the only copy.
+ *
+ * Runs on the real SQLite adapter and the real in-process blob surface, forced
+ * on with `OPENWOP_MEDIA_BYTES=blob` (in production `auto` selects it when a
+ * durable blob backend is configured).
+ *
+ * Red when: bytes stay in the row under the blob target (1); a read stops
+ * hydrating (1, 2); an expiry change writes the bytes back inline (3); a delete
+ * or an expiry leaves the object behind (4, 5); the default target moves off
+ * inline with no durable backend (6); a blob outage fails the store instead of
+ * falling back (7); the mover drops an inline copy it did not verify, moves an
+ * expired row, or is not idempotent (8, 9); teardown leaves a tenant's objects
+ * (10); a replay refuses the store (11).
+ */
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { openStorage } from '../src/storage/index.js';
+import { initHostExtPersistence, DurableCollection } from '../src/host/hostExtPersistence.js';
+import {
+  storeMediaAsset,
+  resolveMediaAsset,
+  deleteMediaAsset,
+  extendMediaAssetExpiry,
+  capMediaAssetExpiry,
+  mediaBytesTarget,
+  MEDIA_BYTES_DEFAULT,
+  mediaBlobKey,
+  moveInlineMediaBytesPage,
+  countInlineMediaBytes,
+  purgeTenantMediaBlobs,
+  buildHostSurfaceBundle,
+  initInMemorySurfaces,
+} from '../src/host/inMemorySurfaces.js';
+import { runBackfillSlice, isBackfillDone, __resetBackfillsForTests } from '../src/host/backfill/backfillRunner.js';
+import { mediaBytesBackfill, registerMediaBytesBackfill } from '../src/host/backfill/mediaBytesBackfill.js';
+import { runWithEffectContext } from '../src/host/runEffectContext.js';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+interface StoredRow { token: string; tenantId: string; contentBase64: string; bytesAt?: 'blob'; contentType: string; bytes: number; expiresAtMs: number; storedAtMs?: number }
+const rows = (): DurableCollection<StoredRow> => new DurableCollection<StoredRow>('media:bytes', (e) => e.token);
+const PNG = Buffer.from('a fake png, long enough to be worth moving').toString('base64');
+const JPG = Buffer.from('a different fake jpeg body').toString('base64');
+const MEDIA_ROOT = '__openwop_media_bytes__';
+
+/** The media object as the blob backend holds it, read through a host bundle
+ *  for the media root — the same backend `storeMediaAsset` wrote to. */
+async function objectFor(tenantId: string, token: string): Promise<string | null> {
+  const got = (await buildHostSurfaceBundle({ tenantId: MEDIA_ROOT }).storage.blob.get({ key: mediaBlobKey(tenantId, token) })) as { found?: boolean; contentBase64?: string };
+  return got.found ? (got.contentBase64 ?? null) : null;
+}
+
+let surfacesReady = false;
+beforeEach(async () => {
+  __resetBackfillsForTests();
+  initHostExtPersistence(await openStorage('memory://'));
+  if (!surfacesReady) { initInMemorySurfaces({ dataDir: mkdtempSync(join(tmpdir(), 'adr1168-')) }); surfacesReady = true; }
+  process.env.OPENWOP_MEDIA_BYTES = 'blob';
+});
+afterEach(() => {
+  delete process.env.OPENWOP_MEDIA_BYTES;
+  __resetBackfillsForTests();
+});
+
+describe('ADR 1168 — new media bytes go to the blob backend', () => {
+  it('1. the row keeps metadata only; the object holds the bytes; a read returns them', async () => {
+    const r = await storeMediaAsset('tA', { owner: { orgId: 'tA' }, contentBase64: PNG, contentType: 'image/png' });
+    const stored = await rows().get(r.token);
+    expect(stored).toMatchObject({ tenantId: 'tA', contentBase64: '', bytesAt: 'blob', contentType: 'image/png', bytes: Buffer.byteLength(PNG, 'base64') });
+    expect(await objectFor('tA', r.token)).toBe(PNG);
+    expect(await resolveMediaAsset(r.token)).toMatchObject({ tenantId: 'tA', contentBase64: PNG, contentType: 'image/png' });
+    expect(r.bytes).toBe(Buffer.byteLength(PNG, 'base64'));
+  });
+
+  it('2. an inline row written before the upgrade still resolves, unchanged', async () => {
+    await rows().put({ token: 'legacy-inline', tenantId: 'tA', contentBase64: JPG, contentType: 'image/jpeg', bytes: 5, expiresAtMs: Date.now() + 60_000 });
+    expect((await resolveMediaAsset('legacy-inline'))?.contentBase64).toBe(JPG);
+    expect((await rows().get('legacy-inline'))?.bytesAt).toBeUndefined();
+  });
+
+  it('3. extending or capping the expiry never copies the bytes back into the row', async () => {
+    const r = await storeMediaAsset('tA', { owner: { orgId: 'tA' }, contentBase64: PNG, contentType: 'image/png', ttlSeconds: 60 });
+    const later = Date.now() + 10 * 60_000;
+    expect(await extendMediaAssetExpiry('tA', r.token, later)).toBe(true);
+    expect(await rows().get(r.token)).toMatchObject({ contentBase64: '', bytesAt: 'blob', expiresAtMs: later });
+    const sooner = Date.now() + 5 * 60_000;
+    expect(await capMediaAssetExpiry('tA', r.token, sooner)).toBe(true);
+    expect(await rows().get(r.token)).toMatchObject({ contentBase64: '', bytesAt: 'blob', expiresAtMs: sooner });
+    // Still served, and a foreign tenant still cannot touch it.
+    expect((await resolveMediaAsset(r.token))?.contentBase64).toBe(PNG);
+    expect(await extendMediaAssetExpiry('tOther', r.token, later + 1)).toBe(false);
+    expect(await capMediaAssetExpiry('tOther', r.token, 1)).toBe(false);
+  });
+
+  it('4. deleting an asset removes its object; a foreign tenant removes nothing', async () => {
+    const r = await storeMediaAsset('tA', { owner: { orgId: 'tA' }, contentBase64: PNG, contentType: 'image/png' });
+    expect(await deleteMediaAsset('tOther', r.token)).toBe(false);
+    expect(await objectFor('tA', r.token)).toBe(PNG);
+    expect(await deleteMediaAsset('tA', r.token)).toBe(true);
+    expect(await objectFor('tA', r.token)).toBeNull();
+    expect(await rows().get(r.token)).toBeNull();
+    expect(await resolveMediaAsset(r.token)).toBeNull();
+  });
+
+  it('5. an expired asset is removed with its object on the next read', async () => {
+    const r = await storeMediaAsset('tA', { owner: { orgId: 'tA' }, contentBase64: PNG, contentType: 'image/png' });
+    const stored = (await rows().get(r.token))!;
+    await rows().put({ ...stored, expiresAtMs: Date.now() - 1 });
+    expect(await resolveMediaAsset(r.token)).toBeNull();
+    expect(await rows().get(r.token)).toBeNull();
+    expect(await objectFor('tA', r.token)).toBeNull();
+  });
+
+  it('6. the default target is INLINE (reader ships first), `auto` needs a durable backend, and `inline` is honoured', async () => {
+    delete process.env.OPENWOP_MEDIA_BYTES;
+    // Review H1: this release defaults to inline whatever the backend, so an old
+    // binary in a rolling deploy or after a rollback never meets a moved row.
+    expect(MEDIA_BYTES_DEFAULT).toBe('inline');
+    expect(mediaBytesTarget()).toBe('inline');
+    process.env.OPENWOP_MEDIA_BYTES = 'auto';
+    expect(mediaBytesTarget()).toBe('inline'); // the test host selects the memory blob
+    delete process.env.OPENWOP_MEDIA_BYTES;
+    const r = await storeMediaAsset('tA', { owner: { orgId: 'tA' }, contentBase64: PNG, contentType: 'image/png' });
+    expect(await rows().get(r.token)).toMatchObject({ contentBase64: PNG });
+    expect((await rows().get(r.token))?.bytesAt).toBeUndefined();
+    expect(await objectFor('tA', r.token)).toBeNull();
+    expect(registerMediaBytesBackfill()).toBe(false); // nowhere to move bytes to
+
+    process.env.OPENWOP_MEDIA_BYTES = 'inline';
+    expect(mediaBytesTarget()).toBe('inline');
+    process.env.OPENWOP_MEDIA_BYTES = 'blob';
+    expect(mediaBytesTarget()).toBe('blob');
+    expect(registerMediaBytesBackfill()).toBe(true);
+  });
+
+  it('7. a row that points at a missing object resolves to null and keeps its pointer', async () => {
+    const r = await storeMediaAsset('tA', { owner: { orgId: 'tA' }, contentBase64: PNG, contentType: 'image/png' });
+    await buildHostSurfaceBundle({ tenantId: MEDIA_ROOT }).storage.blob.delete({ key: mediaBlobKey('tA', r.token) });
+    expect(await resolveMediaAsset(r.token)).toBeNull();
+    // NOT deleted: a transient read failure must not destroy the pointer.
+    expect(await rows().get(r.token)).toMatchObject({ bytesAt: 'blob' });
+  });
+});
+
+describe('ADR 1168 — moving bytes written before the upgrade', () => {
+  it('8. the conversion moves inline rows, removes expired ones, and is idempotent', async () => {
+    const live = Date.now() + 60 * 60_000;
+    await rows().put({ token: 'old-1', tenantId: 'tA', contentBase64: PNG, contentType: 'image/png', bytes: 10, expiresAtMs: live });
+    await rows().put({ token: 'old-2', tenantId: 'tB', contentBase64: JPG, contentType: 'image/jpeg', bytes: 20, expiresAtMs: live });
+    await rows().put({ token: 'old-expired', tenantId: 'tA', contentBase64: PNG, contentType: 'image/png', bytes: 10, expiresAtMs: Date.now() - 1 });
+    const fresh = await storeMediaAsset('tA', { owner: { orgId: 'tA' }, contentBase64: PNG, contentType: 'image/png' }); // already external
+    expect(await countInlineMediaBytes()).toEqual({ rows: 3, bytes: 40, external: 1 });
+    expect(await mediaBytesBackfill.remaining!(await openStorage('memory://'))).toBe(3);
+
+    // batchSize 10 ⇒ a window of ONE row per batch: proves the cursor walks.
+    const storage = await openStorage('memory://');
+    const out = await runBackfillSlice(storage, mediaBytesBackfill, { batchSize: 10, batchDelayMs: 0, sleep: async () => {} });
+    expect(out.outcome).toBe('done');
+    expect(out.processed).toBe(2);
+    expect(await isBackfillDone(storage, mediaBytesBackfill.id)).toBe(true);
+
+    expect(await rows().get('old-1')).toMatchObject({ contentBase64: '', bytesAt: 'blob' });
+    expect(await rows().get('old-2')).toMatchObject({ contentBase64: '', bytesAt: 'blob' });
+    expect(await rows().get('old-expired')).toBeNull();
+    expect(await objectFor('tA', 'old-1')).toBe(PNG);
+    expect(await objectFor('tB', 'old-2')).toBe(JPG);
+    expect((await resolveMediaAsset('old-1'))?.contentBase64).toBe(PNG);
+    expect((await resolveMediaAsset(fresh.token))?.contentBase64).toBe(PNG);
+    expect(await countInlineMediaBytes()).toEqual({ rows: 0, bytes: 0, external: 3 });
+
+    // A second full pass moves nothing.
+    expect(await moveInlineMediaBytesPage(null, 100)).toMatchObject({ moved: 0, cursor: null });
+  });
+
+  it('8b. a corrupt row mid-page does not end the pass early (grade-code MIG-2)', async () => {
+    const storage = await openStorage('memory://');
+    initHostExtPersistence(storage);
+    const live = Date.now() + 60 * 60_000;
+    await rows().put({ token: 'm-a', tenantId: 'tA', contentBase64: PNG, contentType: 'image/png', bytes: 10, expiresAtMs: live });
+    await storage.kvSet('hostext:media:bytes:m-b', '{not json');
+    await rows().put({ token: 'm-c', tenantId: 'tA', contentBase64: JPG, contentType: 'image/jpeg', bytes: 20, expiresAtMs: live });
+    // A window of two keys: [m-a, m-b(corrupt)] decodes to ONE item, which is not the end.
+    const first = await moveInlineMediaBytesPage(null, 2);
+    expect(first).toMatchObject({ moved: 1, cursor: 'm-b' });
+    const second = await moveInlineMediaBytesPage(first.cursor, 2);
+    expect(second).toMatchObject({ moved: 1, cursor: null });
+    expect(await rows().get('m-c')).toMatchObject({ contentBase64: '', bytesAt: 'blob' });
+    // A window of only the corrupt key still advances past it.
+    expect(await moveInlineMediaBytesPage('m-a', 1)).toMatchObject({ moved: 0, cursor: 'm-b' });
+  });
+
+  it('9. a row that changed during the move keeps its inline bytes (no copy is dropped unverified)', async () => {
+    const live = Date.now() + 60 * 60_000;
+    await rows().put({ token: 'racy', tenantId: 'tA', contentBase64: PNG, contentType: 'image/png', bytes: 10, expiresAtMs: live });
+    // Interpose: after the mover reads the page, the row's expiry changes.
+    const real = DurableCollection.prototype.compareAndSwap;
+    let raced = false;
+    DurableCollection.prototype.compareAndSwap = async function (this: DurableCollection<StoredRow>, expected: StoredRow | null, next: StoredRow): Promise<boolean> {
+      if (!raced && expected?.token === 'racy') {
+        raced = true;
+        await rows().put({ ...expected, expiresAtMs: live + 1 });
+      }
+      return real.call(this, expected, next) as Promise<boolean>;
+    } as typeof real;
+    try {
+      const out = await moveInlineMediaBytesPage(null, 100);
+      expect(out).toMatchObject({ moved: 0, skipped: 1 });
+    } finally {
+      DurableCollection.prototype.compareAndSwap = real;
+    }
+    // The inline copy is intact and the newer expiry survived.
+    expect(await rows().get('racy')).toMatchObject({ contentBase64: PNG, expiresAtMs: live + 1 });
+    expect((await rows().get('racy'))?.bytesAt).toBeUndefined();
+    // The next pass moves it.
+    expect(await moveInlineMediaBytesPage(null, 100)).toMatchObject({ moved: 1 });
+    expect((await resolveMediaAsset('racy'))?.contentBase64).toBe(PNG);
+  });
+
+  it('10. tenant teardown removes that tenant\'s objects and no one else\'s', async () => {
+    // Tenants of their own: the in-process blob store is shared by every case
+    // in this file, so a reused id would count other cases' objects.
+    const a1 = await storeMediaAsset('purge-a', { owner: { orgId: 'purge-a' }, contentBase64: PNG, contentType: 'image/png' });
+    const a2 = await storeMediaAsset('purge-a', { owner: { orgId: 'purge-a' }, contentBase64: JPG, contentType: 'image/jpeg' });
+    const b1 = await storeMediaAsset('purge-b', { owner: { orgId: 'purge-b' }, contentBase64: PNG, contentType: 'image/png' });
+    // A tenant id that is a PREFIX of another must not match it.
+    const ab = await storeMediaAsset('purge-a2', { owner: { orgId: 'purge-a2' }, contentBase64: PNG, contentType: 'image/png' });
+    expect(await purgeTenantMediaBlobs('purge-a')).toBe(2);
+    expect(await objectFor('purge-a', a1.token)).toBeNull();
+    expect(await objectFor('purge-a', a2.token)).toBeNull();
+    expect(await objectFor('purge-b', b1.token)).toBe(PNG);
+    expect(await objectFor('purge-a2', ab.token)).toBe(PNG);
+  });
+});
+
+describe('ADR 1168 — replay', () => {
+  it('11. storing media during a REPLAY is not refused (it is host bookkeeping, as the KV row was)', async () => {
+    // A node's own `storage.blob.put` IS refused on replay; this proves the two
+    // are distinguished, with the control alongside.
+    const stored = await runWithEffectContext({ runId: 'run-replay', replaying: true }, async () => {
+      const r = await storeMediaAsset('tA', { owner: { orgId: 'tA' }, contentBase64: PNG, contentType: 'image/png' });
+      const nodePut = await Promise.resolve()
+        .then(() => buildHostSurfaceBundle({ tenantId: 'tA' }).storage.blob.put({ key: 'node-key', contentBase64: PNG, contentType: 'image/png' }))
+        .then(() => 'allowed', (e: unknown) => (e instanceof Error ? e.name : 'error'));
+      return { token: r.token, nodePut };
+    });
+    expect(stored.nodePut).toBe('ReplayEffectError');
+    expect(await rows().get(stored.token)).toMatchObject({ bytesAt: 'blob' });
+    expect((await resolveMediaAsset(stored.token))?.contentBase64).toBe(PNG);
+  });
+});

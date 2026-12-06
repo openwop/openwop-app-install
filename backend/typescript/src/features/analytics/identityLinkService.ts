@@ -19,7 +19,9 @@
  */
 
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { registerSubjectEraser, registerSubjectKeyResolver } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { cleanString } from '../../host/boundedStrings.js';
 import { registerRetentionPurger, purgeRowsByAge } from '../../host/retentionPurger.js';
@@ -40,6 +42,9 @@ export interface IdentityLink {
 const MAX_KEY = 1024;
 
 const links = new DurableCollection<IdentityLink>('analytics:identity-link', (l) => l.key);
+declareCollection('analytics:identity-link', { // ADR 1169 P2
+  owner: 'analytics', description: 'The deterministic link from one anonymous analytics session key to a CRM contact id, with its source (form submit or email click)', tenantKey: 'id-prefix', pii: ['sessionKey', 'contactId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges links older than it' },
+});
 
 const keyOf = (tenantId: string, sessionKey: string): string => `${tenantId}::${sessionKey}`;
 
@@ -145,6 +150,23 @@ async function identityLinkEraser(tenantId: string, subjectKey: string): Promise
 // for `sessionKey`: a global leaf-key mask on these names corrupts live log sites.
 declarePiiFields('analytics.identity-link', ['sessionKey', 'contactId'], { maskGloballyByFieldName: false });
 registerSubjectEraser(identityLinkEraser);
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `identityLinkEraser` (`eraseSubjectLinks`),
+ * matched the SAME way (this tenant's `${tenantId}::` rows, exact equality on
+ * `sessionKey` or `contactId`):
+ *  - `analyticsIdentityLinks`: each analytics session tied to the person's CRM
+ *    contact: session, contact, how it was linked and when. Read only.
+ */
+export async function exportIdentityLinksSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const out = (await links.listByPrefix(`${tenantId}::`))
+    .filter((l) => l.tenantId === tenantId && (l.sessionKey === subjectKey || l.contactId === subjectKey))
+    .sort((a, b) => a.at.localeCompare(b.at) || a.key.localeCompare(b.key))
+    .map((l) => ({ sessionKey: l.sessionKey, contactId: l.contactId, source: l.source, at: l.at }));
+  return out.length ? { analyticsIdentityLinks: out } : {};
+}
+registerSubjectExporter(exportIdentityLinksSubject, { mirrors: ['identityLinkEraser'] });
 
 // ADR 0857 D4 (was ANLWF-12) — the most re-identifying artifact this feature holds had
 // no age-out: only erasure or tenant teardown ever removed a row. Aged on `at` (a

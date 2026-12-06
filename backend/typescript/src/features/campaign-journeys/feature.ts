@@ -13,11 +13,13 @@ import { registerJourneyExperimentSurface } from './experimentSurface.js';
 import type { BackendFeature } from '../types.js';
 import { registerCampaignJourneysRoutes } from './routes.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { registerSubjectExporter } from '../../host/subjectExport.js';
 import { onCrmRecordMerged, onCrmRecordUnmerged } from '../../host/crmRecordLifecycle.js';
-import { copyEnrollmentsOnMerge, eraseJourneyEnrollmentSubject, removeMergeCopiedEnrollments } from './journeyService.js';
+import { copyEnrollmentsOnMerge, eraseJourneyEnrollmentSubject, exportJourneyEnrollmentSubject, removeMergeCopiedEnrollments } from './journeyService.js';
 import { buildCampaignJourneysSurface } from './surface.js';
 import { registerEventTriggerOrgResolver } from '../../host/hostEventDispatcher.js';
 import { journeyEventTriggerOrg } from './eventTriggerOrg.js';
+import { eraseJourneySendPolicySubject, exportJourneySendPolicySubject } from './sendPolicy.js';
 
 export const campaignJourneysFeature: BackendFeature = {
   id: 'campaign-journeys',
@@ -26,6 +28,9 @@ export const campaignJourneysFeature: BackendFeature = {
     // effect on the ledger are not purchased features. Module-level references (the
     // eraser registry dedupes by reference; the hooks are keyed).
     registerSubjectEraser(eraseJourneyEnrollmentSubject);
+    registerSubjectEraser(eraseJourneySendPolicySubject); // census wave F — the policy's editor
+    registerSubjectExporter(exportJourneySendPolicySubject, { mirrors: ['eraseJourneySendPolicySubject'] }); // ADR 1170
+    registerSubjectExporter(exportJourneyEnrollmentSubject, { mirrors: ['eraseJourneyEnrollmentSubject'] }); // ADR 1170 P2
     onCrmRecordMerged('campaign-journeys-enrollments', async (e) => {
       if (e.entity === 'contact') await copyEnrollmentsOnMerge(e.tenantId, e.sourceId, e.survivorId);
     });

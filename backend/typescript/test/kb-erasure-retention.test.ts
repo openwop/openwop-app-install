@@ -44,6 +44,7 @@ import {
   purgeOrphanKbDerivedRows,
   upsertDocument,
 } from '../src/features/kb/kbService.js';
+import { localEmbedderId } from '../src/host/vector/embedderIdentity.js';
 
 const SUBJECT = 'user:leaver-9001';
 const OTHER = 'user:stays-2';
@@ -70,14 +71,14 @@ describe('KB-3 — subject erasure reaches the document AND its derivatives', ()
 
     const ns = collectionNamespace({ collectionId: col.collectionId, orgId: ORG });
     const vector = buildHostSurfaceBundle({ tenantId }).db.vector;
-    const seeded = await vector.query({ namespace: ns, vector: new Array(256).fill(0.01), topK: 50 });
+    const seeded = await vector.query({ namespace: ns, vector: new Array(256).fill(0.01), topK: 50, embedderId: localEmbedderId(256) });
     expect((seeded.matches as unknown[]).length, 'non-vacuity: the vectors must exist first').toBeGreaterThan(0);
 
     const result = await eraseSubjectKb(tenantId, SUBJECT);
     expect(result.documentsDeleted).toBe(1);
 
     expect(await getDocument(tenantId, ORG, col.collectionId, `profile:${SUBJECT}`)).toBeNull();
-    const after = await vector.query({ namespace: ns, vector: new Array(256).fill(0.01), topK: 50 });
+    const after = await vector.query({ namespace: ns, vector: new Array(256).fill(0.01), topK: 50, embedderId: localEmbedderId(256) });
     const texts = (after.matches as Array<{ metadata?: { text?: string } }>).map((m) => m.metadata?.text ?? '').join(' ');
     expect(texts, 'a deleted document whose embedding survives is still retrievable').not.toContain('LMN-3321');
   });

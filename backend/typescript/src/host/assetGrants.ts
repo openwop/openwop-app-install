@@ -24,7 +24,9 @@
  */
 import { runUnderWorkerContract } from '../storage/eventEraAdapter.js';
 import { DurableCollection, hostExtStorage } from './hostExtPersistence.js';
-import { assetAccessMode, assetOrgResolver, grantPublicAsset, purgeLegacyGrantRows, revokePublicAsset } from './assetAccess.js';
+import { declareCollection } from './dataCatalog.js';
+import { assetAccessMode, assetOrgResolver, assetScopeMode, grantPublicAsset, purgeLegacyGrantRows, revokePublicAsset } from './assetAccess.js';
+import { backfillAssetOwnerScopeStep } from './assetOwnerBackfill.js';
 import { getInstanceId } from './instanceId.js';
 import { createLogger } from '../observability/logger.js';
 
@@ -50,6 +52,9 @@ export function registerPublicAssetRefProvider(p: PublicAssetRefProvider): void 
 /** What one grantor last made public. Keyed `<surface>:<id>`. */
 interface GrantorRow { grantor: string; surface: string; id: string; tenantId: string; tokens: string[] }
 const grantors = new DurableCollection<GrantorRow>('asset:grantor', (r) => r.grantor, undefined, (r) => r.tenantId);
+declareCollection('asset:grantor', { // ADR 1169 P2
+  owner: 'host', description: 'What one public surface (a CMS page, an SEO page, ...) last made public: the media tokens it shows', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept while the surface shows anything; deleted on the resync that finds it shows nothing' },
+});
 
 const PROVIDER_TIMEOUT_MS = 10_000;
 
@@ -128,13 +133,29 @@ async function rowSliceSize(): Promise<number> {
   return Math.min(500, Math.max(20, Math.ceil(total / TICKS_PER_HOUR)));
 }
 
-export interface ReconcileReport { rows: number; backfilled: number; changed: number; kept: number; ms: number }
+export interface ReconcileReport { rows: number; backfilled: number; changed: number; kept: number; ms: number; ownerRows?: number }
 
 /** One reconcile slice. Exported for tests; the daemon runs it under a lease. */
 export async function reconcilePublicAssetGrantsOnce(): Promise<ReconcileReport> {
   const started = Date.now();
   const report: ReconcileReport = { rows: 0, backfilled: 0, changed: 0, kept: 0, ms: 0 };
-  if (assetAccessMode() === 'off') return report;
+  if (assetAccessMode() === 'off' && assetScopeMode() === 'off') return report;
+  if (assetAccessMode() !== 'off') await reconcileGrantsSlice(report);
+  // 4. ADR 1211 D6 — one bounded step of the owner backfill, on its own cursor, only
+  // while OPENWOP_ASSET_SCOPE is on. A throw leaves the cursor where it was.
+  if (assetScopeMode() !== 'off') {
+    try {
+      report.ownerRows = (await withTimeout(backfillAssetOwnerScopeStep(), PROVIDER_TIMEOUT_MS)).rows;
+    } catch (err) {
+      log.warn('asset_scope_backfill_failed', { error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+  report.ms = Date.now() - started;
+  return report;
+}
+
+/** Steps 1–3: the grant rows, the providers' backfills, and the P1c index. */
+async function reconcileGrantsSlice(report: ReconcileReport): Promise<void> {
   const storage = hostExtStorage();
   const tally = (o: ResyncOutcome): void => { if (o === 'changed') report.changed += 1; else if (o === 'kept') report.kept += 1; };
 
@@ -184,8 +205,6 @@ export async function reconcilePublicAssetGrantsOnce(): Promise<ReconcileReport>
       log.warn('asset_org_index_backfill_failed', { error: err instanceof Error ? err.message : String(err) });
     }
   }
-  report.ms = Date.now() - started;
-  return report;
 }
 
 /** Claim this two-minute slot for one instance (the first writer wins). */
@@ -200,13 +219,13 @@ export function startAssetGrantReconciler(): { stop: () => void } {
   let running = false;
   let legacyChecked = false;
   const tick = async (): Promise<void> => {
-    if (running || assetAccessMode() === 'off') return;
+    if (running || (assetAccessMode() === 'off' && assetScopeMode() === 'off')) return;
     running = true;
     try {
-      if (!legacyChecked) { legacyChecked = true; await purgeLegacyGrantRows(hostExtStorage()); }
+      if (!legacyChecked && assetAccessMode() !== 'off') { legacyChecked = true; await purgeLegacyGrantRows(hostExtStorage()); }
       if (!(await claimSlot(Math.floor(Date.now() / RECONCILE_TICK_MS)))) return;
       const r = await reconcilePublicAssetGrantsOnce();
-      if (r.rows + r.backfilled > 0) log.info('asset_grant_reconcile', { ...r });
+      if (r.rows + r.backfilled + (r.ownerRows ?? 0) > 0) log.info('asset_grant_reconcile', { ...r });
     } catch (err) {
       log.warn('asset_grant_reconcile_failed', { error: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -215,7 +234,7 @@ export function startAssetGrantReconciler(): { stop: () => void } {
   };
   // ADR 0650 — a worker enters the event seat under the named worker contract,
   // never the ambient default.
-  const timer = setInterval(() => void runUnderWorkerContract(tick), RECONCILE_TICK_MS);
+  const timer = setInterval(() => void runUnderWorkerContract(tick, { job: 'asset-grant-reconcile' }), RECONCILE_TICK_MS);
   timer.unref?.();
   return { stop: () => clearInterval(timer) };
 }

@@ -1,0 +1,477 @@
+/**
+ * ADR 1169 F5 (canary + automatic rollback) and F6 (migration guardrails).
+ *
+ * Everything external is faked: a stateful fake `gcloud` (Cloud Run traffic,
+ * revisions, Cloud SQL backups, and `storage cp` standing in for the release bus),
+ * a fake `tracegate`, and a fake Cloud Monitoring client (OPENWOP_CANARY_FAKE_METRICS).
+ * Nothing here reaches a real project, bucket or database, except the local
+ * rehearsal case, which uses a Postgres on 127.0.0.1:5432 when one answers and
+ * skips otherwise.
+ *
+ *   node --test --test-concurrency=1 scripts/test-healthy-deploys.mjs
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'healthy-deploys-')));
+process.on('exit', () => fs.rmSync(tmp, { recursive: true, force: true }));
+
+// ── the fake gcloud ──────────────────────────────────────────────────────────
+// State under $FAKE_DIR: serving (revision name), revs/<name> = "<Ready> <commit>",
+// calls (one line per invocation), bus.jsonl (what `storage cp` uploaded).
+const bin = path.join(tmp, 'bin');
+fs.mkdirSync(bin);
+fs.writeFileSync(path.join(bin, 'gcloud'), `#!/usr/bin/env bash
+D="$FAKE_DIR"; echo "$*" >> "$D/calls"
+arg_after() { local k="$1"; shift; local f=0; for a in "$@"; do [ $f = 1 ] && { echo "$a"; return; }; [ "$a" = "$k" ] && f=1; done; }
+case "$1 $2 $3" in
+  "run services describe") printf '{"status":{"traffic":[{"revisionName":"%s","percent":100}]}}\\n' "$(cat "$D/serving")" ;;
+  "run revisions describe") read -r ready commit < "$D/revs/$4"
+     printf '{"spec":{"containers":[{"env":[{"name":"OPENWOP_BUILD_COMMIT","value":"%s"}]}]},"status":{"conditions":[{"type":"Ready","status":"%s"}]}}\\n' "$commit" "$ready" ;;
+  "run services update-traffic") [ -n "\${FAKE_SHIFT_FAIL:-}" ] && { echo "ERROR: shift refused" >&2; exit 1; }
+     to=$(arg_after --to-revisions "$@"); echo "\${to%=100}" > "$D/serving" ;;
+  "storage cp "*) cat "$3" >> "$D/bus.jsonl" ;;
+  "sql backups create") [ -n "\${FAKE_BACKUP_CREATE_FAIL:-}" ] && { echo "ERROR: quota" >&2; exit 1; }
+     for a in "$@"; do case "$a" in --description=*) echo "\${a#--description=}" > "$D/backup-desc" ;; esac; done ;;
+  "sql backups list") node -e 'const fs=require("fs");const d=fs.readFileSync(process.argv[1],"utf8").trim();console.log(JSON.stringify([{id:"1700000000001",description:d,status:process.argv[2]}]))' "$D/backup-desc" "\${FAKE_BACKUP_STATUS:-SUCCESSFUL}" ;;
+  "sql backups restore") echo "RESTORE EXECUTED" >> "$D/restore-executed" ;;
+  *) echo "fake gcloud: unhandled: $*" >&2; exit 1 ;;
+esac
+`, { mode: 0o755 });
+fs.writeFileSync(path.join(bin, 'tracegate'), `#!/usr/bin/env bash
+echo "$*" >> "$FAKE_DIR/tracegate-calls"; exit "\${FAKE_TRACEGATE_RC:-0}"
+`, { mode: 0o755 });
+
+const PREV = 'svc-00100-old';
+const NEW = 'svc-00101-new';
+const sha = spawnSync('git', ['-C', root, 'rev-parse', 'origin/main'], { encoding: 'utf8' }).stdout.trim();
+const prevCommit = spawnSync('git', ['-C', root, 'rev-parse', 'origin/main~2'], { encoding: 'utf8' }).stdout.trim();
+const prNumbers = spawnSync('git', ['-C', root, 'log', '--first-parent', '--format=%s', `${prevCommit}..${sha}`], { encoding: 'utf8' })
+  .stdout.split('\n').map((s) => /^Merge pull request #(\d+)/.exec(s)?.[1]).filter(Boolean).map(Number);
+
+let n = 0;
+function fake({ serving = NEW, prevCommitOnRev = prevCommit } = {}) {
+  const dir = path.join(tmp, `case-${++n}`);
+  fs.mkdirSync(path.join(dir, 'revs'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'serving'), serving);
+  fs.writeFileSync(path.join(dir, 'revs', PREV), `True ${prevCommitOnRev}\n`);
+  fs.writeFileSync(path.join(dir, 'revs', NEW), `True ${sha}\n`);
+  fs.writeFileSync(path.join(dir, 'calls'), '');
+  return {
+    dir,
+    calls: () => fs.readFileSync(path.join(dir, 'calls'), 'utf8'),
+    serving: () => fs.readFileSync(path.join(dir, 'serving'), 'utf8').trim(),
+    bus: () => (fs.existsSync(path.join(dir, 'bus.jsonl')) ? fs.readFileSync(path.join(dir, 'bus.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []),
+    ledger: () => (fs.existsSync(path.join(dir, 'ledger.jsonl')) ? fs.readFileSync(path.join(dir, 'ledger.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []),
+    restoreRan: () => fs.existsSync(path.join(dir, 'restore-executed')),
+    metrics(data) { const f = path.join(dir, 'metrics.json'); fs.writeFileSync(f, JSON.stringify(data)); return f; },
+  };
+}
+function envFor(f, extra = {}) {
+  return {
+    ...process.env,
+    PATH: `${bin}:${process.env.PATH}`,
+    FAKE_DIR: f.dir,
+    OPENWOP_DEPLOY_SERVICE: 'svc', OPENWOP_DEPLOY_REGION: 'r', OPENWOP_DEPLOY_PROJECT: 'fake-project', OPENWOP_DEPLOY_ACCOUNT: 'deployer@example.com',
+    // The bus is ON, but its gcloud is the fake (asserted below) and the bucket is fake too.
+    OPENWOP_RELEASE_BUS: 'on', OPENWOP_RELEASE_BUS_BUCKET: 'fake-bucket-never-real', OPENWOP_RELEASE_BUS_TIMEOUT_MS: '5000',
+    OPENWOP_DEPLOY_LEDGER: path.join(f.dir, 'ledger.jsonl'),
+    OPENWOP_CANARY_MIN: '0.02', OPENWOP_CANARY_POLL_S: '0.5', OPENWOP_CANARY_LAG_S: '0', OPENWOP_CANARY_CHECK_READINESS: '0',
+    BASE: '', TRACEGATE_ROLE_EPOCH: '',
+    ...extra,
+  };
+}
+const run = (exe, args, env, cwd = root) => {
+  const r = spawnSync(exe, args, { encoding: 'utf8', env, cwd, timeout: 120_000 });
+  return { code: r.status, out: (r.stdout ?? '') + (r.stderr ?? '') };
+};
+const canary = (args, env) => run(process.execPath, [path.join(root, 'scripts/deploy-canary.mjs'), ...args], env);
+const watchArgs = (f) => ['watch', '--new-rev', NEW, '--prev-rev', PREV, '--sha', sha, '--shift-at', String(Math.floor(Date.now() / 1000)), '--verdict-file', path.join(f.dir, 'verdict')];
+const verdict = (f) => (fs.existsSync(path.join(f.dir, 'verdict')) ? fs.readFileSync(path.join(f.dir, 'verdict'), 'utf8') : '');
+
+test('the fake gcloud and tracegate shadow any real ones (a test must never reach a real project or the real bus)', () => {
+  const f = fake();
+  const which = run('bash', ['-c', 'command -v gcloud; command -v tracegate'], envFor(f));
+  assert.deepEqual(which.out.trim().split('\n'), [path.join(bin, 'gcloud'), path.join(bin, 'tracegate')]);
+});
+
+// ── F5: the canary is a JUDGE ────────────────────────────────────────────────
+// Reconciled with ADR 1198 (2026-12-02): `watch` reads metrics and answers; the
+// rollback itself is deploy-rollback.sh's rollback_run, tested end to end in
+// scripts/test-deploy-smoke.sh (deploy_canary_gate arms, migration arm included).
+test('a 5xx breach is a verdict (exit 5, the reason in the verdict file) and shifts NOTHING', () => {
+  const f = fake();
+  const metrics = f.metrics({ [PREV]: { requests: 1000, r5xx: 2, p95Ms: 120, errorLogs: 1 }, [NEW]: { requests: 400, r5xx: 60, p95Ms: 130, errorLogs: 1 } });
+  const r = canary(watchArgs(f), envFor(f, { OPENWOP_CANARY_FAKE_METRICS: metrics }));
+  assert.equal(r.code, 5, r.out);
+  assert.match(r.out, /5xx rate 15\.00%/);
+  assert.match(verdict(f), /canary breach.*5xx rate 15\.00%/);
+  assert.equal(f.serving(), NEW, 'the judge never moves traffic');
+  assert.doesNotMatch(f.calls(), /update-traffic/);
+  assert.equal(f.ledger().length, 0, 'a breach is recorded by notify (after the rollback decides), not by watch');
+});
+
+test('a p95 breach (above 1.5× baseline and the floor) is a breach too', () => {
+  const f = fake();
+  const metrics = f.metrics({ [PREV]: { requests: 1000, r5xx: 0, p95Ms: 400, errorLogs: 0 }, [NEW]: { requests: 1000, r5xx: 0, p95Ms: 900, errorLogs: 0 } });
+  const r = canary(watchArgs(f), envFor(f, { OPENWOP_CANARY_FAKE_METRICS: metrics }));
+  assert.equal(r.code, 5, r.out);
+  assert.match(r.out, /p95 900 ms/);
+  assert.equal(f.serving(), NEW);
+});
+
+test('a healthy canary keeps the new revision, records it healthy, and shifts nothing', () => {
+  const f = fake();
+  const metrics = f.metrics({ [PREV]: { requests: 1000, r5xx: 3, p95Ms: 120, errorLogs: 2 }, [NEW]: { requests: 1000, r5xx: 4, p95Ms: 140, errorLogs: 2 } });
+  const r = canary(watchArgs(f), envFor(f, { OPENWOP_CANARY_FAKE_METRICS: metrics }));
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /canary {4}HEALTHY/);
+  assert.equal(f.serving(), NEW);
+  assert.doesNotMatch(f.calls(), /update-traffic/);
+  assert.equal(f.ledger().at(-1).healthy, true);
+  assert.ok(f.bus().some((e) => e.kind === 'deploy-healthy' && e.commit === sha));
+  assert.ok(!f.bus().some((e) => e.kind === 'note'), 'no fix request for a healthy deploy');
+  assert.equal(verdict(f), '');
+});
+
+test('unreadable metrics are not healthy: a breach verdict rather than a guess', () => {
+  const f = fake();
+  const metrics = f.metrics({ [PREV]: { requests: 1000, r5xx: 0, p95Ms: 100, errorLogs: 0 }, [NEW]: { error: 'PERMISSION_DENIED' } });
+  const r = canary(watchArgs(f), envFor(f, { OPENWOP_CANARY_FAKE_METRICS: metrics }));
+  assert.equal(r.code, 5, r.out);
+  assert.match(verdict(f), /could not be read \(PERMISSION_DENIED\)/);
+  assert.equal(f.serving(), NEW);
+});
+
+test('deploy-canary.mjs has no rollback of its own: deploy-rollback.sh is the one executor (ADR 1198)', () => {
+  const src = fs.readFileSync(path.join(root, 'scripts/deploy-canary.mjs'), 'utf8');
+  assert.doesNotMatch(src, /update-traffic/, 'no traffic shift in the canary');
+  assert.doesNotMatch(src, /case 'rollback'/, 'no rollback subcommand');
+});
+
+// ── F5: notify — the fix request, the ledger, the restore command ────────────
+const notifyArgs = (extra = []) => ['notify', '--sha', sha, '--prev-commit', prevCommit, '--revision', NEW, ...extra];
+test('notify publishes a fix request naming the PRs in the release and records the deploy unhealthy', () => {
+  const f = fake();
+  const r = canary(notifyArgs(['--reason', 'canary breach: 5xx rate 15.00%', '--outcome', 'rolled-back']), envFor(f));
+  assert.equal(r.code, 0, r.out);
+  const note = f.bus().find((e) => e.kind === 'note');
+  assert.ok(note, `a fix request was published: ${JSON.stringify(f.bus())}`);
+  assert.equal(note.re, `fix-request openwop-app deploy ${sha}`);
+  assert.match(note.text, /rolled back: canary breach/);
+  assert.ok(prNumbers.length > 0, 'the fixture range has merge commits');
+  assert.deepEqual(note.prs, [...prNumbers].sort((a, b) => a - b));
+  assert.equal(f.ledger().at(-1).healthy, false);
+  assert.equal(f.ledger().at(-1).revision, NEW);
+  assert.doesNotMatch(f.calls(), /update-traffic/, 'notify shifts nothing');
+});
+
+test('notify after a release that kept its backend because of a migration says so, prints the restore command, and never runs it', () => {
+  const f = fake();
+  const state = path.join(f.dir, 'mig.json');
+  fs.writeFileSync(state, JSON.stringify({ ran: true, backupId: '1700000000001', scratch: 'owp_rehearsal_x', restoreCommand: 'gcloud sql backups restore 1700000000001 --restore-instance=prod --backup-instance=prod --project=fake-project' }));
+  const r = canary(notifyArgs(['--reason', 'canary breach', '--outcome', 'kept-migration', '--migration-state', state]), envFor(f));
+  assert.equal(r.code, 0, r.out);
+  assert.match(f.bus().find((e) => e.kind === 'note')?.text ?? '', /backend was NOT rolled back because the release changed migrations/);
+  assert.match(r.out, /The backend was NOT rolled back/);
+  assert.match(r.out, /\(NOT run\):\n {4}gcloud sql backups restore 1700000000001/);
+  assert.match(r.out, /rehearsal copy is kept for the fixer: owp_rehearsal_x/);
+  assert.equal(f.restoreRan(), false);
+  assert.doesNotMatch(f.calls(), /sql backups restore/);
+});
+
+// ── F5: the deployer-role fence ──────────────────────────────────────────────
+const roleCheck = (f, extra) => run('bash', ['-c', `. "${root}/scripts/lib/deploy-role.sh"; deploy_role_check`], envFor(f, extra));
+test('the epoch check stops a shift when this machine lost the deployer role', () => {
+  const f = fake();
+  const r = roleCheck(f, { TRACEGATE_ROLE_EPOCH: '41', FAKE_TRACEGATE_RC: '1' });
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /no longer holds the deployer role at epoch 41 — NOT shifting/);
+  assert.equal(fs.readFileSync(path.join(f.dir, 'tracegate-calls'), 'utf8').trim(), 'role check deployer --epoch 41');
+});
+test('the epoch check passes when the role is held, and is silent when no epoch was asked for', () => {
+  const f = fake();
+  assert.equal(roleCheck(f, { TRACEGATE_ROLE_EPOCH: '41', FAKE_TRACEGATE_RC: '0' }).code, 0);
+  const g = fake();
+  assert.equal(roleCheck(g, { TRACEGATE_ROLE_EPOCH: '' }).code, 0);
+  assert.equal(fs.existsSync(path.join(g.dir, 'tracegate-calls')), false, 'tracegate not called without an epoch');
+});
+test('without tracegate on PATH the epoch check WARNs and does not block', () => {
+  const f = fake();
+  const nobin = path.join(tmp, 'notracegate'); fs.mkdirSync(nobin, { recursive: true });
+  fs.symlinkSync(path.join(bin, 'gcloud'), path.join(nobin, 'gcloud'));
+  const r = run('bash', ['-c', `. "${root}/scripts/lib/deploy-role.sh"; deploy_role_check`], { ...envFor(f, { TRACEGATE_ROLE_EPOCH: '7' }), PATH: `${nobin}:/usr/bin:/bin` });
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /WARN — .*tracegate is not on PATH/);
+});
+
+// ── F6: the classifier ───────────────────────────────────────────────────────
+const guard = await import(path.join(root, 'scripts/migration-guard.mjs'));
+const pg = (sql, extra = '') => `  60: async (client) => {\n${extra}    await client.query(\`${sql}\`);\n  },\n`;
+const cls = (sql, extra) => guard.classifyEntry({ family: 'postgres', version: 60, text: pg(sql, extra), manifest: { releases: [] } }).kind;
+
+test('classifier: expand samples', () => {
+  assert.equal(cls('CREATE TABLE IF NOT EXISTS t (id TEXT PRIMARY KEY);'), 'expand');
+  assert.equal(cls('ALTER TABLE t ADD COLUMN IF NOT EXISTS note TEXT;'), 'expand');
+  assert.equal(cls("ALTER TABLE t ADD COLUMN flag BOOLEAN NOT NULL DEFAULT false;"), 'expand');
+  assert.equal(cls('CREATE INDEX CONCURRENTLY IF NOT EXISTS i ON t (a);'), 'expand');
+  assert.equal(cls('ALTER TABLE t ADD COLUMN n INTEGER; UPDATE t SET n = 0 WHERE n IS NULL;'), 'expand', 'a backfill of a column this migration adds keeps the old shape');
+  assert.equal(cls('ALTER TABLE t ALTER COLUMN a DROP NOT NULL;'), 'expand');
+});
+test('classifier: contract samples', () => {
+  for (const sql of ['ALTER TABLE t DROP COLUMN a;', 'DROP TABLE old;', 'ALTER TABLE t RENAME COLUMN a TO b;', 'ALTER TABLE t ALTER COLUMN a TYPE BIGINT;',
+    'ALTER TABLE t ALTER COLUMN a SET NOT NULL;', 'ALTER TABLE t ADD COLUMN b TEXT NOT NULL;', 'UPDATE t SET a = lower(a);', 'DELETE FROM t WHERE x = 1;',
+    'CREATE UNIQUE INDEX u ON t (a);']) {
+    assert.equal(cls(sql), 'contract', sql);
+  }
+});
+test('classifier: mixed, unknown, comments, declarations, releases.json', () => {
+  assert.equal(cls('ALTER TABLE t ADD COLUMN b TEXT; ALTER TABLE t DROP COLUMN a;'), 'mixed');
+  assert.equal(cls('SELECT 1;'), 'unknown');
+  assert.equal(cls('ALTER TABLE t ADD COLUMN c TEXT; -- DROP TABLE t later', '    // we will RENAME this in a contract release\n'), 'expand', 'comments are not statements');
+  assert.equal(cls('SELECT 1;', '    // migration-kind: expand\n'), 'expand', 'a declaration names an unknown');
+  assert.equal(cls('ALTER TABLE t DROP COLUMN a;', '    // migration-kind: expand\n'), 'mismatch', 'a declaration may never call a DROP an expand');
+  assert.equal(cls('ALTER TABLE t ADD COLUMN c TEXT;', '    // migration-kind: contract expands=pg:58\n'), 'contract', 'a declaration may make an entry stricter');
+  const rel = guard.classifyEntry({ family: 'postgres', version: 60, text: pg('CREATE TABLE x (a INT);'), manifest: { releases: [{ version: '9.9.9', rollingSafe: false, rollingUnsafeReason: 'r', schemaVersion: { postgres: 60 } }] } });
+  assert.equal(rel.kind, 'contract', 'a rollingSafe:false release makes its migrations contract');
+  const app = (body) => guard.classifyEntry({ family: 'app', version: 30, text: `  {\n${body}    version: 30,\n    name: 'rename-x',\n    async run() {},\n  },\n`, manifest: { releases: [] } }).kind;
+  assert.equal(app(''), 'unknown', "an app migration's name is not SQL, and an undeclared one is unknown");
+  assert.equal(app("    kind: 'expand',\n"), 'expand');
+});
+test('classifier on the real corpus: pg 52 ADD COLUMN is expand, pg 37 RENAME is contract, pg 7 is mixed', () => {
+  const src = fs.readFileSync(path.join(root, 'backend/typescript/src/storage/postgres/schema.ts'), 'utf8');
+  const e = guard.pgEntries(src);
+  const k = (v) => guard.classifyEntry({ family: 'postgres', version: v, text: e.get(v), manifest: { releases: [] } }).kind;
+  assert.equal(k(52), 'expand');
+  assert.equal(k(37), 'contract');
+  assert.equal(k(7), 'mixed');
+});
+
+// ── F6: the 7-day contract rule ──────────────────────────────────────────────
+const contract = { family: 'postgres', version: 60, kind: 'contract', expands: { family: 'postgres', version: 58 }, reasons: [] };
+const at = (days) => new Date(Date.now() - days * 86_400_000).toISOString();
+test('a contract is refused without 7 days of live, healthy history for its expand', () => {
+  assert.match(guard.policy([contract], { ledger: [{ at: at(3), healthy: true, schema: { postgres: 58 } }] })[0], /only 3\.0 days/);
+  assert.match(guard.policy([contract], { ledger: null })[0], /UNKNOWN/, 'no ledger is unknown history, and unknown refuses');
+  assert.match(guard.policy([{ ...contract, expands: null }], { ledger: [] })[0], /names no expand/);
+  assert.match(guard.policy([contract], { ledger: [{ at: at(9), healthy: true, schema: { postgres: 58 } }, { at: at(2), healthy: false, schema: { postgres: 59 } }] })[0], /only 2\.0 days|UNKNOWN/,
+    'a rolled-back deploy after the expand restarts the clock');
+  assert.deepEqual(guard.policy([contract], { ledger: [{ at: at(8), healthy: true, schema: { postgres: 58 } }] }), [], '8 days healthy passes');
+  assert.match(guard.policy([{ ...contract, kind: 'mixed' }], { ledger: [] })[0], /MIXED .* split it/);
+});
+
+// ── F6: preflight end to end, on a fixture repo ──────────────────────────────
+function fixtureRepo() {
+  const dir = path.join(tmp, `repo-${++n}`);
+  const w = (rel, text) => { fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true }); fs.writeFileSync(path.join(dir, rel), text); };
+  for (const rel of ['scripts/migration-guard.mjs', 'scripts/deploy-canary.mjs', 'scripts/lib/entry-module.mjs', 'scripts/lib/deploy-ledger.mjs', 'scripts/lib/cloud-monitoring.mjs', 'scripts/lib/release-bus.mjs']) {
+    w(rel, fs.readFileSync(path.join(root, rel), 'utf8'));
+  }
+  const schema = (entries) => `export const MIGRATIONS: Record<number, (c: Q) => Promise<void>> = {\n${entries}};\n\nexport const LATEST_SCHEMA_VERSION = Math.max(...Object.keys(MIGRATIONS).map(Number));\n`;
+  w('backend/typescript/src/storage/postgres/schema.ts', schema(pg('CREATE TABLE a (id INT);').replace('60:', '1:')));
+  w('backend/typescript/src/host/appMigrations.ts', 'export const APP_MIGRATIONS = [\n];\n');
+  w('releases.json', JSON.stringify({ latest: '0.1.0', releases: [] }));
+  const git = (...a) => spawnSync('git', ['-C', dir, ...a], { encoding: 'utf8' });
+  git('init', '-q'); git('-c', 'user.email=t@e', '-c', 'user.name=t', 'add', '-A'); git('-c', 'user.email=t@e', '-c', 'user.name=t', 'commit', '-qm', 'base');
+  const base = git('rev-parse', 'HEAD').stdout.trim();
+  return {
+    dir, base,
+    add(sql, extra) { w('backend/typescript/src/storage/postgres/schema.ts', schema(pg('CREATE TABLE a (id INT);').replace('60:', '1:') + pg(sql, extra).replace('60:', '2:'))); },
+    preflight(f, extra) {
+      const state = path.join(f.dir, `state-${++n}.json`);
+      const r = run(process.execPath, [path.join(dir, 'scripts/migration-guard.mjs'), 'preflight', '--base', base, '--sha', sha, '--state-file', state], envFor(f, { OPENWOP_CANARY_REPO: 'openwop-app', ...extra }), dir);
+      return { ...r, state: JSON.parse(fs.readFileSync(state, 'utf8')) };
+    },
+  };
+}
+const marker = (f, name) => `touch "${path.join(f.dir, name)}"`;
+const okBackup = 'echo backup-42';
+
+test('no new migrations: the guard passes without a backup or a rehearsal', () => {
+  const repo = fixtureRepo(); const f = fake();
+  const r = repo.preflight(f, { OPENWOP_MIGRATION_BACKUP_CMD: marker(f, 'backup-ran'), OPENWOP_MIGRATION_REHEARSAL_CMD: marker(f, 'rehearsal-ran') });
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /none new/);
+  assert.equal(fs.existsSync(path.join(f.dir, 'backup-ran')), false);
+});
+
+test('an expand with a verified backup and a passing rehearsal is allowed, and the state names the restore command (unrun)', () => {
+  const repo = fixtureRepo(); const f = fake(); repo.add('ALTER TABLE a ADD COLUMN note TEXT;');
+  const r = repo.preflight(f, { OPENWOP_MIGRATION_BACKUP_CMD: okBackup, OPENWOP_MIGRATION_REHEARSAL_CMD: `${marker(f, 'rehearsal-ran')}; test "$MIGRATION_BACKUP_ID" = backup-42` });
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.state.ran, true);
+  assert.equal(r.state.backupId, 'backup-42');
+  assert.match(r.state.restoreCommand, /^gcloud sql backups restore backup-42 /);
+  assert.ok(fs.existsSync(path.join(f.dir, 'rehearsal-ran')));
+  assert.equal(f.restoreRan(), false);
+});
+
+test('a mixed migration is refused before any backup, with a fix request', () => {
+  const repo = fixtureRepo(); const f = fake(); repo.add('ALTER TABLE a ADD COLUMN b TEXT; ALTER TABLE a DROP COLUMN id;');
+  const r = repo.preflight(f, { OPENWOP_MIGRATION_BACKUP_CMD: marker(f, 'backup-ran'), OPENWOP_MIGRATION_REHEARSAL_CMD: 'true' });
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /MIXED/);
+  assert.equal(fs.existsSync(path.join(f.dir, 'backup-ran')), false);
+  assert.equal(r.state.ran, false);
+  assert.match(f.bus().find((e) => e.kind === 'note')?.text ?? '', /migration guard: .*MIXED/);
+});
+
+test('a contract with no ledger history is refused end to end', () => {
+  const repo = fixtureRepo(); const f = fake(); repo.add('ALTER TABLE a DROP COLUMN id;', '    // migration-kind: contract expands=pg:1\n');
+  const r = repo.preflight(f, { OPENWOP_MIGRATION_BACKUP_CMD: okBackup, OPENWOP_MIGRATION_REHEARSAL_CMD: 'true' });
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /UNKNOWN/);
+});
+
+test('no backup means no migration: a failing hook, a FAILED Cloud SQL backup, and no backup configured all refuse', () => {
+  const repo = fixtureRepo(); repo.add('ALTER TABLE a ADD COLUMN note TEXT;');
+  for (const extra of [
+    { OPENWOP_MIGRATION_BACKUP_CMD: 'echo nope >&2; exit 3' },
+    { OPENWOP_MIGRATION_BACKUP_CMD: '', OPENWOP_DEPLOY_SQL_INSTANCE: 'prod-pg', FAKE_BACKUP_STATUS: 'FAILED' },
+    { OPENWOP_MIGRATION_BACKUP_CMD: '', OPENWOP_DEPLOY_SQL_INSTANCE: 'prod-pg', FAKE_BACKUP_CREATE_FAIL: '1' },
+    { OPENWOP_MIGRATION_BACKUP_CMD: '', OPENWOP_DEPLOY_SQL_INSTANCE: '' },
+  ]) {
+    const f = fake();
+    const r = repo.preflight(f, { OPENWOP_MIGRATION_REHEARSAL_CMD: marker(f, 'rehearsal-ran'), ...extra });
+    assert.equal(r.code, 1, `${JSON.stringify(extra)}\n${r.out}`);
+    assert.match(r.out, /no verified backup, no migration/);
+    assert.equal(fs.existsSync(path.join(f.dir, 'rehearsal-ran')), false, 'nothing runs after a missing backup');
+    assert.equal(r.state.ran, false);
+  }
+});
+
+test('the default Cloud SQL backup is created on the configured instance and polled to SUCCESSFUL', () => {
+  const repo = fixtureRepo(); const f = fake(); repo.add('ALTER TABLE a ADD COLUMN note TEXT;');
+  const r = repo.preflight(f, { OPENWOP_MIGRATION_BACKUP_CMD: '', OPENWOP_DEPLOY_SQL_INSTANCE: 'prod-pg', OPENWOP_MIGRATION_REHEARSAL_CMD: 'true' });
+  assert.equal(r.code, 0, r.out);
+  assert.match(f.calls(), /sql backups create --instance=prod-pg --description=adr1169 pre-migration .* --project=fake-project --account=deployer@example.com/);
+  assert.match(f.calls(), /sql backups list --instance=prod-pg/);
+  assert.equal(r.state.backupId, '1700000000001');
+  assert.equal(r.state.restoreCommand, 'gcloud sql backups restore 1700000000001 --restore-instance=prod-pg --backup-instance=prod-pg --project=fake-project');
+  assert.doesNotMatch(f.calls(), /sql backups restore/, 'the restore is printed into the state, never run');
+});
+
+test('a rehearsal failure blocks, and so does a rehearsal over its time budget; the scratch copy is reported kept', () => {
+  const repo = fixtureRepo(); repo.add('ALTER TABLE a ADD COLUMN note TEXT;');
+  let f = fake();
+  let r = repo.preflight(f, { OPENWOP_MIGRATION_BACKUP_CMD: okBackup, OPENWOP_MIGRATION_REHEARSAL_CMD: 'echo owp_rehearsal_kept > "$MIGRATION_SCRATCH_FILE"; exit 1' });
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /rehearsal failed \(exit 1\); scratch copy KEPT: owp_rehearsal_kept/);
+  assert.equal(r.state.ran, false);
+  f = fake();
+  const t0 = Date.now();
+  r = repo.preflight(f, { OPENWOP_MIGRATION_BACKUP_CMD: okBackup, OPENWOP_MIGRATION_REHEARSAL_CMD: 'sleep 30', OPENWOP_MIGRATION_REHEARSAL_BUDGET_S: '1' });
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /over its 1s budget/);
+  assert.ok(Date.now() - t0 < 15_000, 'the budget kills the rehearsal');
+  f = fake();
+  r = repo.preflight(f, { OPENWOP_MIGRATION_BACKUP_CMD: okBackup, OPENWOP_MIGRATION_REHEARSAL_CMD: '' });
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /no rehearsal, no migration/);
+});
+
+test('a production migration failure prints the restore command, publishes a fix request, and never restores', () => {
+  const f = fake();
+  const state = path.join(f.dir, 'mig.json');
+  fs.writeFileSync(state, JSON.stringify({ ran: true, backupId: 'b1', scratch: 'owp_rehearsal_y', restoreCommand: 'gcloud sql backups restore b1 --restore-instance=prod-pg --backup-instance=prod-pg --project=fake-project' }));
+  const r = run(process.execPath, [path.join(root, 'scripts/migration-guard.mjs'), 'failed', '--state-file', state, '--sha', sha, '--base', prevCommit, '--reason', 'revision not Ready'], envFor(f));
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /\(NOT run\):\n {4}gcloud sql backups restore b1/);
+  assert.match(r.out, /kept for the fixer: owp_rehearsal_y/);
+  assert.equal(f.bus().find((e) => e.kind === 'note')?.re, `fix-request openwop-app deploy ${sha}`);
+  assert.equal(f.restoreRan(), false);
+  assert.doesNotMatch(f.calls(), /sql backups restore/);
+});
+
+test('no file in the new tooling invokes a backup restore (it is only ever printed)', () => {
+  for (const rel of ['scripts/migration-guard.mjs', 'scripts/deploy-canary.mjs', 'scripts/deploy.sh', 'scripts/lib/migration-rehearsal-local.sh', 'scripts/lib/migration-backup-local.sh']) {
+    const src = fs.readFileSync(path.join(root, rel), 'utf8');
+    // a spawn/exec of `sql backups restore`, or a bare shell line running it
+    assert.doesNotMatch(src, /spawn(?:Sync)?\(\s*'gcloud',\s*\[\s*'sql',\s*'backups',\s*'restore'/, rel);
+    assert.doesNotMatch(src.split('\n').filter((l) => !/^\s*#|echo|console\.|`/.test(l)).join('\n'), /gcloud sql backups restore/, rel);
+  }
+});
+
+// ── F5: the REAL monitoring client against responses shaped like the live API ──
+// Shapes and labels MEASURED on openwop-dev 2026-12-01 (DEPLOY.md "Verified live").
+// The p95 comes back as a doubleValue; an ERROR count with no ERROR entries comes
+// back as `{}` (no timeSeries key), which must read as 0, not as unreadable.
+test('the real client reads request counts, a distribution p95 and ERROR logs per revision, with the live filter labels', async () => {
+  const { createMonitoringClient } = await import(path.join(root, 'scripts/lib/cloud-monitoring.mjs'));
+  const seen = [];
+  const fetchImpl = async (url) => {
+    const q = new URL(url).searchParams;
+    seen.push(Object.fromEntries(q));
+    const f = q.get('filter');
+    let body = {};
+    if (f.includes('request_count')) body = { timeSeries: [
+      { metric: { labels: { response_code_class: '2xx' } }, points: [{ value: { int64Value: '100' } }] },
+      { metric: { labels: { response_code_class: '5xx' } }, points: [{ value: { int64Value: '6' } }] }] };
+    else if (f.includes('request_latencies')) body = { timeSeries: [{ points: [{ value: { doubleValue: 136.67 } }] }] };
+    return { ok: true, json: async () => body, text: async () => JSON.stringify(body) };
+  };
+  const c = createMonitoringClient({ project: 'p', service: 'svc', token: () => 't', fetchImpl });
+  const s = await c.revisionStats('svc-00002-new', 1000, 1900);
+  assert.deepEqual(s, { requests: 106, r5xx: 6, p95Ms: 136.67, errorLogs: 0 });
+  assert.equal(seen.length, 3);
+  for (const q of seen) {
+    assert.match(q.filter, /resource\.labels\.revision_name="svc-00002-new"/);
+    assert.equal(q['aggregation.alignmentPeriod'], '900s');
+    assert.equal(q['aggregation.perSeriesAligner'], 'ALIGN_DELTA');
+  }
+  assert.equal(seen[1]['aggregation.crossSeriesReducer'], 'REDUCE_PERCENTILE_95');
+  assert.match(seen[2].filter, /metric\.labels\.severity=one_of\("ERROR"/);
+});
+
+test('the backend logger writes the `severity` field the canary\'s ERROR count reads (Cloud Logging ignores `level`)', () => {
+  const src = fs.readFileSync(path.join(root, 'backend/typescript/src/observability/logger.ts'), 'utf8');
+  assert.match(src, /error: 'ERROR'/);
+  assert.equal((src.match(/severity: SEVERITY\[level\]/g) ?? []).length, 2, 'both the normal and the fallback line carry severity');
+});
+
+// ── F6: the LOCAL rehearsal, against a real Postgres when one is up ─────────
+const pgUp = spawnSync('pg_isready', ['-h', '127.0.0.1', '-p', '5432'], { encoding: 'utf8' }).status === 0
+  && spawnSync('bash', ['-c', 'command -v pg_dump && command -v pg_restore && command -v createdb'], { encoding: 'utf8' }).status === 0
+  && fs.existsSync(path.join(root, 'backend/typescript/node_modules/tsx'));
+const psql = (db, sql) => spawnSync('psql', ['-h', '127.0.0.1', '-d', db, '-qAtc', sql], { encoding: 'utf8' });
+test('local rehearsal: pg_dump → restore into a scratch db → the real applyMigrations → integrity check → scratch dropped', { skip: !pgUp && 'no Postgres on 127.0.0.1:5432 (or no pg tools / backend deps)' }, async () => {
+  const src = `owp_guard_src_${process.pid}_${Date.now()}`;
+  assert.equal(spawnSync('createdb', ['-h', '127.0.0.1', src]).status, 0);
+  try {
+    psql(src, 'CREATE TABLE keep_me (a INT); INSERT INTO keep_me VALUES (1);');
+    Object.assign(process.env, {
+      OPENWOP_REHEARSAL_SOURCE_URL: `postgres://${os.userInfo().username}@127.0.0.1:5432/${src}`,
+      OPENWOP_REHEARSAL_BACKUP_DIR: path.join(tmp, 'pg-backups'),
+      OPENWOP_MIGRATION_BACKUP_CMD: `bash "${root}/scripts/lib/migration-backup-local.sh"`,
+      OPENWOP_MIGRATION_REHEARSAL_CMD: `bash "${root}/scripts/lib/migration-rehearsal-local.sh"`,
+      OPENWOP_MIGRATION_REHEARSAL_BUDGET_S: '120',
+    });
+    const b = guard.takeBackup({ sha });
+    assert.ok(!b.error, b.error);
+    assert.ok(fs.statSync(b.id).size > 0);
+    const r = await guard.rehearse({ backupId: b.id, sha });
+    assert.ok(!r.error, r.error);
+    assert.ok(!r.scratch, 'the scratch db was dropped after a pass');
+    assert.equal(psql(src, 'SELECT count(*) FROM keep_me').stdout.trim(), '1', 'the source is untouched');
+    assert.equal(psql(src, "SELECT to_regclass('__schema_version') IS NULL").stdout.trim(), 't', 'migrations ran on the copy, not the source');
+    // Sabotage: a source the migrations cannot apply to (a `runs` table missing the
+    // columns migration 1 indexes) fails the rehearsal, and the scratch copy is KEPT.
+    psql(src, 'CREATE TABLE runs (x INT);');
+    const b2 = guard.takeBackup({ sha });
+    const r2 = await guard.rehearse({ backupId: b2.id, sha });
+    assert.match(r2.error ?? '', /rehearsal failed/);
+    assert.ok(r2.scratch, 'the failing scratch copy is named');
+    const kept = decodeURIComponent(new URL(r2.scratch).pathname.slice(1));
+    assert.equal(psql('postgres', `SELECT count(*) FROM pg_database WHERE datname='${kept}'`).stdout.trim(), '1', 'and it still exists');
+    spawnSync('dropdb', ['-h', '127.0.0.1', kept]);
+  } finally {
+    for (const k of ['OPENWOP_REHEARSAL_SOURCE_URL', 'OPENWOP_REHEARSAL_BACKUP_DIR', 'OPENWOP_MIGRATION_BACKUP_CMD', 'OPENWOP_MIGRATION_REHEARSAL_CMD', 'OPENWOP_MIGRATION_REHEARSAL_BUDGET_S']) delete process.env[k];
+    spawnSync('dropdb', ['-h', '127.0.0.1', src]);
+  }
+});

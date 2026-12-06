@@ -13,6 +13,7 @@
  * tenant configuration, not personal data.
  */
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { OpenwopError } from '../types.js';
 import type { McpEntrySource } from './mcpServerRegistry.js';
 
@@ -27,6 +28,9 @@ export const MAX_DISABLED_ENTRIES = 500;
 const KEY_RE = /^(host|workspace):[^\s:]{1,300}:[^\s]{1,200}$/;
 
 const store = new DurableCollection<McpExposureRecord>('mcp-exposure', (r) => r.tenantId, undefined, (r) => r.tenantId);
+declareCollection('mcp-exposure', { // ADR 1169 P2
+  owner: 'host', description: 'One tenant: the set of MCP server entries (source, workflow and tool name) an admin switched off', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'tenant configuration, one row per tenant, overwritten in place' },
+});
 
 export function exposureKey(source: McpEntrySource, workflowId: string, name: string): string {
   return `${source}:${workflowId}:${name}`;

@@ -33,6 +33,7 @@
 import { randomUUID } from 'node:crypto';
 import { OpenwopError } from '../types.js';
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { onWorkflowForked } from './workflowsRegistry.js';
 import { casRepoint, repointList } from './forkRepoint.js';
 import { CAS_RETRIES, entityEtag, staleWriteError } from './entityVersion.js';
@@ -169,6 +170,10 @@ export function autonomyOf(entry: RosterEntry): 'auto' | 'guided' | 'review' {
 // the key scheme is an internal detail of this module.
 const rosterKey = (tenantId: string, rosterId: string): string => `${tenantId}:${rosterId}`;
 const roster = new DurableCollection<RosterEntry>('roster', (e) => rosterKey(e.tenantId, e.rosterId));
+declareCollection('roster', { // ADR 1169 P2
+  owner: 'host', description: 'One standing agent instance of a tenant roster (RFC 0086): persona, agent ref, workflow portfolio, avatar, heartbeat cadence, autonomy level and role', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'tenant configuration, kept until the roster entry is deleted' },
+  rowKey: { kind: 'tenant-id', separator: ':' }, // ADR 1188 grade fix DEL-5: rosterKey `${tenantId}:${rosterId}`
+});
 
 /**
  * EVID-5 (heartbeat half; the schedule daemon's change-token pattern) — a one-row "roster changed"
@@ -180,6 +185,9 @@ const roster = new DurableCollection<RosterEntry>('roster', (e) => rosterKey(e.t
  */
 interface RosterVersion { id: string; token: string }
 const rosterVersion = new DurableCollection<RosterVersion>('roster-version', (v) => v.id);
+declareCollection('roster-version', { // ADR 1169 P2
+  owner: 'host', description: 'The single host-wide roster-changed token the heartbeat daemon reads to skip re-listing unchanged rosters', tenantKey: 'host-global', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row, overwritten on every roster change' },
+});
 const ROSTER_VERSION_ID = 'v';
 async function bumpRosterVersion(): Promise<void> {
   await rosterVersion.put({ id: ROSTER_VERSION_ID, token: randomUUID() });

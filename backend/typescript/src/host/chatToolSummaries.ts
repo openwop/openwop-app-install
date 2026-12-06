@@ -27,10 +27,12 @@
  * with its acting user (DSAR), and aged out (`registerKvAgeOut`, TTL).
  */
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { registerKvAgeOut } from './kvAgeOut.js';
 import { registerRetentionPurger, purgeRowsByAge } from './retentionPurger.js';
 import { registerSubjectEraser } from './subjectErasure.js';
 import { subjectKeyForms } from './subjectErasureRedaction.js';
+import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 import { canReadChatTurn, chatTurnScope } from './artifactProjection.js';
 import type { ExecuteAgentTool } from './agentDispatch.js';
 
@@ -66,9 +68,15 @@ const keyOf = (r: Pick<ToolSummaryRow, 'tenantId' | 'conversationRunId' | 'turnM
   `${r.tenantId}:${r.conversationRunId}:${r.turnMessageId}:${r.callId}`;
 // Literal names: the ADR 0464 coverage tripwire reads DurableCollection literals.
 const rows = new DurableCollection<ToolSummaryRow>('chat:tool-summary', keyOf);
+declareCollection('chat:tool-summary', { // ADR 1169 P2
+  owner: 'host', description: 'The plain-text display summary of one chat tool call on one turn, with the tool name and the user the tools acted for', tenantKey: 'id-prefix', pii: ['actingUserId', 'summary'], erasure: 'eraser', retention: { kind: 'operational', days: 90 }, references: [{ field: 'conversationId', target: 'chat:conversation', onDelete: 'cascade' }],
+});
 /** The conversation-keyed index: `${tenant}:${conversationId}:${primary key}`. */
 interface ToolSummaryIndexRow { tenantId: string; conversationId: string; key: string; createdAt: string }
 const byConversation = new DurableCollection<ToolSummaryIndexRow>('chat:tool-summary-conv', (r) => `${r.tenantId}:${r.conversationId}:${r.key}`);
+declareCollection('chat:tool-summary-conv', { // ADR 1169 P2
+  owner: 'host', description: 'The per-conversation index row pointing at one chat tool-call summary', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 90 }, references: [{ field: 'key', target: 'chat:tool-summary', onDelete: 'cascade' }, { field: 'conversationId', target: 'chat:conversation', onDelete: 'cascade' }],
+});
 
 /**
  * Plain text, capped: no markup, no control characters, whitespace collapsed.
@@ -187,6 +195,27 @@ export async function eraseSubjectToolSummaries(tenantId: string, subjectKey: st
 /** Register the DSAR eraser (idempotent). Called from `host/hostSubjectErasers.ts`. */
 export function registerToolSummaryErasure(): void {
   registerSubjectEraser(eraseSubjectToolSummaries);
+  registerSubjectExporter(exportSubjectToolSummaries, { mirrors: ['eraseSubjectToolSummaries'] });
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectToolSummaries`, matched
+ * the SAME way (this tenant's prefix, `actingUserId` in `subjectKeyForms`).
+ *  - `chatToolSummaries`: each tool-call summary written for the person's turns:
+ *    conversation, run, turn, call, tool name, the summary text, time.
+ * The per-conversation index rows are pointers and are left out. Read only.
+ */
+export async function exportSubjectToolSummaries(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const out = (await rows.listByPrefix(`${tenantId}:`))
+    .filter((r) => r.tenantId === tenantId && r.actingUserId !== undefined && forms.has(r.actingUserId))
+    .map((r) => ({
+      ...(r.conversationId ? { conversationId: r.conversationId } : {}), conversationRunId: r.conversationRunId,
+      turnMessageId: r.turnMessageId, callId: r.callId, toolName: r.toolName, summary: r.summary,
+      actingUserId: r.actingUserId, createdAt: r.createdAt,
+    }));
+  return out.length ? { chatToolSummaries: out } : {};
 }
 
 registerKvAgeOut({ id: COLLECTION, prefix: `hostext:${COLLECTION}:`, ttlDays: TTL_DAYS, timestampField: 'createdAt' });

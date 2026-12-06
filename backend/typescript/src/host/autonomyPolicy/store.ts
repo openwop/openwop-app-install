@@ -14,6 +14,7 @@
  */
 import { createHash } from 'node:crypto';
 import { DurableCollection } from '../hostExtPersistence.js';
+import { declareCollection } from '../dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { FALLBACK_PRESET, policyHash, presetFromBinding, presetPolicy, presetPolicyId } from './presets.js';
 import type { ActionRule, AutonomyBinding, AutonomyPolicy, PresetId, ResolvedPolicy } from './types.js';
@@ -24,12 +25,18 @@ const policies = new DurableCollection<AutonomyPolicy>(
   undefined,
   (p) => p.tenantId,
 );
+declareCollection('autonomy:policy', { // ADR 1169 P2
+  owner: 'host', description: 'One immutable version of a custom campaign autonomy policy: name, base preset, action rules, hash and the user who saved it', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'versions are append-only history; only tenant teardown removes them' },
+});
 const bindings = new DurableCollection<AutonomyBinding>(
   'autonomy:binding',
   (b) => bindingKey(b.tenantId, b.orgId, b.campaignId),
   undefined,
   (b) => b.tenantId,
 );
+declareCollection('autonomy:binding', { // ADR 1169 P2
+  owner: 'host', description: 'Which autonomy policy version a client org or one of its campaigns uses, and the user who last changed it', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until its campaign or client is deleted' }, references: [{ field: 'campaignId', target: 'campaign-orchestration:campaign', onDelete: 'cascade' }],
+});
 
 const nowIso = (): string => new Date().toISOString();
 
@@ -189,6 +196,24 @@ export async function deleteBindingsForOrg(tenantId: string, orgId: string): Pro
 }
 
 /** Subject erasure (ADR 0464): the rows are the org's configuration and stay; the person in them goes. */
+/** ADR 1170 P2 — the read half of `eraseAutonomyActors`: the bindings whose
+ *  `updatedBy`, and the custom policy versions whose `createdBy`, is one of the
+ *  forms. The policy's rules are org configuration and stay out. */
+export async function autonomyActorRows(tenantId: string, forms: ReadonlySet<string>): Promise<{
+  bindings: Array<{ orgId: string; campaignId?: string; policyId: string; version: number; updatedBy: string; updatedAt: string }>;
+  policies: Array<{ policyId: string; version: number; name: string; createdBy: string; createdAt: string }>;
+}> {
+  const b = (await bindings.listForTenantIndexed(tenantId))
+    .filter((r) => r.tenantId === tenantId && forms.has(r.updatedBy))
+    .sort((x, y) => x.updatedAt.localeCompare(y.updatedAt) || x.orgId.localeCompare(y.orgId))
+    .map((r) => ({ orgId: r.orgId, ...(r.campaignId !== undefined ? { campaignId: r.campaignId } : {}), policyId: r.policyId, version: r.version, updatedBy: r.updatedBy, updatedAt: r.updatedAt }));
+  const p = (await policies.listForTenantIndexed(tenantId))
+    .filter((r) => r.tenantId === tenantId && forms.has(r.createdBy))
+    .sort((x, y) => x.createdAt.localeCompare(y.createdAt) || x.policyId.localeCompare(y.policyId) || x.version - y.version)
+    .map((r) => ({ policyId: r.policyId, version: r.version, name: r.name, createdBy: r.createdBy, createdAt: r.createdAt }));
+  return { bindings: b, policies: p };
+}
+
 export async function eraseAutonomyActors(tenantId: string, forms: ReadonlySet<string>, tombstone: string): Promise<number> {
   let n = 0;
   for (const initial of await bindings.listForTenantIndexed(tenantId)) {

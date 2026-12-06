@@ -30,7 +30,8 @@ import { registerAssistantActionApproval } from './actionApproval.js';
 import { registerAssistantActionExecutions } from './actionExecution.js';
 import { registerAssistantAgentTools } from './agentTools.js';
 import { backfillCommitmentIndexes, purgeTenantAssistantIndexes } from './assistantService.js';
-import { eraseAssistantSubject } from './erasure.js';
+import { eraseAssistantSubject, exportAssistantSubject } from './erasure.js';
+import { registerSubjectExporter } from '../../host/subjectExport.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
 import { registerTenantPurgeHook } from '../../host/hostExtPersistence.js';
 import { createLogger } from '../../observability/logger.js';
@@ -59,6 +60,7 @@ export const assistantFeature: BackendFeature = {
     // UNCONDITIONALLY, like strategy's: an erasure must never depend on a
     // toggle, and this feature has no toggle to depend on anyway.
     registerSubjectEraser(eraseAssistantSubject);
+    registerSubjectExporter(exportAssistantSubject, { mirrors: ['eraseAssistantSubject'] });
     // PMXWF-1 (ADR 0590) — tenant-teardown pre-hook: the commitment secondary
     // indexes key `${tenantId}:…` with no top-level `tenantId`, so the generic
     // purgeTenantHostExt walk cannot reach them (they would orphan on account

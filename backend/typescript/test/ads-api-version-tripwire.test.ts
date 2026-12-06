@@ -73,6 +73,30 @@ describe('ADR 0907 D0 — ad-platform API version tripwire', () => {
     expect(dueRows([{ ...base, sunset: 'soon' }], now)).toHaveLength(1);
   });
 
+  // ADR 0907 D0 (2026-12-02): Meta moved to v27.0 on the user's decision to
+  // accept v26.0/v27.0's create-call defaults. Pin the value, and refuse a stray
+  // Graph version string anywhere in the code that talks to Meta's ads/Page API,
+  // so a second copy of the version cannot drift from the table.
+  it('Meta is pinned to v27.0 and no Meta ads/social source or served pack carries another Graph version', () => {
+    expect(ADS_API_VERSIONS.meta.version).toBe('v27.0');
+    const repo = join(__dirname, '..', '..', '..');
+    const files = [
+      'backend/typescript/src/host/adsWire.ts',
+      'backend/typescript/src/host/adsAdapter.ts',
+      'backend/typescript/src/host/socialWire.ts',
+      'backend/typescript/src/host/catalogPushAdapter.ts',
+      'backend/typescript/src/features/connections/metaLogin.ts',
+      'examples/connection-packs/meta-ads/pack.json',
+    ];
+    for (const rel of files) {
+      // Comments may cite history ("v25.0 expires …"); only code and JSON count.
+      const text = readFileSync(join(repo, rel), 'utf8')
+        .split('\n').filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
+      const stray = [...text.matchAll(/facebook\.com\/(v\d+\.\d+)/g)].map((m) => m[1]).filter((v) => v !== ADS_API_VERSIONS.meta.version);
+      expect(stray, `${rel}: a Graph version other than ADS_API_VERSIONS.meta`).toEqual([]);
+    }
+  });
+
   // ADR 0952 defect P7 — the meta-ads connection pack authorized against Graph
   // v19.0 (expired 2026-05-21) while the adapter called v25.0. The OAuth
   // endpoints a SERVED ads pack declares must carry the version the adapter pins.

@@ -23,12 +23,15 @@ import Ajv2020 from 'ajv/dist/2020.js';
 import addFormats from 'ajv-formats';
 import { bareRunId } from './support/bareRunId.js';
 
+// ADR 1214 D7 — `down` makes the provider's token endpoint answer 503.
+const tokenEndpoint = vi.hoisted(() => ({ down: false }));
 vi.mock('../src/host/webhookEgressGuard.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/host/webhookEgressGuard.js')>();
   return {
     ...actual,
-    guardedEgressFetch: vi.fn(async () =>
-      new Response(JSON.stringify({ ok: true, access_token: 'xoxp-test', refresh_token: 'rt', expires_in: 3600, scope: 'chat:write' }), {
+    guardedEgressFetch: vi.fn(async () => tokenEndpoint.down
+      ? new Response('<html>unavailable</html>', { status: 503, headers: { 'content-type': 'text/html' } })
+      : new Response(JSON.stringify({ ok: true, access_token: 'xoxp-test', refresh_token: 'rt', expires_in: 3600, scope: 'chat:write' }), {
         status: 200,
         headers: { 'content-type': 'application/json' },
       })),
@@ -38,7 +41,7 @@ vi.mock('../src/host/webhookEgressGuard.js', async (importOriginal) => {
 import { createApp } from '../src/index.js';
 import type { Storage } from '../src/storage/storage.js';
 import { locateRepoSchemasV2Dir } from '../src/host/_repoPath.js';
-import { __setConnectionStatusForTests, listConnections, revokeConnection, upsertOAuthConnection } from '../src/features/connections/connectionsService.js';
+import { __setConnectionStatusForTests, getConnection, listConnections, revokeConnection, upsertOAuthConnection } from '../src/features/connections/connectionsService.js';
 import { projectRunStatusToTaskState } from '../src/host/a2aTaskStore.js';
 import { projectTaskRecordToA2aTask10 } from '../src/host/a2aCodec10.js';
 import type { A2aTaskRecord } from '../src/host/a2aTaskStore.js';
@@ -148,10 +151,10 @@ async function waitingRun(): Promise<string> {
   return runId;
 }
 
-async function seedSlackConnection() {
+async function seedSlackConnection(expiresInMs = 3_600_000) {
   return upsertOAuthConnection({
     tenantId: 'default', provider: 'slack', userId: await mySubject(),
-    tokens: { accessToken: 'at', refreshToken: 'rt', tokenType: 'bearer', scopes: ['chat:write'], expiresAt: new Date(Date.now() + 3_600_000).toISOString() },
+    tokens: { accessToken: 'at', refreshToken: 'rt', tokenType: 'bearer', scopes: ['chat:write'], expiresAt: new Date(Date.now() + expiresInMs).toISOString() },
   });
 }
 
@@ -261,6 +264,40 @@ describe('RFC 0199 §C — the credential interrupt (facet advertised)', () => {
     expect(expired).toBeLessThan(asked);
     expect(evs[expired]?.payload).toMatchObject({ provider: 'slack', credentialRef: conn.connectionId });
     expect(evs[asked]?.payload?.data?.reason).toBe('expired');
+  });
+
+  it('ADR 1214 D7 — an unreachable provider fails the step as upstream_unavailable: no ask, no connect URL, no auth-expired', async () => {
+    await clearSlack();
+    const conn = await seedSlackConnection(-60_000);
+    tokenEndpoint.down = true;
+    try {
+      const runId = await startRun();
+      expect(await settle(runId, (s) => s === 'waiting-input' || s === 'completed' || s === 'failed')).toBe('failed');
+      const evs = await events(runId);
+      expect(evs.filter((e) => e.type === 'interrupt.requested'), 'a provider outage must not ask the user to authorize').toEqual([]);
+      expect(evs.filter((e) => e.type === 'connector.auth-expired')).toEqual([]);
+      const failed = evs.find((e) => e.type === 'node.failed');
+      expect((failed?.payload?.error as { code?: string } | undefined)?.code).toBe('upstream_unavailable');
+      expect((await getConnection('default', conn.connectionId))?.status, 'the grant was not revoked').toBe('active');
+    } finally {
+      tokenEndpoint.down = false;
+    }
+  });
+
+  it('ADR 1214 D7 — an "authorized" resolve while the provider is unreachable is refused (400, §C.4) without the reconnect instruction', async () => {
+    const runId = await waitingRun();
+    await seedSlackConnection(-60_000);
+    tokenEndpoint.down = true;
+    try {
+      const r = await resolve(runId, { outcome: 'authorized' });
+      expect(r.status).toBe(400);
+      const body = await r.text();
+      expect(body).toContain('validation_error');
+      expect(body).toContain('could not be reached');
+      expect(body).not.toContain('Complete the authorization');
+    } finally {
+      tokenEndpoint.down = false;
+    }
   });
 });
 

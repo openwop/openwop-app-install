@@ -101,7 +101,7 @@ async function executionModel(): Promise<EM | undefined> {
 
 function seatValidator(family: string): ReturnType<Ajv2020['compile']> {
   const ajv = new Ajv2020({ strict: false, allErrors: true });
-  const caps = corpusSchema('v2/capabilities.schema.json') as { $id?: string };
+  const caps = corpusSchema('capabilities.schema.json') as { $id?: string };
   const dir = dirname(createRequire(`${process.cwd()}/`).resolve('@openwop/spec-artifacts/schemas/v2/capabilities.schema.json'));
   for (const f of readdirSync(dir).filter((n) => n.endsWith('.json'))) {
     try { ajv.addSchema(JSON.parse(readFileSync(join(dir, f), 'utf8')) as Record<string, unknown>); } catch { /* a malformed sibling is its own test's problem */ }

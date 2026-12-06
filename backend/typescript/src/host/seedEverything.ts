@@ -17,6 +17,7 @@
 import { seedExampleAgents, type SeedOptions, type SeedResult } from './exampleDataSeed.js';
 import { seedAdvisoryBoards } from './advisoryBoardSeed.js';
 import { seedZeroConfigWorkflows } from './seedWorkflows.js';
+import { HostExtValueSchemaError } from './hostExtSchema.js';
 import { listRoster } from './rosterService.js';
 import { listBoardsWithCards } from './kanbanService.js';
 import { listJobs } from './schedulingService.js';
@@ -69,9 +70,12 @@ export async function seedEverything(
   // Owned dashboard workflows (2026-07-16) — idempotent, deterministic-id;
   // replaces the deleted silent frontend preload. Best-effort: never break the
   // core demo seed if a chain fails to expand.
-  await seedZeroConfigWorkflows(tenantId).catch((err) =>
-    log.warn('workflow_seed_failed', { tenantId, error: String(err) }),
-  );
+  // FIWF-3 — except a schema refusal, which only enforce mode raises: that is a
+  // drifted writer, and enforce exists to fail on it (ADR 1182 P5).
+  await seedZeroConfigWorkflows(tenantId).catch((err) => {
+    if (err instanceof HostExtValueSchemaError) throw err;
+    log.warn('workflow_seed_failed', { tenantId, error: String(err) });
+  });
   // Board of Advisors (ADR 0040) — best-effort + gated on the `advisory-board`
   // toggle. A failure here (e.g. no org yet) must NOT break the core demo seed.
   await seedAdvisoryBoards(tenantId, storage, opts).catch((err) =>

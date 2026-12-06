@@ -41,8 +41,9 @@ const BRAND_ID = 'brand-solstice';
 
 // ADR 0655 D7 (EMWF-8) — the SAME key shape as `engagementService.ts` (`${tenantId}::${id}`):
 // keyed bare `id`, the seeded rows were invisible to `listEngagement` and the eraser.
-const engagementStore = new DurableCollection<{ id: string; tenantId: string; campaignId: string; contactId: string; kind: string; at: string }>('email:engagement', (e) => `${e.tenantId}::${e.id}`, undefined, (e) => e.tenantId);
-const experimentStore = new DurableCollection<{ experimentId: string; tenantId: string; pageId: string }>('cms:pageexperiment', (e) => e.experimentId, undefined, (e) => e.tenantId);
+// ADR 1179 — no tenantOf: the owning feature's handle builds no index, and two handles that disagree make teardown depend on import order.
+const engagementStore = new DurableCollection<{ id: string; tenantId: string; campaignId: string; contactId: string; kind: string; at: string }>('email:engagement', (e) => `${e.tenantId}::${e.id}`);
+const experimentStore = new DurableCollection<{ experimentId: string; tenantId: string; pageId: string }>('cms:pageexperiment', (e) => e.experimentId);
 
 async function orgIdFor(tenantId: string): Promise<string> {
   return (await listOrgs(tenantId))[0]?.orgId ?? tenantId;
@@ -313,7 +314,7 @@ export async function clearDemoContentMarketing(tenantId: string): Promise<{ cle
   for (const c of (await listCampaigns(tenantId, orgId)).filter((x) => x.createdBy === ACTOR)) { demoCampaignIds.add(c.campaignId); if (await deleteCampaign(tenantId, orgId, c.campaignId)) cleared += 1; }
   // ADR 0955 P0 — deleted by the row's real key (`${tenant}::${id}`; a bare id matched nothing)
   // and its per-contact index copy with it.
-  for (const e of (await engagementStore.listForTenantIndexed(tenantId)).filter((x) => x.id.startsWith('demo-cm-'))) { await engagementStore.delete(`${e.tenantId}::${e.id}`); await unindexEngagementEvent(e); }
+  for (const e of (await engagementStore.listByPrefix(`${tenantId}::`)).filter((x) => x.id.startsWith('demo-cm-'))) { await engagementStore.delete(`${e.tenantId}::${e.id}`); await unindexEngagementEvent(e); }
   for (const t of (await listTemplates(tenantId, orgId)).filter((x) => x.createdBy === ACTOR)) { if (await deleteTemplate(tenantId, orgId, t.templateId)) cleared += 1; }
   // Forms.
   for (const f of (await listForms(tenantId, orgId)).filter((x) => x.createdBy === ACTOR)) { if (await deleteForm(tenantId, orgId, f.formId)) cleared += 1; }
@@ -322,7 +323,7 @@ export async function clearDemoContentMarketing(tenantId: string): Promise<{ cle
   // legacy collection its rollback mirror, so both are cleared.
   const demoPageIds = new Set((await listPages(tenantId, orgId)).filter((x) => x.createdBy === ACTOR).map((p) => p.pageId));
   for (const e of (await listExperimentRows(tenantId, orgId, { kind: CMS_PAGE_SURFACE })).filter((x) => demoPageIds.has(x.surface.ref))) { await deleteExperimentRow(tenantId, orgId, e.experimentId); }
-  for (const e of (await experimentStore.listForTenantIndexed(tenantId)).filter((x) => demoPageIds.has(x.pageId))) { await experimentStore.delete(e.experimentId); }
+  for (const e of (await experimentStore.list()).filter((x) => x.tenantId === tenantId).filter((x) => demoPageIds.has(x.pageId))) { await experimentStore.delete(e.experimentId); }
   for (const p of (await listPages(tenantId, orgId)).filter((x) => x.createdBy === ACTOR)) { if (await deletePage(tenantId, orgId, p.pageId)) cleared += 1; }
   // Brand.
   for (const b of (await listBrands(tenantId, orgId)).filter((x) => x.createdBy === ACTOR)) { if (await deleteBrand(tenantId, b.id)) cleared += 1; }

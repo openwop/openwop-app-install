@@ -20,11 +20,13 @@
  * disabled — historical replay must not break when identity changes.
  */
 
+import { declareCollection } from '../../host/dataCatalog.js';
 import { createHash } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { OpenwopError } from '../../types.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { registerSubjectEraser, registerSubjectKeyResolver } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import type { HostEventOrigin } from '../../host/hostEventDispatcher.js';
 import { userDeactivated, userProvisioned, userReactivated, type LifecycleReason } from './emit.js';
 
@@ -125,6 +127,10 @@ export interface User {
 }
 
 const store = new DurableCollection<User>('users:user', (u) => u.userId);
+declareCollection('users:user', { // ADR 1169 P2
+  owner: 'users', description: 'An account: login identity, email, display name, IdP groups, status and session epoch', tenantKey: 'field', pii: ['email', 'displayName', 'principalId', 'groups'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the auth join record; an erasure scrubs email and name and keeps the opaque skeleton for replay' },
+});
+
 
 /** The user's current session epoch (legacy rows carry none ⇒ 0). */
 export function sessionEpochOf(user: Pick<User, 'sessionEpoch'>): number {
@@ -532,6 +538,24 @@ const userEraser = async (tenantId: string, subjectKey: string): Promise<{ rowsT
 };
 registerSubjectEraser(userEraser);
 
+// ADR 1170 — the subject's own account record, for the access export. An
+// explicit allowlist: the session epoch, revoked token families and IdP trust
+// bindings are security state, not the person's data.
+async function userExporter(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!subjectKey) return {};
+  const u = await store.get(subjectKey);
+  if (!u || u.tenantId !== tenantId) return {};
+  return {
+    account: [{
+      userId: u.userId, principalId: u.principalId,
+      ...(u.email !== undefined ? { email: u.email } : {}),
+      ...(u.displayName !== undefined ? { displayName: u.displayName } : {}),
+      groups: u.groups, source: u.source, status: u.status, createdAt: u.createdAt, updatedAt: u.updatedAt,
+    }],
+  };
+}
+registerSubjectExporter(userExporter, { mirrors: ['userEraser'] });
+
 /**
  * ADR 0622 D6 (`ORGINV-8`) — the userId → EMAIL subject-key resolver. The users
  * erase route hands `eraseSubject` a `User.userId`; email-keyed stores (a
@@ -631,6 +655,10 @@ interface CanonicalUserRow {
 // tenantOf: `homeTenant` IS the tenant this canonical pointer belongs to, so tenant
 // teardown reaches it (else the {homeTenant,userId} pointer orphans — the RATCHET-BLINDSPOT class).
 const canonicalByTenant = new DurableCollection<CanonicalUserRow>('users:canonical', (r) => r.homeTenant, undefined, (r) => r.homeTenant);
+declareCollection('users:canonical', { // ADR 1169 P2
+  owner: 'users', description: 'The pointer from one personal home tenant to its canonical durable user; a pointer whose user is gone is the erase tombstone', tenantKey: 'indexed', pii: ['homeTenant', 'userId'], erasure: 'tenant-only', retention: { kind: 'permanent', reason: 'one row per personal tenant; an admin erase keeps it on purpose as the tombstone that refuses re-sign-in, and only tenant teardown removes it' },
+  references: [{ field: 'userId', target: 'users:user', onDelete: 'keep' }],
+});
 
 /**
  * ADR 0621 D1 (rev. 2, review BLOCKER-1) — the READ-ONLY canonical resolution

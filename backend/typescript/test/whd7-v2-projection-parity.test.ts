@@ -43,7 +43,7 @@
  * is everything that needs no v1 document: the corpus oracle on literals, the
  * local mirror's agreement with it (on the v2 document and on literal inputs),
  * the v2 fixed point, the closed-record key set, the subChains owner, and the
- * unspliceable-payload judgement (which reads the vendored v1 SCHEMA, not the
+ * unspliceable-payload judgement (which reads frozen v1 SCHEMA facts, not the
  * builder). The two ledgers those removed legs held are recorded in ADR 0858
  * as of ADR 0812 P4, so the open decisions are not lost with their detector:
  *
@@ -70,7 +70,6 @@ import {
 import { buildV2Advertisement, stripSupported as hostStripSupported } from '../src/routes/discovery.js';
 import { MAX_SUB_CHAIN_DEPTH } from '../src/host/workflowChainPackLoader.js';
 import { loadConfigFromEnv } from '../src/index.js';
-import { corpusSchema } from './support/corpusSchema.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 
@@ -86,14 +85,43 @@ function readSchema(...segments: string[]): Rec {
   return parsed;
 }
 
-/** The FROZEN v1 capabilities schema — the comparison baseline this file is about
- *  (what a v1 family carried). RFC 0266: the app no longer vendors the flat v1
- *  tree, so it is read from the corpus package, which still ships it as history. */
-function frozenV1Capabilities(): Rec {
-  const parsed: unknown = corpusSchema('capabilities.schema.json');
-  if (!isRec(parsed)) throw new Error('v1 capabilities.schema.json is not a JSON object');
-  return parsed;
-}
+/**
+ * The FROZEN v1 capabilities schema, reduced to the two facts this file reads.
+ *
+ * RFC 0266 §D: this read `schemas/capabilities.schema.json` (the flat v1 tree)
+ * from the corpus package, which spec-artifacts 2.50.0 no longer ships. v1 is
+ * frozen, so the facts cannot move: they were derived ONCE from
+ * `@openwop/spec-artifacts@2.49.9` `schemas/capabilities.schema.json` with the
+ * corpus `carriesUnspliceablePayload()` itself (93 top-level properties, 13 of
+ * them carrying an unspliceable payload), and are restated here rather than
+ * re-vendoring a v1 schema the app no longer carries.
+ */
+const V1_FAMILIES: ReadonlySet<string> = new Set([
+  'a2a', 'a2uiSurface', 'agentRuntime', 'agents', 'aiEnvelope', 'aiProviders', 'anonymousActor',
+  'artifactTypes', 'auth', 'authorization', 'blobStorage', 'budget', 'cache', 'channelPresence',
+  'compensation', 'compliance', 'configurable', 'conformance', 'connections', 'content',
+  'contractProvenance', 'conversationPrimitive', 'conversationTurnModelProvenance', 'credentials',
+  'dataResidency', 'deadLetter', 'discovery', 'engineVersion', 'envelopeContracts',
+  'envelopeStrictness', 'envelopes', 'eventLog', 'eventLogSchemaVersion', 'extensions', 'feedback',
+  'fixtures', 'forms', 'fs', 'grpc', 'heartbeat', 'httpClient', 'i18n', 'idempotency',
+  'implementation', 'interrupt', 'kvStorage', 'limits', 'mcp', 'memory', 'minClientVersion',
+  'modelCapabilities', 'multiAgent', 'multiPartyConversation', 'nodePackRuntimes',
+  'nondeterminismPolicy', 'nosql', 'oauth', 'observability', 'packs', 'portability',
+  'preferredVersion', 'production', 'promptLibrary', 'prompts', 'protocolVersion',
+  'protocolVersions', 'providerUsage', 'purposePropagation', 'queueBus', 'replay', 'restTransport',
+  'runtimeCapabilities', 'sandbox', 'scheduling', 'schemaVersions', 'searchIndex', 'secrets',
+  'selfHostedRunner', 'signingKeys', 'sql', 'subWorkflow', 'supportedEnvelopes',
+  'supportedTransports', 'tableStorage', 'testing', 'toolCatalog', 'toolHooks', 'triggerBridge',
+  'uiPlugins', 'vectorStore', 'webhooks', 'workflowChainPacks', 'workspace',
+]);
+const V1_UNSPLICEABLE: ReadonlySet<string> = new Set([
+  'engineVersion', 'envelopeStrictness', 'eventLogSchemaVersion', 'fixtures', 'minClientVersion',
+  'preferredVersion', 'protocolVersion', 'protocolVersions', 'runtimeCapabilities',
+  'schemaVersions', 'signingKeys', 'supportedEnvelopes', 'supportedTransports',
+]);
+/** Two v1 property schemas from the same file (descriptions dropped), for the probe's self-check. */
+const V1_SUPPORTED_ENVELOPES = { type: 'array', items: { type: 'string', minLength: 1 } };
+const V1_LIMITS = { type: 'object', required: ['clarificationRounds', 'schemaRounds', 'envelopesPerTurn'], properties: { clarificationRounds: { type: 'integer', minimum: 0 }, schemaRounds: { type: 'integer', minimum: 0 }, envelopesPerTurn: { type: 'integer', minimum: 0 } } };
 
 function schemaProperties(schema: Rec): Rec {
   const props = schema['properties'];
@@ -242,24 +270,24 @@ describe('WHD-7 — workflowChainPacks.subChains, the fifth hand-written project
 
 describe('WHD-7 — carriesUnspliceablePayload(): no advertised family is a bare record over a lost payload (RFC 0193)', () => {
   it('the probe reproduces known figures from the frozen v1 schema before it is trusted with unknown ones', () => {
-    const v1Schema = schemaProperties(frozenV1Capabilities());
     // `supportedEnvelopes` is the corpus docblock's own example: an ARRAY at v1,
     // published by a production host as `{status:"stable"}` — a catalog with no
     // catalog. `limits` is an object with properties, so it splices.
-    expect(carriesUnspliceablePayload(v1Schema['supportedEnvelopes'])).toBe(true);
-    expect(carriesUnspliceablePayload(v1Schema['limits'])).toBe(false);
+    expect(carriesUnspliceablePayload(V1_SUPPORTED_ENVELOPES)).toBe(true);
+    expect(carriesUnspliceablePayload(V1_LIMITS)).toBe(false);
+    // The frozen classification agrees with the corpus predicate on both.
+    expect(V1_UNSPLICEABLE.has('supportedEnvelopes') && !V1_UNSPLICEABLE.has('limits')).toBe(true);
+    for (const f of V1_UNSPLICEABLE) expect(V1_FAMILIES.has(f), `${f} is a v1 family`).toBe(true);
   });
 
   it('every family advertised at major 2 either splices, or names a seat for what it carried', () => {
     const v2 = buildV2();
-    const v1Schema = schemaProperties(frozenV1Capabilities());
     const bare: string[] = [];
     let judged = 0;
     for (const [family, record] of v2Families(v2)) {
-      const v1Property = v1Schema[family];
-      if (v1Property === undefined) continue; // v2-born: nothing was carried, so nothing can have been lost
+      if (!V1_FAMILIES.has(family)) continue; // v2-born: nothing was carried, so nothing can have been lost
       judged++;
-      if (!carriesUnspliceablePayload(v1Property)) continue;
+      if (!V1_UNSPLICEABLE.has(family)) continue;
       const facets = Object.keys(record).filter((k) => !RECORD_ENVELOPE.has(k));
       if (facets.length === 0) bare.push(family);
     }

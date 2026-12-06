@@ -1,4 +1,4 @@
-> **Published white-label install bundle.** Auto-synced from `openwop/openwop-app` (source `358a11bc8`). Clone or download the release zip, then follow **[WHITE-LABEL.md](./frontend/react/WHITE-LABEL.md)** to deploy your own. Generated — PRs here are not merged; development happens upstream.
+> **Published white-label install bundle.** Auto-synced from `openwop/openwop-app` (source `26fdba57f`). Clone or download the release zip, then follow **[WHITE-LABEL.md](./frontend/react/WHITE-LABEL.md)** to deploy your own. Generated — PRs here are not merged; development happens upstream.
 
 # openwop-app — OpenWOP Application
 
@@ -180,6 +180,30 @@ The Dockerfile is pre-wired for `--source` deploys. For real production:
 - Replace the stub identity resolver (`src/host/identityResolver.ts`) with Firebase Auth / OIDC / your IdP.
 - Wire the OTel SDK to your collector (replace the console exporter in `src/observability/tracer.ts`).
 - Add the Cloud Tasks dispatch surface (mirror `services/workflow-runtime/src/runDispatch/` from the MyndHyve reference).
+
+### Tenant isolation shadow (optional, off by default)
+
+Two log-only switches count rows of another tenant reaching a tenant's request
+(ADR 1185 ISO-6). Neither changes a result or blocks anything; both report on
+**Settings → Data health** (`Tenant isolation shadow`) and log
+`rls_shadow_violation`.
+
+- `OPENWOP_TENANT_SHADOW=log` checks the rows each query returns, in the app.
+  Works on Postgres and SQLite.
+- `OPENWOP_PG_RLS=shadow` (Postgres only) puts a permissive shadow policy on
+  `runs`, `dispatch_outbox`, `idempotent_response`, `workspace_files` and
+  `chat_sessions`, with `ENABLE` and **`FORCE ROW LEVEL SECURITY`**.
+  `OPENWOP_PG_RLS_TABLES=a,b` narrows the list; `OPENWOP_PG_RLS_TABLES=` (set
+  and empty) or `OPENWOP_PG_RLS=off` removes everything again at the next boot,
+  with no deploy. `enforce` is refused at boot (not built yet).
+
+> **Backups under `OPENWOP_PG_RLS=shadow`:** `FORCE` makes the policies apply to
+> the table owner, and a plain `pg_dump` then **fails** on those tables ("query
+> would be affected by row-level security policy"). Add
+> `--enable-row-security` to every `pg_dump` you run (as `scripts/restore-drill.sh`
+> now does). Under shadow it dumps every row. Whether Cloud SQL's managed
+> export is affected is not verified yet (ADR 1185 Q6): run a restore drill
+> after turning shadow on. See DEPLOY.md § "Tenant isolation shadow".
 
 ## Enterprise SSO (SAML 2.0 — Okta / Azure AD / Ping)
 
@@ -433,6 +457,28 @@ accept several, so register both before flipping it:
 https://<your-host>/api/v1/host/openwop-app/connections/<provider>/callback
 https://<your-host>/api/host/openwop-app/connections/<provider>/callback
 ```
+
+**Moving to the unversioned redirect URI (ADR 1194), per provider.** For each
+provider id `<p>` with a client configured:
+
+1. Copy both URIs from the **"OAuth client setup (operator)"** panel: *Registered
+   now* (`…/api/v1/host/openwop-app/connections/<p>/callback`) and *Add next (for
+   the v2 move)* (`…/api/host/openwop-app/connections/<p>/callback`). Copy them,
+   never type them: the host builds them from `OPENWOP_OAUTH_CALLBACK_BASE_URL`.
+2. Add the next URI **beside** the current one in the provider console. Keep
+   both. One Google client that serves several ids (`google`, `gmail`,
+   `bigquery`, `google-workspace`, …) needs both URIs **for each id** it serves.
+3. Set `OPENWOP_OAUTH_REDIRECT_UNVERSIONED=true` (or upgrade to the release that
+   makes it the default), then connect each provider once end to end.
+4. Wait at least 10 minutes (a pending consent replays the URI it started with),
+   then remove the `/v1` URI.
+
+A provider that accepts only **one** redirect URI (GitHub OAuth App, and likely
+Workday, NetSuite and Zoom's redirect URL; confirm in the console) cannot hold
+both. Swap it to the next URI immediately before step 3; a consent started in the
+last 10 minutes fails once with `redirect_uri_mismatch`. **Do not** register a
+common-parent callback (e.g. GitHub's `…/connections/` prefix match) to cover
+both: it widens a redirect match that must stay exact.
 
 | Provider | Where | Scopes (read defaults · write re-consent) | Notes |
 |---|---|---|---|
@@ -770,7 +816,7 @@ openwop-app/
 │       │   ├── index.ts                   # express bootstrap
 │       │   ├── routes/                    # 7 route modules
 │       │   ├── bootstrap/                 # 6 boot-time installers
-│       │   ├── host/                      # HostAdapterSuite (15 slots)
+│       │   ├── host/                      # HostAdapterSuite (14 slots)
 │       │   ├── storage/                   # sqlite (default) + memory (tests)
 │       │   ├── byok/                      # secret resolver + ephemeral run secrets
 │       │   ├── observability/             # OTel tracer + cost emitter

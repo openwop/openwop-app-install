@@ -7,6 +7,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { cleanString } from '../../host/boundedStrings.js';
 import { OpenwopError } from '../../types.js';
 import { assertCampaignRef } from '../../host/campaignRefs.js';
@@ -22,10 +23,16 @@ const assets = new DurableCollection<CampaignAsset>(
   undefined,
   (a) => a.tenantId,
 );
+declareCollection('campaign-ops:asset', { // ADR 1169 P2
+  owner: 'campaign-ops', description: 'A client campaign asset: destination page or email template, locator, label, editable fields, last known version and hash, and the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user removes the asset, which also deletes its claim' },
+});
 
 /** One row per destination target per tenant: the target's owning asset. */
 interface AssetClaim { tenantId: string; claimKey: string; orgId: string; assetId: string }
 const claims = new DurableCollection<AssetClaim>('campaign-ops:asset-claim', (c) => `${c.tenantId}::${c.claimKey}`, undefined, (c) => c.tenantId);
+declareCollection('campaign-ops:asset-claim', { // ADR 1169 P2
+  owner: 'campaign-ops', description: 'The claim of one destination page or template by the asset that owns it', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept until its asset is removed' }, references: [{ field: 'assetId', target: 'campaign-ops:asset', onDelete: 'cascade' }],
+});
 
 const MAX_EDITABLE_FIELDS = 50;
 const nowIso = (): string => new Date().toISOString();
@@ -201,6 +208,13 @@ export async function eraseAssetCreators(tenantId: string, forms: ReadonlySet<st
     if (await assets.compareAndSwap(a, { ...a, createdBy: tombstone })) n++;
   }
   return n;
+}
+
+/** ADR 1170 P2 — read half of `eraseAssetCreators`. Read only. */
+export async function assetsCreatedBy(tenantId: string, forms: ReadonlySet<string>): Promise<Array<{ orgId: string; assetId: string; label: string; destination: string; createdAt: string }>> {
+  return (await assets.listForTenantIndexed(tenantId))
+    .filter((a) => a.tenantId === tenantId && forms.has(a.createdBy))
+    .map((a) => ({ orgId: a.orgId, assetId: a.assetId, label: a.label, destination: a.destination, createdAt: a.createdAt }));
 }
 
 /** Remove every asset (and its claim) of one client. */

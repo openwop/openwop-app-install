@@ -24,6 +24,7 @@ import { inboundText, notifyInboundMessage } from '../../host/inboundMessageObse
 import { createHmac, timingSafeEqual, createPublicKey, verify as cryptoVerify } from 'node:crypto';
 import { OpenwopError } from '../../types.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { onWorkflowForked } from '../../host/workflowsRegistry.js';
 import { casRepoint } from '../../host/forkRepoint.js';
 import { setSecret, resolveSecret, removeSecret } from '../../byok/secretResolver.js';
@@ -54,6 +55,9 @@ interface InboundDeps { storage: Storage; hostSuite: HostAdapterSuite }
  *  currently "in", so a follow-up message RESUMES it instead of starting a new run. */
 interface ConnectionSession { connectionId: string; activeRunId: string; updatedAt: string }
 const sessions = new DurableCollection<ConnectionSession>('connections:inbound-session', (s) => s.connectionId);
+declareCollection('connections:inbound-session', { // ADR 1169 P2
+  owner: 'connections', description: 'The run an inbound message stream of one connection is currently in, so a follow-up resumes it; it carries no tenant id and is reached through its connection', tenantKey: 'host-global', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'overwritten per conversation; deleted when its connection is revoked or its tenant torn down' }, references: [{ field: 'connectionId', target: 'connections:connection', onDelete: 'cascade' }],
+});
 const TERMINAL_RUN = new Set(['succeeded', 'failed', 'canceled', 'cancelled', 'completed']);
 const nowIso = (): string => new Date().toISOString();
 
@@ -154,6 +158,9 @@ export async function conversationalIngressAvailable(tenantId: string): Promise<
 }
 
 const store = new DurableCollection<InboundConfig>('connections:inbound', (c) => c.connectionId);
+declareCollection('connections:inbound', { // ADR 1169 P2
+  owner: 'connections', description: 'The inbound webhook configuration of one connection: provider, the workflow or observer it drives, stream source, project, conversation mode and enabled flag', tenantKey: 'field', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept until a user removes it; a revoked connection only disables it' }, references: [{ field: 'connectionId', target: 'connections:connection', onDelete: 'keep' }],
+});
 
 /**
  * ADR 1053 D8b (grade-code WA85CD-17) — the connections whose ingest POST is not

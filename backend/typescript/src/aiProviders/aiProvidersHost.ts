@@ -78,6 +78,7 @@ import {
 } from '../providers/managedProvider.js';
 import { dispatchSpeechMiniMax, dispatchSpeechOpenAI, dispatchSpeechGoogle, dispatchSpeechElevenLabs } from '../providers/dispatchSpeech.js';
 import { storeMediaAsset, resolveMediaAsset, type MediaAiOrigin } from '../host/inMemorySurfaces.js';
+import { ownerFromRun } from '../host/assetOwnerOfRun.js'; // ADR 1211 D4
 import { AUDIO_TRANSCRIPTION_SYSTEM_PROMPT, AUDIO_TRANSCRIPTION_USER_PROMPT } from './mediaTranscriptionPrompts.js';
 import { emitCost } from '../observability/costEmitter.js';
 import { classifyProviderOutcome, recordEffectBlocked, recordProviderCall } from '../observability/metricSeams.js';
@@ -807,14 +808,32 @@ function decodeAiToolCallResult(v: Record<string, unknown>): AiToolCallResult | 
   return out;
 }
 
-function replayInvocationSourceMissing(scope: { runId: string; nodeId: string }): ReplayEffectError {
+/** ADR 1151 / ADR 0900 D2 — WHY a replay-lane AI call was refused, as a closed
+ *  `reasonCode`. One refusal logs exactly one code; a recipe mismatch is never
+ *  relabelled a plain miss. */
+type ReplayInvocationMissingReason =
+  | 'ai_replay_backend_unconfigured'
+  | 'ai_replay_lookup_failed'
+  | 'ai_replay_recipe_mismatch'
+  | 'ai_replay_record_missing';
+
+function replayInvocationSourceMissing(
+  scope: { runId: string; nodeId: string },
+  reasonCode: ReplayInvocationMissingReason,
+): ReplayEffectError {
   // Owner decision (#6206, 2026-11-23): this refusal sends the same operator
   // signals as runEffectContext.assertEffectAllowed (the openwop.effect.blocked
   // counter alerts fire on, and a span attribute), but not its log text: that
   // says a node is missing from sideEffects.ts, and here the RECORD is missing.
-  log.warn('ADR 1002: replay fork has no recorded AI invocation; provider dispatch refused', {
-    runId: scope.runId, nodeId: scope.nodeId, effectKind: 'network-egress',
-  });
+  // ADR 1151 adds the closed `reasonCode`. It keeps the owner-decided runId and
+  // nodeId (ADR 1151's draft dropped them; the #6206 decision wins), and never
+  // logs request text, keys, credentials or exception text on this line.
+  // A failing diagnostic sink must not replace the refusal itself.
+  try {
+    log.warn('ADR 1002: replay fork has no recorded AI invocation; provider dispatch refused', {
+      runId: scope.runId, nodeId: scope.nodeId, effectKind: 'network-egress', reasonCode,
+    });
+  } catch { /* diagnostic only */ }
   trace.getActiveSpan()?.setAttribute('openwop.replay_effect_blocked', 'network-egress');
   recordEffectBlocked('network-egress');
   return new ReplayEffectError(
@@ -831,10 +850,13 @@ function replayInvocationSourceMissing(scope: { runId: string; nodeId: string })
  * tools rounds. BYOK `callAI` keeps its own read path.
  *
  * Why the read is replay-only (D2): a live run must behave exactly as before.
- * The executor's `beginNodeActivity` rewinds the ordinal to 0 whenever a node
- * re-enters at the same attempt (B1), so a loop that revisits a node with an
- * identical request computes the SAME identity. A live read would serve the
- * first visit's answer to the second. A retry is a new `attempt`, so it uses a
+ * Historical rationale: `beginNodeActivity` rewound the ordinal to 0 whenever a
+ * node re-entered at the same attempt (B1), so a revisit with an identical
+ * request computed the SAME identity, and a live read would serve the first
+ * visit's answer to the second. CORRECTED 2026-12-01 (ADR 1151 review): it now
+ * rewinds within `visit * VISIT_ORDINAL_STRIDE` (`host/effectIdentity.ts`), so a
+ * new folded visit has distinct identities. The replay-only policy stands; the
+ * universal-collision reason no longer does. A retry is a new `attempt`, so it uses a
  * different key: live calls dispatch again; replay requires that attempt's
  * recorded result or refuses the source miss before provider dispatch.
  *
@@ -861,7 +883,7 @@ async function viaReplayLane<T extends object>(
   let invocationLog: ReturnType<typeof getInvocationLog> | null;
   try { invocationLog = getInvocationLog(); } catch { invocationLog = null; }
   if (!invocationLog) {
-    if (scope.replayInvocationsFromRunId) throw replayInvocationSourceMissing(scope);
+    if (scope.replayInvocationsFromRunId) throw replayInvocationSourceMissing(scope, 'ai_replay_backend_unconfigured');
     return (await live()).result;
   }
   const llmCacheKey = llmKey ? storedLlmCacheKey(llmKey) : undefined;
@@ -870,6 +892,7 @@ async function viaReplayLane<T extends object>(
   const sourceRunId = scope.replayInvocationsFromRunId;
   if (sourceRunId) {
     let recorded: unknown;
+    let missingReason: ReplayInvocationMissingReason = 'ai_replay_record_missing';
     try {
       recorded = await invocationLog.get(cacheKey);
       if (!recorded) {
@@ -878,11 +901,14 @@ async function viaReplayLane<T extends object>(
         // RFC 0260 §C.3 (ADR 1142 D8) — as in `callAI`: a recipe-2 source record
         // is served only on an equal key, and the copy carries its key verbatim.
         const sourceLlmKey = recorded ? await invocationLog.llmCacheKey(sourceRecordKey) : null;
-        if (recorded && llmKey && !recipe2Matches(sourceLlmKey, llmKey)) recorded = null;
+        if (recorded && llmKey && !recipe2Matches(sourceLlmKey, llmKey)) {
+          missingReason = 'ai_replay_recipe_mismatch';
+          recorded = null;
+        }
         if (isRecordObject(recorded) && recordTenantOf(recorded) === scope.tenantId) await invocationLog.put(cacheKey, recorded, sourceLlmKey ? { llmCacheKey: sourceLlmKey } : undefined).catch(() => undefined);
       }
     } catch {
-      throw replayInvocationSourceMissing(scope);
+      throw replayInvocationSourceMissing(scope, 'ai_replay_lookup_failed');
     }
     // ADR 1002 — a record never crosses a tenant. The tenant is in the identity
     // preimage, so another tenant's record cannot be addressed; this is the
@@ -912,7 +938,7 @@ async function viaReplayLane<T extends object>(
       return result;
     }
     // A missing or recipe-mismatched source is not authority to call a provider.
-    throw replayInvocationSourceMissing(scope);
+    throw replayInvocationSourceMissing(scope, missingReason);
   }
 
   let out: { result: T; usage?: ProviderUsagePayload };
@@ -1033,7 +1059,7 @@ async function callAI(scope: AdapterScope, req: AiCallRequest): Promise<AiCallRe
   try {
     invocationLog = getInvocationLog();
   } catch (err) {
-    if (scope.replayInvocationsFromRunId) throw replayInvocationSourceMissing(scope);
+    if (scope.replayInvocationsFromRunId) throw replayInvocationSourceMissing(scope, 'ai_replay_backend_unconfigured');
     throw err;
   }
 
@@ -1042,7 +1068,9 @@ async function callAI(scope: AdapterScope, req: AiCallRequest): Promise<AiCallRe
   //  1. EXACT `(identity, attempt)` — the record this attempt already produced.
   //  2. `spec/v1/replay.md` §E DUAL-READ — a record written before P3 lives
   //     under the retired v1 provider key, which was the raw column value. Read
-  //     only; nothing writes v1 again, so this ages out with the TTL.
+  //     only; nothing writes v1 again. CORRECTED 2026-12-01 (ADR 1151 review):
+  //     there is no invocation-log TTL; run deletion and tenant erasure own a
+  //     row's lifetime, so these rows do not age out on their own.
   //  3. RETRY-STABLE — a SUCCESS recorded at this identity by an EARLIER
   //     attempt. This is the read RFC 0150 §B exists for: the second attempt at
   //     a logical effect that already succeeded must not re-fire it.
@@ -1058,6 +1086,7 @@ async function callAI(scope: AdapterScope, req: AiCallRequest): Promise<AiCallRe
   // cache via the injected header".
   let mockProgramPending = false;
   let cached: InvocationRecord | null = null;
+  let missingReason: ReplayInvocationMissingReason = 'ai_replay_record_missing';
   try {
     cached = (await invocationLog.get(cacheKey)) as InvocationRecord | null;
     // Computed once: read for this run (step 2) and, on a replay fork, for the
@@ -1130,6 +1159,7 @@ async function callAI(scope: AdapterScope, req: AiCallRequest): Promise<AiCallRe
       const sourceLlmKey = cached ? await invocationLog.llmCacheKey(sourceRecordKey) : null;
       if (cached && !recipe2Matches(sourceLlmKey, llmKeyInputs)) {
         log.info('replay source record keyed by a different recipe-2 key; refusing unrecorded dispatch', { runId: scope.runId, nodeId: scope.nodeId });
+        missingReason = 'ai_replay_recipe_mismatch';
         cached = null;
       }
       // Copy-on-read: land the parent's record under THIS run's key so the
@@ -1159,7 +1189,7 @@ async function callAI(scope: AdapterScope, req: AiCallRequest): Promise<AiCallRe
       // Still refuse (a fork must never fall through to a live call), but say why:
       // a storage outage is not "no matching recorded invocation" (#6156).
       log.warn('replay invocation-log read failed; refusing unrecorded dispatch', { runId: scope.runId, nodeId: scope.nodeId, err: err instanceof Error ? err.message : String(err) });
-      throw replayInvocationSourceMissing(scope);
+      throw replayInvocationSourceMissing(scope, 'ai_replay_lookup_failed');
     }
     throw err;
   }
@@ -1182,7 +1212,7 @@ async function callAI(scope: AdapterScope, req: AiCallRequest): Promise<AiCallRe
 
   // Only the existing local mock-program divergence injection may bypass a
   // source miss. It never authorizes dispatch to an external provider.
-  if (scope.replayInvocationsFromRunId && !mockProgramPending) throw replayInvocationSourceMissing(scope);
+  if (scope.replayInvocationsFromRunId && !mockProgramPending) throw replayInvocationSourceMissing(scope, missingReason);
 
   // ADR 0079 §Phase 4 — stream the plain reply's token deltas onto the run event
   // log as canonical `output.chunk` events, so a surface tailing this run's
@@ -1694,7 +1724,7 @@ async function callImageGenerator(
   if (provider === 'mock' && mockProviderEnabled()) {
     const images: ImageGenerationResult['images'] = [];
     for (let i = 0; i < n; i++) {
-      const stored = await storeMediaAsset(scope.tenantId, { contentBase64: MOCK_IMAGE_PNG_B64, contentType: 'image/png', aiOrigin: aiOriginOf(scope, provider, 'mock-image-1', 'generate', { prompt: req.prompt }) });
+      const stored = await storeMediaAsset(scope.tenantId, { owner: await ownerFromRun(scope.tenantId, scope.runId), contentBase64: MOCK_IMAGE_PNG_B64, contentType: 'image/png', aiOrigin: aiOriginOf(scope, provider, 'mock-image-1', 'generate', { prompt: req.prompt }) });
       images.push({ url: stored.url, mimeType: 'image/png', metadata: { model: 'mock-image-1', provider, ...(req.seed != null ? { seed: req.seed } : {}) } });
     }
     return { images, totalTimeMs: Date.now() - startedAt, usage: { images: n } };
@@ -1750,7 +1780,7 @@ async function callImageGenerator(
     }), 'LLM');
     const images: ImageGenerationResult['images'] = [];
     for (const raw of raws) {
-      const stored = await storeMediaAsset(scope.tenantId, { contentBase64: raw.base64, contentType: raw.mimeType, aiOrigin: aiOriginOf(scope, provider, req.model, 'generate', { prompt: req.prompt }) });
+      const stored = await storeMediaAsset(scope.tenantId, { owner: await ownerFromRun(scope.tenantId, scope.runId), contentBase64: raw.base64, contentType: raw.mimeType, aiOrigin: aiOriginOf(scope, provider, req.model, 'generate', { prompt: req.prompt }) });
       images.push({ url: stored.url, mimeType: raw.mimeType, metadata: { provider, ...(req.model ? { model: req.model } : {}), ...(req.seed != null ? { seed: req.seed } : {}) } });
     }
     await recordMediaUsage(scope.tenantId, 'images', images.length);
@@ -1794,7 +1824,7 @@ async function callImageGenerator(
     }
     const images: ImageGenerationResult['images'] = [];
     for (const raw of raws) {
-      const stored = await storeMediaAsset(scope.tenantId, { contentBase64: raw.base64, contentType: raw.mimeType, aiOrigin: aiOriginOf(scope, provider, req.model, 'generate', { prompt: req.prompt }) });
+      const stored = await storeMediaAsset(scope.tenantId, { owner: await ownerFromRun(scope.tenantId, scope.runId), contentBase64: raw.base64, contentType: raw.mimeType, aiOrigin: aiOriginOf(scope, provider, req.model, 'generate', { prompt: req.prompt }) });
       images.push({ url: stored.url, mimeType: raw.mimeType, metadata: { provider, ...(req.model ? { model: req.model } : {}), ...(req.seed != null ? { seed: req.seed } : {}) } });
     }
     await recordMediaUsage(scope.tenantId, 'images', images.length);
@@ -1869,7 +1899,7 @@ async function dispatchImageOp(
     const mockOut = input && op === 'background-remove' ? mockCutoutPng(input, args.origin?.mimeType)
       : input && op === 'inpaint' ? mockCutoutPng(input, args.origin?.mimeType, '#9e9e9e')
         : MOCK_IMAGE_PNG_B64;
-    const stored = await storeMediaAsset(scope.tenantId, { contentBase64: mockOut, contentType: 'image/png', aiOrigin: aiOriginOf(scope, provider, 'mock-image-1', op, args.origin) });
+    const stored = await storeMediaAsset(scope.tenantId, { owner: await ownerFromRun(scope.tenantId, scope.runId), contentBase64: mockOut, contentType: 'image/png', aiOrigin: aiOriginOf(scope, provider, 'mock-image-1', op, args.origin) });
     return { images: [{ url: stored.url, mimeType: 'image/png', metadata: { model: 'mock-image-1', provider } }], totalTimeMs: Date.now() - startedAt, usage: { images: 1 } };
   }
   let byokKey: string | null = null;
@@ -1896,7 +1926,7 @@ async function dispatchImageOp(
   }
   const images: ImageGenerationResult['images'] = [];
   for (const raw of raws) {
-    const stored = await storeMediaAsset(scope.tenantId, { contentBase64: raw.base64, contentType: raw.mimeType, aiOrigin: aiOriginOf(scope, provider, args.model, op, args.origin) });
+    const stored = await storeMediaAsset(scope.tenantId, { owner: await ownerFromRun(scope.tenantId, scope.runId), contentBase64: raw.base64, contentType: raw.mimeType, aiOrigin: aiOriginOf(scope, provider, args.model, op, args.origin) });
     images.push({ url: stored.url, mimeType: raw.mimeType, metadata: { provider, ...(args.model ? { model: args.model } : {}) } });
   }
   await recordMediaUsage(scope.tenantId, 'images', images.length);
@@ -1994,7 +2024,7 @@ async function callVideoGenerator(
 
   // Deterministic mock (test seam only — DEFENSE-IN-DEPTH like image-gen).
   if (provider === 'mock' && mockProviderEnabled()) {
-    const stored = await storeMediaAsset(scope.tenantId, { contentBase64: MOCK_MP4_B64, contentType: 'video/mp4', aiOrigin: aiOriginOf(scope, provider, req.model, 'text-to-video', { prompt: req.prompt }) });
+    const stored = await storeMediaAsset(scope.tenantId, { owner: await ownerFromRun(scope.tenantId, scope.runId), contentBase64: MOCK_MP4_B64, contentType: 'video/mp4', aiOrigin: aiOriginOf(scope, provider, req.model, 'text-to-video', { prompt: req.prompt }) });
     return { video: { url: stored.url, durationSeconds, width, height, mimeType: 'video/mp4', safetyFiltered: false, metadata: { provider, ...(req.model ? { model: req.model } : {}) } }, totalTimeMs: Date.now() - startedAt, usage: { videos: 1 } };
   }
 
@@ -2068,7 +2098,7 @@ async function callVideoGenerator(
     }
     throw new AiProviderError('provider_unavailable', err instanceof Error ? err.message : 'video dispatch failed', { provider });
   }
-  const stored = await storeMediaAsset(scope.tenantId, { contentBase64: raw.base64, contentType: raw.mimeType, aiOrigin: aiOriginOf(scope, provider, req.model, 'text-to-video', { prompt: req.prompt }) });
+  const stored = await storeMediaAsset(scope.tenantId, { owner: await ownerFromRun(scope.tenantId, scope.runId), contentBase64: raw.base64, contentType: raw.mimeType, aiOrigin: aiOriginOf(scope, provider, req.model, 'text-to-video', { prompt: req.prompt }) });
   await recordMediaUsage(scope.tenantId, 'video', 1);
   return {
     video: {
@@ -2143,7 +2173,7 @@ async function callSpeechSynthesizer(
   // prod. With the gate, a prod `provider:'mock'` falls through to managed
   // resolution → honest `speech_synthesis_unsupported`. Real MiniMax unchanged.
   if (provider === 'mock' && mockProviderEnabled()) {
-    const storedMock = await storeMediaAsset(scope.tenantId, {
+    const storedMock = await storeMediaAsset(scope.tenantId, { owner: await ownerFromRun(scope.tenantId, scope.runId),
       contentBase64: MOCK_SPEECH_AUDIO_B64,
       contentType: 'audio/mpeg',
     });
@@ -2227,7 +2257,7 @@ async function callSpeechSynthesizer(
     });
   }
 
-  const stored = await storeMediaAsset(scope.tenantId, {
+  const stored = await storeMediaAsset(scope.tenantId, { owner: await ownerFromRun(scope.tenantId, scope.runId),
     contentBase64: dispatched.contentBase64,
     contentType: dispatched.mimeType,
   });
@@ -3071,8 +3101,9 @@ export function toolRoundResult(round: { text: string; toolUses: AiToolCallResul
  *
  * Read-only, and reached only on a v2 miss, so `spec/v1/replay.md` §E dual-read
  * can still resolve an invocation-log record written before P3 instead of
- * re-firing its provider call. Nothing writes this shape any more; the records
- * age out under the Layer-2 TTL.
+ * re-firing its provider call. Nothing writes this shape any more. There is no
+ * invocation-log TTL (CORRECTED 2026-12-01, ADR 1151 review): run deletion and
+ * tenant erasure own these rows' lifetime.
  */
 function legacyProviderKeyV1(input: Record<string, unknown>): string {
   // Stable canonical JSON: walk keys in sorted order.

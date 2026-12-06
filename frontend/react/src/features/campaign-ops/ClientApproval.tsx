@@ -2,8 +2,8 @@
  * ADR 0924 D4/D5 — the agency side of client approval.
  *
  *  - `ClientApproversPanel` (agency admins): who at the client approves, and the
- *    switch between "the agency approves" and "the client approves". Shown only
- *    while the client approval portal is on.
+ *    switch between "the agency approves", "the client approves" and (ADR 0924
+ *    P2b) "both must approve". Shown only while the client approval portal is on.
  *  - `SendToClient` (on an in-review change): makes a private link per approver
  *    and emails it (ADR 0924 P2c), showing each link's delivery honestly; with no
  *    email set up, shows each once to copy and send. Sending again replaces the
@@ -19,7 +19,7 @@ import { TextField } from '../../ui/Field.js';
 import { Notice } from '../../ui/Notice.js';
 import {
   addApprover, listApprovers, removeApprover, sendApprovalLinks, updateClient, CampaignOpsError,
-  type ClientAccount, type ClientApprover, type SentApprovalLink,
+  type ApprovalPolicyMode, type ClientAccount, type ClientApprover, type SentApprovalLink,
 } from './campaignOpsClient.js';
 
 type TFn = ReturnType<typeof useTranslation>['t'];
@@ -49,18 +49,25 @@ export function ClientApproversPanel({ client, onClientChanged }: { client: Clie
   }, [client.orgId, t]);
   useEffect(() => { setApprovers(null); setError(null); void load(); }, [load]);
 
-  if (!portalOn && client.approvalPolicy !== 'client') return null;
+  if (!portalOn && client.approvalPolicy === 'agency') return null;
 
   const run = async (fn: () => Promise<void>): Promise<void> => {
     setBusy(true); setError(null);
     try { await fn(); await load(); } catch (e) { setError(failureText(e, t)); } finally { setBusy(false); }
   };
-  const clientApproves = client.approvalPolicy === 'client';
+  const policy = client.approvalPolicy;
+  const clientApproves = policy !== 'agency';
+  const modeText = policy === 'client' ? t('approversClientMode') : policy === 'client_and_agency' ? t('approversTwoPartyMode') : t('approversAgencyMode');
+  const switchTo: Array<{ mode: ApprovalPolicyMode; label: string }> = [
+    { mode: 'agency', label: t('policyToAgency') },
+    { mode: 'client', label: t('policyToClient') },
+    { mode: 'client_and_agency', label: t('policyToBoth') },
+  ];
 
   return (
     <details className="surface-card u-grid u-gap-2" open={clientApproves}>
       <summary className="u-fw-600">{t('approversTitle')}</summary>
-      <p className="u-m-0 u-fs-13 u-text-muted">{clientApproves ? t('approversClientMode') : t('approversAgencyMode')}</p>
+      <p className="u-m-0 u-fs-13 u-text-muted">{modeText}</p>
       {approvers === null ? <p className="u-m-0 u-fs-13 u-text-muted">{t('loading')}</p> : approvers.length === 0 ? (
         <p className="u-m-0 u-fs-13">{t('approversEmpty')}</p>
       ) : (
@@ -88,15 +95,19 @@ export function ClientApproversPanel({ client, onClientChanged }: { client: Clie
         <Button type="submit" size="sm" loading={busy} disabled={busy || !name.trim() || !email.trim()}>{t('approverAdd')}</Button>
       </form>
       <div className="u-flex u-flex-wrap u-gap-2">
-        <Button
-          size="sm"
-          variant={clientApproves ? 'quiet' : 'secondary'}
-          disabled={busy}
-          onClick={() => void run(async () => onClientChanged(await updateClient(client.orgId, { approvalPolicy: clientApproves ? 'agency' : 'client' })))}
-        >
-          {clientApproves ? t('policyToAgency') : t('policyToClient')}
-        </Button>
+        {switchTo.filter((o) => o.mode !== policy).map((o) => (
+          <Button
+            key={o.mode}
+            size="sm"
+            variant={o.mode === 'agency' ? 'quiet' : 'secondary'}
+            disabled={busy}
+            onClick={() => void run(async () => onClientChanged(await updateClient(client.orgId, { approvalPolicy: o.mode })))}
+          >
+            {o.label}
+          </Button>
+        ))}
       </div>
+      <p className="u-m-0 u-fs-12 u-text-muted">{t('policyChangeClosesReviews')}</p>
       {error ? <Notice variant="error" announce={error}>{error}</Notice> : null}
     </details>
   );

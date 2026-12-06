@@ -106,7 +106,7 @@ describe('creative-briefs lifecycle', () => {
     const pdf = await c.post(CB(orgId, `/briefs/${id}/pdf`), {});
     expect(pdf.status).toBe(200);
     if (!pdf.pdf) throw new Error('Expected actual PDF response bytes');
-    const { loadUnpdf } = await import('../src/features/kb/kbService.js');
+    const { loadUnpdf } = await import('../src/host/fileText/parseFileText.js');
     const { getResolvedPDFJS } = await loadUnpdf();
     const { getDocument } = await getResolvedPDFJS();
     const task = getDocument({ data: new Uint8Array(pdf.pdf), isEvalSupported: false, useSystemFonts: true });

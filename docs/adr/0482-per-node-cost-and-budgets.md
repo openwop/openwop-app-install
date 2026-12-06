@@ -26,6 +26,11 @@ the one axis the whole field is weak on; extend it into a moat).
    row). **ALL terminal spend counts** — production, debug, eval: the
    segmentation doctrine governs OUTCOME statistics, never money (the
    `costDaily` doctrine); the FE copy discloses it.
+
+   > **UPDATED 2026-12-03 (ADR 1226 D4, Proposed, not built):** the spend-day counter
+   > is to consume the stamp's own-spend figure, so a fork stops charging the daily
+   > budget for its parent's spend.
+
 3. **Budgets.** `workflow:budget` (`${tenantId}:${enc(workflowId)}` →
    `{dailyUsd, hardCap, updatedBy, updatedAt}`) with owner-gated
    GET/PUT `/v1/host/openwop-app/workflows/:workflowId/budget`

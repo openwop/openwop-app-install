@@ -9,6 +9,7 @@
 //   TRACEGATE_CONFIG        config file (default: <root>/tracegate.config.json)
 //   TRACEGATE_LEDGER        ledger directory (default: <git common dir>/tracegate)
 //   TRACEGATE_HOST          host name used in log file names (default: hostname)
+//   TRACEGATE_ROLES_STORE   the role store URL, over "roles.store" (src/role/)
 //   TRACEGATE               mode for every lane: off|shadow|enforce|auto (default auto)
 //   TRACEGATE_<LANE>        mode for one lane (upper-cased, non-alphanumerics → _)
 //   TRACEGATE_MAX_AGE_HOURS footprint age limit (default 72)
@@ -17,8 +18,12 @@
 //   TRACEGATE_RED_ESCALATE  on|off: may a Red Reader escalation raise a flake to a hole (default on)
 //   TRACEGATE_DEPS          off|shadow|auto: the dependency rule for lockfile changes (default auto)
 //   TRACEGATE_CONDUCTOR     off|shadow|order: fail-first ordering (default shadow)
+//   TRACEGATE_PRUNE         off: no automatic ledger pruning (`tracegate prune` still works)
+//   TRACEGATE_TRAIN_BASE    a merge train's base commit: a red `run` re-checks its `real`
+//                           files there too (run.mjs recheckAtBase; set by `train run`)
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -33,9 +38,16 @@ export const TOOL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)
 export const FP_VERSION = 1;
 
 export const DEFAULTS = Object.freeze({
-  // ≥ `observations` shadow/enforce observations spanning ≥ `days` days, and no
-  // un-triaged miss in the last `missSuspendDays` days.
-  entryBar: { days: 14, observations: 20 },
+  // ≥ `verified` predictions checked against a real result (a file predicted
+  // reusable that then ran), on ≥ `verifiedRuns` distinct trees, spanning ≥ `days`
+  // days, and no un-triaged miss in the last `missSuspendDays` days. The real
+  // evidence is the 10-commit floor, not the 1000: predictions made on one commit
+  // share its footprints and its change, so they are correlated and do not count as
+  // 1000 independent trials (no "rule of three" bound follows from them). The 1000
+  // only keeps a commit with few reusable files from carrying the bar.
+  // `observations` (runs, verified or not) is no longer a default; set, it is an
+  // extra floor.
+  entryBar: { days: 14, verified: 1000, verifiedRuns: 10 },
   // Share of reusable verdicts re-run anyway, uniformly at random, under enforce.
   audit: 0.05,
   // A miss suspends enforcement for this long, whatever the lane's entry bar.
@@ -55,13 +67,25 @@ export const DEFAULTS = Object.freeze({
   // Phase 1b: an escalated `real` opinion on a MISS, at or above this confidence,
   // raises the runner's `flake` to `hole` (the stricter verdict wins; a person's
   // later triage still has the last word).
-  red: { escalate: true, escalateMinConfidence: 0.7 },
+  red: {
+    escalate: true, escalateMinConfidence: 0.7,
+    // Phase 1c: a red run re-runs each failing file alone at the same tree. Misses
+    // are always re-run; other files up to maxFiles, each within timeoutS, all
+    // within budgetS. `mode: 'off'` (or TRACEGATE_RED_RECHECK=off) re-runs misses only.
+    recheck: { mode: 'on', maxFiles: 10, timeoutS: 300, budgetS: 900 },
+    // When a pass alone counts as `load` (red.mjs contentionOf). Free swap counts
+    // only where the OS gives no memory-pressure level.
+    contention: { loadPerCore: 1.5, swapFreeMinMB: 1024 },
+  },
   // Phase 3: on a lockfile change, a test whose footprint loaded no changed
   // package keeps its verdict. `auto` enforces that only after `bar` lockfile runs
   // scored it with no failure among the files it would have reused.
   deps: { mode: 'auto', bar: { runs: 3, days: 1 } },
   // Phase 2: fail-first ordering. `shadow` scores it; `order` hands vitest the order.
   conductor: { mode: 'shadow' },
+  // Silence guard: a change that skips, focuses or deletes tests. `shadow` logs it;
+  // `enforce` makes the run red until a person allows it (src/silence.mjs).
+  silence: { mode: 'shadow', base: 'main' },
 });
 
 // Inputs every test in a lane depends on. A change to any of them runs the whole
@@ -88,6 +112,14 @@ export function patternSource(pat) {
   return dir ? `${body}/` : `${body}$`;
 }
 
+/**
+ * The machine's own host name. TRACEGATE_TEST_HOSTNAME stands in for os.hostname()
+ * in tests that fake a rename: unlike TRACEGATE_HOST (an explicit choice, which wins
+ * over the broker's pinned name), it is what the OS would say.
+ */
+export const osHostname = () => process.env.TRACEGATE_TEST_HOSTNAME || os.hostname();
+/** A host name as used in file names: first label, [A-Za-z0-9_-] only. Pure. */
+export const hostNameOf = (h) => (String(h ?? '').split('.')[0] || 'host').replace(/[^A-Za-z0-9_-]/g, '_');
 export const isTestFile = (p) => /\.(test|spec)\.tsx?$/.test(p);
 export const isTsFile = (p) => /\.tsx?$/.test(p);
 
@@ -111,6 +143,9 @@ function buildLane(name, raw, cfg) {
     global: new RegExp(`(${[...laneGlobals, ...rootGlobals].join('|')})`),
     bar,
     lockfile: raw.lockfile ?? null,
+    runner: raw.runner ?? 'vitest',
+    preSelect: typeof raw.preSelect === 'string' && raw.preSelect.trim() ? raw.preSelect : null,
+    keyedExtract: typeof raw.keyedExtract === 'string' && raw.keyedExtract.trim() ? raw.keyedExtract : null,
     replayExclude: (raw.replayExclude ?? []).map((g) => new RegExp('^' + (dir ? `${dir}/` : '') + patternSource(g))),
   };
 }
@@ -146,12 +181,20 @@ export function ctx() {
     fullRunMaxHours: cfg.fullRunMaxHours ?? DEFAULTS.fullRunMaxHours,
     keepPerTest: cfg.keepPerTest ?? DEFAULTS.keepPerTest,
     ingestBudgetSeconds: num('TRACEGATE_INGEST_BUDGET_S', 'ingestBudgetSeconds'),
-    host: (process.env.TRACEGATE_HOST || os.hostname().split('.')[0] || 'host').replace(/[^A-Za-z0-9_-]/g, '_'),
+    host: hostNameOf(process.env.TRACEGATE_HOST || osHostname()),
     sync: cfg.sync ?? null,
+    bus: cfg.bus ?? null, // the release bus reads it (src/bus.mjs)
+    roles: cfg.roles ?? null, // cross-machine roles read it (src/role/)
+    commonDir: common,
+    daemon: cfg.daemon ?? null, // `tracegate daemon` reads it (src/daemon.mjs)
+    prune: cfg.prune ?? null, // `tracegate prune` reads it (src/prune.mjs)
     broker: cfg.broker ?? null, // the broker reads it (src/broker/paths.mjs)
-    red: { ...DEFAULTS.red, ...(cfg.red ?? {}), ...(process.env.TRACEGATE_RED_ESCALATE ? { escalate: process.env.TRACEGATE_RED_ESCALATE !== 'off' } : {}) },
+    red: { ...DEFAULTS.red, ...(cfg.red ?? {}), ...(process.env.TRACEGATE_RED_ESCALATE ? { escalate: process.env.TRACEGATE_RED_ESCALATE !== 'off' } : {}),
+      recheck: { ...DEFAULTS.red.recheck, ...(cfg.red?.recheck ?? {}), ...(process.env.TRACEGATE_RED_RECHECK ? { mode: process.env.TRACEGATE_RED_RECHECK } : {}) },
+      contention: { ...DEFAULTS.red.contention, ...(cfg.red?.contention ?? {}) } },
     deps: { ...DEFAULTS.deps, ...(cfg.deps ?? {}), bar: { ...DEFAULTS.deps.bar, ...(cfg.deps?.bar ?? {}) }, ...(process.env.TRACEGATE_DEPS ? { mode: process.env.TRACEGATE_DEPS } : {}) },
     conductor: { ...DEFAULTS.conductor, ...(cfg.conductor ?? {}), ...(process.env.TRACEGATE_CONDUCTOR ? { mode: process.env.TRACEGATE_CONDUCTOR } : {}) },
+    silence: { ...DEFAULTS.silence, ...(cfg.silence ?? {}), ...(process.env.TRACEGATE_SILENCE ? { mode: process.env.TRACEGATE_SILENCE } : {}) },
   };
   return _ctx;
 }
@@ -169,9 +212,47 @@ export function lane(name) {
   return l;
 }
 
+// The Vitest versions whose module-evaluation seam the recorder is tested
+// against (examples/vitest-matrix.sh). Keep in step with peerDependencies.vitest.
+export const VITEST_TESTED = { min: [4, 1], belowMajor: 6 };
+
+/** The Vitest version installed for a lane, or null when none resolves. */
+export function vitestVersion(ln) {
+  try {
+    const req = createRequire(path.join(ctx().root, ln.dir, 'package.json'));
+    return JSON.parse(fs.readFileSync(req.resolve('vitest/package.json'), 'utf8')).version;
+  } catch { return null; }
+}
+
+/** Is a Vitest version inside the tested range? */
+export function vitestTested(v) {
+  const [maj, min] = String(v).split('.').map(Number);
+  if (!Number.isInteger(maj) || !Number.isInteger(min)) return false;
+  return maj < VITEST_TESTED.belowMajor && (maj > VITEST_TESTED.min[0] || (maj === VITEST_TESTED.min[0] && min >= VITEST_TESTED.min[1]));
+}
+
 /** The lane's lockfile: configured, else the first that exists in the lane dir, then the root. */
 export function lockfileOf(ln, exists = (p) => fs.existsSync(path.join(ctx().root, p))) {
   if (ln.lockfile) return rel(ln.lockfile);
   for (const base of ln.dir ? [ln.dir, ''] : ['']) for (const f of LOCKFILES) { const p = rel(base, f); if (exists(p)) return p; }
   return null;
+}
+
+/**
+ * The lane a runner's worker records for: `TRACEGATE_LANE` when set (`tracegate
+ * run` sets it), else the lane whose directory is the working directory, else
+ * the only lane. Returns what the recorder needs: { repoRoot, srcPrefix }.
+ */
+export function laneTarget() {
+  const c = ctx();
+  const lanes = Object.values(c.lanes);
+  let ln = null;
+  if (process.env.TRACEGATE_LANE) ln = c.lanes[process.env.TRACEGATE_LANE];
+  if (!ln) {
+    let cwd = process.cwd(); try { cwd = fs.realpathSync.native(cwd); } catch { /* as is */ }
+    const here = path.relative(c.root, cwd).split(path.sep).join('/');
+    ln = lanes.find((l) => l.dir === here) ?? (lanes.length === 1 ? lanes[0] : null);
+  }
+  if (!ln) throw new Error(`tracegate: cannot tell which lane ${process.cwd()} is; set TRACEGATE_LANE`);
+  return { repoRoot: c.root, srcPrefix: ln.srcPrefix };
 }

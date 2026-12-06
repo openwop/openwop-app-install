@@ -24,6 +24,7 @@ import { onVerifiedWebinarWebhook } from './webinarProcessor.js';
 import { unbindForm } from './entities/marketingEvent.js';
 import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
 import { exportWebinarsData } from './dataExport.js';
+import { registerWebinarSyncOrgDeletedHook } from './webinarSyncService.js';
 
 export const webinarsFeature: BackendFeature = {
   id: 'webinars',
@@ -45,6 +46,8 @@ export const webinarsFeature: BackendFeature = {
       if (entity !== 'contact') return;
       await deleteActivitiesForContactByPrefix(tenantId, recordId, 'act:webinar:');
     });
+    // RI-13 (ADR 1161) — the org's sync claims carry no `orgId`, so they go by hook.
+    registerWebinarSyncOrgDeletedHook();
   },
   surface: { id: 'webinars', build: buildWebinarsSurface, orgPolicy: WEBINARS_SURFACE_POLICY },
   requiredPacks: ['feature.webinars.nodes'],

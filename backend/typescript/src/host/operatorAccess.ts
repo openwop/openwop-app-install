@@ -15,6 +15,7 @@ import { createMember, getWorkspace, isDeclaredDefaultWorkspace, isWorkspaceOrg,
 import { declaredDefaultWorkspaceTargets } from './workspaceJoinLedger.js';
 import { listedSuperadminTenants } from './superadmin.js';
 import { registerSubjectEraser } from './subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 import { getNotificationEmitter } from '../notifications/emitter.js';
 import { runNoticeAudience } from '../notifications/runNoticeAudience.js';
 import { createLogger } from '../observability/logger.js';
@@ -255,4 +256,30 @@ async function eraseSubjectOperatorActivations(tenantId: string, subjectKey: str
 /** Register the DSAR eraser (host-erasers boot step). */
 export function registerOperatorAccessErasure(): void {
   registerSubjectEraser(eraseSubjectOperatorActivations);
+  registerSubjectExporter(exportSubjectOperatorActivations, { mirrors: ['eraseSubjectOperatorActivations'] }); // ADR 1170 P2
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectOperatorActivations`,
+ * read the SAME way (a point read of `${tenantId}::${subjectKey}`; a row whose
+ * stored workspace or subject differs is not returned):
+ *  - `operatorActivation`: the person's operator-access activation in this
+ *    workspace: the justification they gave, the eligibility tenant, the window,
+ *    and any revocation or retirement. A revoker who is someone else (or the
+ *    sweep) is `other-participant`.
+ * Read only.
+ */
+export async function exportSubjectOperatorActivations(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const a = await operatorActivations.get(`${tenantId}::${subjectKey}`);
+  if (!a || a.workspaceId !== tenantId || a.subject !== subjectKey) return {};
+  return {
+    operatorActivation: [{
+      activationId: a.activationId, workspaceId: a.workspaceId, subject: a.subject, eligibilityTenant: a.eligibilityTenant,
+      justification: a.justification, activatedAt: a.activatedAt, expiresAt: a.expiresAt,
+      ...(a.revokedAt ? { revokedAt: a.revokedAt } : {}),
+      ...(a.revokedBy !== undefined ? { revokedBy: a.revokedBy === subjectKey ? a.revokedBy : 'other-participant' } : {}),
+      ...(a.retiredAt ? { retiredAt: a.retiredAt } : {}),
+    }],
+  };
 }

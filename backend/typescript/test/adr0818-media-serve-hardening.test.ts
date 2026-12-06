@@ -55,7 +55,7 @@ const HTML = Buffer.from('<!doctype html><script>fetch("/host/openwop-app/me")</
 
 /** Store bytes the way a non-upload writer does (any type), return the serve URL. */
 async function stored(contentType: string, contentBase64: string): Promise<string> {
-  return (await storeMediaAsset('default', { contentBase64, contentType })).url;
+  return (await storeMediaAsset('default', { owner: { orgId: 'default' }, contentBase64, contentType })).url;
 }
 
 let emitSeq = 0;

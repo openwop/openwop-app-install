@@ -21,6 +21,10 @@
  * the wiring under test is the chain's, not the nodes'. The nodes' own behaviour is
  * pinned in campaign-channels-publish.test.ts and campaign-channels-publish-docs.test.ts.
  *
+ * ADR 1154 D4: each chain also notes its channel's state on the run's campaign
+ * (`record-outcome`, a recorder here): `awaiting-review` while the draft waits,
+ * `approved` only after the post-approval step, and nothing for a skipped channel.
+ *
  * Red witness: drop a chain's `approve → publish` edge (the approve leg never
  * publishes), make it `all_complete` / move it onto `generate` (the reject leg
  * publishes), drop the `generate.draft → publish.draft` edge (no draft reaches the
@@ -68,6 +72,9 @@ const CHAINS = [
   { workflowId: 'campaign-studio.channel.social-posts', channel: 'social_posts', after: `${N}.publish-social-posts`, draft: { posts: [{ platform: 'LinkedIn', content: 'P', hashtags: [] }] } },
 ] as const;
 const POST_APPROVAL_TYPES = [...CHAINS.map((c) => c.after), `${N}.publish-creative-briefs`];
+/** ADR 1154 D4 — every note a chain made on its campaign: which run, which config. */
+const notes: Array<{ runId: string; config: Record<string, unknown> }> = [];
+const notesOf = (runId: string): Array<Record<string, unknown>> => notes.filter((x) => x.runId === runId).map((x) => x.config);
 
 /** Every post-approval node call: which node type, in which run, with which inputs. */
 const calls: Array<{ typeId: string; runId: string; inputs: Record<string, unknown> }> = [];
@@ -99,6 +106,14 @@ beforeAll(() => {
     },
   };
   reg.register(generate);
+  reg.register({
+    typeId: `${N}.record-outcome`,
+    version: '1.0.0',
+    async execute(ctx: NodeContext) {
+      notes.push({ runId: ctx.runId, config: asRecord(ctx.config) });
+      return { status: 'success', outputs: { recorded: true } };
+    },
+  });
   for (const typeId of POST_APPROVAL_TYPES) {
     reg.register({
       typeId,
@@ -111,7 +126,7 @@ beforeAll(() => {
   }
 });
 
-beforeEach(() => { calls.length = 0; });
+beforeEach(() => { calls.length = 0; notes.length = 0; });
 
 async function start(workflowId: string, opts: { disabled?: boolean } = {}): Promise<{ runId: string; status: string }> {
   const def = getChainBackedWorkflow(workflowId);
@@ -140,8 +155,12 @@ describe.each([...CHAINS])('$workflowId', (chain) => {
     const { runId, status } = await start(chain.workflowId);
     expect(status).toBe('waiting-approval');
     expect(calls.filter((c) => c.runId === runId)).toEqual([]);
+    // ADR 1154 D4 — while the draft waits, the campaign is told so (and nothing more).
+    expect(notesOf(runId)).toEqual([{ channel: chain.channel, state: 'awaiting-review' }]);
     const after = await resolve(runId, { action: 'accept' });
     expect(after.status, JSON.stringify(after.error ?? null)).toBe('completed');
+    // …and `approved` only once the post-approval step has run.
+    expect(notesOf(runId)).toEqual([{ channel: chain.channel, state: 'awaiting-review' }, { channel: chain.channel, state: 'approved' }]);
     const mine = calls.filter((c) => c.runId === runId);
     expect(mine.map((c) => c.typeId)).toEqual([chain.after]);
     const inputs = mine[0]!.inputs;
@@ -161,6 +180,8 @@ describe.each([...CHAINS])('$workflowId', (chain) => {
     expect(after.status).toBe('failed');
     expect(codeOf(after.error)).toBe('approval_rejected');
     expect(calls.filter((c) => c.runId === runId)).toEqual([]);
+    // A rejected draft is never noted as approved.
+    expect(notesOf(runId)).toEqual([{ channel: chain.channel, state: 'awaiting-review' }]);
   });
 
   it('a channel the brief does not enable raises no approval and publishes nothing', async () => {
@@ -168,5 +189,6 @@ describe.each([...CHAINS])('$workflowId', (chain) => {
     expect(status).toBe('completed');
     expect(await storage.listOpenInterrupts(runId)).toEqual([]);
     expect(calls.filter((c) => c.runId === runId)).toEqual([]);
+    expect(notesOf(runId)).toEqual([]);
   });
 });

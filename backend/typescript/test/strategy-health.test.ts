@@ -15,6 +15,12 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { computeStrategyHealth } from '../src/features/strategy/strategyHealth.js';
 import type { StrategyHealthRow } from '../src/features/strategy/types.js';
 import { bootPlanningApp, makeClient, enableToggle, type Client } from './planningHarness.js';
+import type { Strategy } from '../src/features/strategy/types.js';
+import type { Organization } from '../src/host/accessControlService.js';
+import type { Project } from '../src/features/projects/projectsService.js';
+
+/** `GET /strategy/health` — every resolved row carries its computed signals. */
+type HealthRes = { strategies: Array<StrategyHealthRow & Required<Pick<StrategyHealthRow, 'signals'>>> };
 
 describe('computeStrategyHealth (pure)', () => {
   const entry = (over: Partial<Parameters<typeof computeStrategyHealth>[0]>) =>
@@ -92,15 +98,15 @@ describe('GET /strategy/health (route)', () => {
     const c = client();
     const u = await c.post('/host/openwop-app/test/login', { email: `h-${Date.now()}-${n++}@x.test`, tenantId: `org:h-${Date.now()}-${n++}` });
     expect(u.status).toBe(201);
-    const orgId = (await c.post('/host/openwop-app/orgs', { name: 'Acme' })).body.orgId;
-    const proj = (await c.post('/host/openwop-app/projects', { orgId, name: 'Apollo' })).body;
+    const orgId = (await c.post<Organization>('/host/openwop-app/orgs', { name: 'Acme' })).body.orgId;
+    const proj = (await c.post<Project>('/host/openwop-app/projects', { orgId, name: 'Apollo' })).body;
     await c.patch(`/host/openwop-app/projects/${proj.id}`, { charter: { health: 'off-track', milestones: [{ id: 'm1', title: 'ship', done: false }] } });
-    const s = (await c.post(S, { orgId, title: 'Win', scope: 'org', objectives: [{ title: 'Grow', keyResults: [] }] })).body;
+    const s = (await c.post<Strategy>(S, { orgId, title: 'Win', scope: 'org', objectives: [{ title: 'Grow', keyResults: [] }] })).body;
     await c.put(`${S}/${s.id}/links`, { links: [{ kind: 'project', projectId: proj.id }] });
 
-    const health = await c.get(`${S}/health`);
+    const health = await c.get<HealthRes>(`${S}/health`);
     expect(health.status, JSON.stringify(health.body)).toBe(200);
-    const row = health.body.strategies.find((x: StrategyHealthRow) => x.id === s.id);
+    const row = health.body.strategies.find((x: StrategyHealthRow) => x.id === s.id)!;
     expect(row).toBeTruthy();
     expect(row.health).toBe('off-track');
     expect(row.signals.projectsOffTrack).toBe(1);
@@ -111,21 +117,21 @@ describe('GET /strategy/health (route)', () => {
   it('a manual healthOverride wins over the computed verdict; clearing it (null) reverts to Auto', async () => {
     const c = client();
     await c.post('/host/openwop-app/test/login', { email: `ho-${Date.now()}-${n++}@x.test`, tenantId: `org:ho-${Date.now()}-${n++}` });
-    const orgId = (await c.post('/host/openwop-app/orgs', { name: 'Acme' })).body.orgId;
+    const orgId = (await c.post<Organization>('/host/openwop-app/orgs', { name: 'Acme' })).body.orgId;
     // Objectives declared but nothing executable linked ⇒ computes off-track.
-    const s = (await c.post(S, { orgId, title: 'Override me', scope: 'org', objectives: [{ title: 'Grow', keyResults: [] }] })).body;
-    const computed = (await c.get(`${S}/health`)).body.strategies.find((x: StrategyHealthRow) => x.id === s.id);
+    const s = (await c.post<Strategy>(S, { orgId, title: 'Override me', scope: 'org', objectives: [{ title: 'Grow', keyResults: [] }] })).body;
+    const computed = (await c.get<HealthRes>(`${S}/health`)).body.strategies.find((x: StrategyHealthRow) => x.id === s.id)!;
     expect(computed.health).toBe('off-track');
 
     // Manual override wins; the signals remain the computed truth.
     expect((await c.patch(`${S}/${s.id}`, { healthOverride: 'on-track' })).status).toBe(200);
-    const overridden = (await c.get(`${S}/health`)).body.strategies.find((x: StrategyHealthRow) => x.id === s.id);
+    const overridden = (await c.get<HealthRes>(`${S}/health`)).body.strategies.find((x: StrategyHealthRow) => x.id === s.id)!;
     expect(overridden.health).toBe('on-track');
     expect(overridden.signals.hasExecution).toBe(false);
 
     // Clearing reverts to the derived verdict.
     expect((await c.patch(`${S}/${s.id}`, { healthOverride: null })).status).toBe(200);
-    const reverted = (await c.get(`${S}/health`)).body.strategies.find((x: StrategyHealthRow) => x.id === s.id);
+    const reverted = (await c.get<HealthRes>(`${S}/health`)).body.strategies.find((x: StrategyHealthRow) => x.id === s.id)!;
     expect(reverted.health).toBe('off-track');
   });
 

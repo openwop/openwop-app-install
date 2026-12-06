@@ -11,8 +11,10 @@
  * `mergeCompanies` mirrors `mergeContacts`), not a second system. Capture is
  * best-effort — a snapshot failure must never fail the already-committed merge.
  */
+import { declareCollection } from '../../host/dataCatalog.js';
 import { randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { tombstoneSubjectFields } from '../../host/subjectFieldTombstone.js';
 import type { CompanyRefIds } from './entities/activities.js';
 
 export interface CompanyMergeEvent {
@@ -37,6 +39,16 @@ export interface CompanyMergeEvent {
 
 // `tenantOf` for the tenant-scoped list read (matches the contact sibling) + GEN-6 teardown reach.
 const store = new DurableCollection<CompanyMergeEvent>('crm:company-merge-event', (e) => e.mergeEventId, undefined, (e) => e.tenantId);
+declareCollection('crm:company-merge-event', { // ADR 1169 P2
+  owner: 'crm', description: 'An audit snapshot of one company merge: survivor, source, fields, tags and refs absorbed, and the acting user', tenantKey: 'indexed', pii: ['actor'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the substrate an unmerge replays; no code deletes it' },
+});
+
+/** Census wave E (ADR 0464 §9, user decision 2026-11-26) — the member who ran a merge is
+ *  erased: `actor` becomes the erased marker and the event is kept as the merge audit (an
+ *  unmerge still reads its refs). Called by `eraseCrmTaskAssignees`. */
+export async function eraseCompanyMergeEventActors(tenantId: string, forms: ReadonlySet<string>): Promise<number> {
+  return tombstoneSubjectFields(store, (e) => e.mergeEventId, tenantId, forms, ['actor']);
+}
 
 export async function recordCompanyMergeEvent(input: {
   tenantId: string; orgId: string; survivorId: string; sourceId: string;
@@ -78,4 +90,26 @@ export async function consumeCompanyMergeEvent(tenantId: string, mergeEventId: s
   if (ev && ev.tenantId === tenantId && !ev.unmergedAt) {
     await store.put({ ...ev, unmergedAt: new Date().toISOString() });
   }
+}
+
+/** ADR 1170 P2 — the read half of `scrubCompanyMergeActor`: the company merges
+ *  this person performed (which companies, when, undone or not). The filled
+ *  fields, tags, custom fields and ref ids are company data, not theirs, and are
+ *  left out. Read only. */
+export async function companyMergesBy(tenantId: string, matches: (id: string) => boolean): Promise<Array<Pick<CompanyMergeEvent, 'mergeEventId' | 'orgId' | 'survivorId' | 'sourceId' | 'actor' | 'mergedAt' | 'unmergedAt'>>> {
+  return (await store.listForTenantIndexed(tenantId))
+    .filter((row) => row.tenantId === tenantId && typeof row.actor === 'string' && matches(row.actor))
+    .sort((a, b) => a.mergedAt.localeCompare(b.mergedAt) || a.mergeEventId.localeCompare(b.mergeEventId))
+    .map((row) => ({ mergeEventId: row.mergeEventId, orgId: row.orgId, survivorId: row.survivorId, sourceId: row.sourceId, actor: row.actor, mergedAt: row.mergedAt, ...(row.unmergedAt ? { unmergedAt: row.unmergedAt } : {}) }));
+}
+
+/** Data A+ assessment RI-2 — redact an erased member's id in `actor`; the row
+ *  stays (the org's record). Called by the CRM member eraser. Returns rows changed. */
+export async function scrubCompanyMergeActor(tenantId: string, matches: (id: string) => boolean, marker: string): Promise<number> {
+  let n = 0;
+  for (const row of await store.listForTenantIndexed(tenantId)) {
+    const v = row.actor;
+    if (typeof v === 'string' && v !== marker && matches(v)) { await store.put({ ...row, actor: marker }); n += 1; }
+  }
+  return n;
 }

@@ -25,10 +25,12 @@ import { randomBytes, randomInt } from 'node:crypto';
 // ADR 0448 D3 — bearer-shaped secrets are minted and hashed by the ONE host helper.
 import { hashToken, mintToken } from '../../host/capabilityToken.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { registerKvAgeOut } from '../../host/kvAgeOut.js';
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 import { erasedSubjectIssued, registerSubjectErasedHandler, type ErasedSubject } from '../../host/delegatedSubject.js';
-import { eraseTerminalRows } from './terminalStore.js';
+import { eraseTerminalRows, terminalRowsFor } from './terminalStore.js';
+import type { SubjectExportSections } from '../../host/subjectExport.js';
 import { OpenwopError } from '../../types.js';
 // ADR 0785 D3 — composes the ADR 0270 key service rather than minting its own
 // tokens; the same cross-feature edge `entities` takes (developer-keys is core
@@ -114,11 +116,20 @@ export interface DeviceView extends Omit<DeviceRecord, 'keyId'> {
 }
 
 const pairings = new DurableCollection<PairingRecord>('claude-code:pairing', (p) => p.pairingId);
+declareCollection('claude-code:pairing', { // ADR 1169 P2
+  owner: 'claude-code', description: 'One pairing request of a Claude Code companion: user code, label, platform, the address it started from, status, and on approval the approving user, tenant, consent hash and resulting device; the device code is held only as a hash', tenantKey: 'field', pii: ['requestedFrom', 'approvedBy', 'ownerUserId', 'label'], erasure: 'eraser', retention: { kind: 'scratch', hours: 24 },
+});
 const userCodes = new DurableCollection<{ userCode: string; pairingId: string; expiresAt: string }>(
   'claude-code:pairing-usercode',
   (u) => u.userCode,
 );
+declareCollection('claude-code:pairing-usercode', { // ADR 1169 P2
+  owner: 'claude-code', description: 'The lookup from a pairing user code to its pairing request', tenantKey: 'host-global', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'scratch', hours: 24 }, references: [{ field: 'pairingId', target: 'claude-code:pairing', onDelete: 'cascade' }],
+});
 const devices = new DurableCollection<DeviceRecord>('claude-code:device', (d) => d.deviceId, undefined, (d) => d.tenantId);
+declareCollection('claude-code:device', { // ADR 1169 P2
+  owner: 'claude-code', description: 'A paired Claude Code device: the pairing user, its developer key id, label, platform, consent version and hash, capability, workflow-task opt-in and revocation time', tenantKey: 'indexed', pii: ['subject', 'ownerUserId', 'label', 'workflowTasks'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept after revoke, marked revoked; deleted by subject erasure or tenant teardown' },
+});
 
 // Pairing rows live ten minutes by contract; their durable residue is bounded
 // here rather than accumulating forever. A day is ample for any audit of a
@@ -420,6 +431,41 @@ export async function eraseClaudeCodeSubject(tenantId: string, forms: ReadonlySe
     }
   }
   return { devices: deviceCount, pairings: pairingCount, terminals };
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseClaudeCodeSubjectKey`, matched
+ * the SAME way (this tenant's rows, `subjectKeyForms`), through the read half of
+ * each store the eraser deletes:
+ *  - `claudeCodeDevices`: each device the person paired: label, platform,
+ *    capability, consent version, workflow-task opt-in, when paired or revoked.
+ *  - `claudeCodeTerminals`: each terminal session they opened (status, title).
+ *  - `claudeCodeTasks`: each workflow task dispatched for them, with its result.
+ *  - `claudeCodePairings`: each pairing request they approved: label, platform,
+ *    the address it started from, status, when.
+ * Never credential material: no developer key id, no pairing id (a hash of the
+ * device code), no user code, no consent hash. Read only.
+ */
+export async function exportClaudeCodeSubjectKey(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const deviceRows = (await devices.listForTenantIndexed(tenantId))
+    .filter((d) => d.tenantId === tenantId && forms.has(d.subject))
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.deviceId.localeCompare(b.deviceId))
+    .map(({ keyId: _key, consentHash: _hash, ...d }) => d);
+  const terminals = await terminalRowsFor(tenantId, forms);
+  const { taskRowsFor } = await import('./tasks.js');
+  const taskRows = await taskRowsFor(tenantId, forms);
+  const pairingRows = (await pairings.list())
+    .filter((p) => p.tenantId === tenantId && p.approvedBy !== undefined && forms.has(p.approvedBy))
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+    .map(({ pairingId: _id, userCode: _code, consentHash: _hash, ...p }) => p);
+  return {
+    ...(deviceRows.length ? { claudeCodeDevices: deviceRows } : {}),
+    ...(terminals.length ? { claudeCodeTerminals: terminals } : {}),
+    ...(taskRows.length ? { claudeCodeTasks: taskRows } : {}),
+    ...(pairingRows.length ? { claudeCodePairings: pairingRows } : {}),
+  };
 }
 
 /** The registered DSAR eraser (named, per the seam's WF-CONS-2 rule). */

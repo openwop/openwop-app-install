@@ -9,6 +9,7 @@
 import { randomUUID } from 'node:crypto';
 import type { EventRecord } from '../types.js';
 import type { Storage } from '../storage/storage.js';
+import type { AppendEventOptions } from '../storage/analyticsOutbox.js';
 import { publishRunEventTick } from '../host/runEventBus.js';
 import { isForwardExecutionEvent, RunLogClosedError } from '../storage/runLogClosure.js';
 
@@ -55,7 +56,7 @@ export function getEventLog() {
      * which forwards a timestamp, so this is not a forgery seam for workflow
      * code — it is a copy seam for one host-side loop.
      */
-    async append(input: { runId: string; type: string; nodeId?: string; payload?: unknown; causationId?: string; timestamp?: string; eventId?: string }): Promise<EventRecord> {
+    async append(input: { runId: string; type: string; nodeId?: string; payload?: unknown; causationId?: string; timestamp?: string; eventId?: string }, opts?: AppendEventOptions): Promise<EventRecord> {
       if (!backend) throw new Error('EventLog backend not installed');
       const closedBy = closedRuns.get(input.runId);
       if (closedBy !== undefined && isForwardExecutionEvent(input.type)) {
@@ -70,7 +71,7 @@ export function getEventLog() {
         payload: input.payload ?? null,
         timestamp: input.timestamp ?? new Date().toISOString(),
         causationId: input.causationId,
-      });
+      }, opts);
       // A terminal append closes the log, marked only once it is durable. The
       // store applies the same rule to every append, including the `:fork` copy
       // seam, so a fork whose copied prefix holds the source's terminal event

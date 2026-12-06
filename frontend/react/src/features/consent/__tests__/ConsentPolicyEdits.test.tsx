@@ -24,6 +24,7 @@ let recordsImpl: () => Promise<unknown[]> = async () => [];
 
 vi.mock('../consentClient.js', async (orig) => ({
   ...(await orig<Record<string, unknown>>()),
+  listDsarRequests: vi.fn(async () => []),
   listOrgs: vi.fn(async () => [{ orgId: 'org-1', name: 'Acme' }, { orgId: 'org-2', name: 'Globex' }]),
   getPolicy: vi.fn(async () => ({ policy: { tenantId: 't', regulatedRegions: ['EU'], defaultMode: 'opt-in' }, legalHold: null })),
   getAccess: vi.fn(async () => ({ canManage: true })), // ADR 0849 D1 — an admin by default

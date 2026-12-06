@@ -12,6 +12,7 @@
  * @see docs/adr/0402-crm-booking-and-esign.md
  */
 
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
 import { OpenwopError } from '../../../types.js';
@@ -70,12 +71,19 @@ function isBookingLink(v: unknown): BookingLink | null {
 }
 
 const links = new DurableCollection<BookingLink>('crm:booking-link', (b) => b.bookingLinkId, isBookingLink, (b) => b.tenantId);
+declareCollection('crm:booking-link', { // ADR 1169 P2
+  owner: 'crm', description: 'A published self-serve booking page: its owner, slug, availability and meeting settings', tenantKey: 'indexed', pii: ['ownerUserId', 'createdBy', 'slug'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until deleted; an erasure anonymizes the owner and creator and re-slugs the link' },
+});
 
 interface SlugEntry { slug: string; bookingLinkId: string; tenantId: string }
 // `tenantOf` arms the tenant secondary index so tenant teardown (ADR 0284
 // purgeTenantRows) reclaims slug rows — otherwise a deleted tenant's slugs
 // orphan and could block a future tenant from reusing them.
 const slugIndex = new DurableCollection<SlugEntry>('crm:booking-link-slug', (s) => s.slug, undefined, (s) => s.tenantId);
+declareCollection('crm:booking-link-slug', { // ADR 1169 P2
+  owner: 'crm', description: 'A globally unique booking slug claimed by one booking link', tenantKey: 'indexed', pii: ['slug'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'lives as long as its booking link; released when the link is deleted or its owner is erased' },
+  references: [{ field: 'bookingLinkId', target: 'crm:booking-link', onDelete: 'cascade' }],
+});
 // ── availability validation (fail-closed) ──────────────────────────────────
 
 function cleanWeeklyHours(raw: unknown): WeeklyHours[] {
@@ -273,6 +281,26 @@ export async function deleteBookingLink(tenantId: string, orgId: string, booking
   await links.delete(bookingLinkId);
   await slugIndex.delete(cur.slug);
   return true;
+}
+
+/** ADR 1170 P2 — the read half of `eraseBookingLinkSubject` (same forms, same
+ *  tenant): each booking link the person OWNS, with its availability, and each link
+ *  they only CREATED for someone else, as its id and their creation only (that link
+ *  is the owner's availability page, which the eraser keeps running). The other of
+ *  owner and creator, when someone else, is `other-participant`. Never the
+ *  `videoLink`: a meeting URL can carry its passcode. Invitees' bookings are not
+ *  this eraser's and are not listed. Read only. */
+export async function bookingLinksNaming(tenantId: string, forms: ReadonlySet<string>): Promise<Record<string, unknown>[]> {
+  if (!tenantId || forms.size === 0) return [];
+  return (await links.listForTenantIndexed(tenantId))
+    .filter((l) => l.tenantId === tenantId && (forms.has(l.ownerUserId) || forms.has(l.createdBy)))
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.bookingLinkId.localeCompare(b.bookingLinkId))
+    .map((l) => {
+      const createdBy = forms.has(l.createdBy) ? l.createdBy : 'other-participant';
+      if (!forms.has(l.ownerUserId)) return { bookingLinkId: l.bookingLinkId, orgId: l.orgId, ownerUserId: 'other-participant', createdBy, createdAt: l.createdAt };
+      const { videoLink: _video, ...rest } = l;
+      return { ...rest, weeklyHours: l.weeklyHours.map((w) => ({ ...w })), durations: [...l.durations], createdBy };
+    });
 }
 
 /** The value an erased person's id is replaced with on a booking link. */

@@ -15,6 +15,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { OpenwopError } from '../../../types.js';
 import { DurableCollection, hostExtStorage } from '../../../host/hostExtPersistence.js';
+import { declareCollection } from '../../../host/dataCatalog.js';
+import { declarePiiFields } from '../../../host/dataClassification.js';
 import { canonicalize } from '../../../host/auditChainService.js';
 import { cleanString } from '../../../host/boundedStrings.js';
 import { createLogger } from '../../../observability/logger.js';
@@ -27,7 +29,15 @@ import {
 const log = createLogger('campaign-ops.reports');
 
 const definitions = new DurableCollection<ReportDefinition>('campaign-ops:report-def', (d) => `${d.tenantId}::${d.orgId}::${d.definitionId}`, undefined, (d) => d.tenantId);
+declareCollection('campaign-ops:report', { // ADR 1169 P2
+  owner: 'campaign-ops', description: 'A generated client report: definition and version, period, frozen snapshot and hash, status, run and the generating, publishing and withdrawing users', tenantKey: 'indexed', pii: ['generatedBy', 'publishedBy', 'withdrawnBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'never deleted; a report is withdrawn by status' },
+});
+declareCollection('campaign-ops:report-def', { // ADR 1169 P2
+  owner: 'campaign-ops', description: 'A client report definition: title, campaigns, sections, period, brand, narrative flag, audience collaborator ids, schedule and the creating user', tenantKey: 'indexed', pii: ['createdBy', 'audience'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'never deleted' },
+});
 const reports = new DurableCollection<ClientReport>('campaign-ops:report', (r) => `${r.tenantId}::${r.orgId}::${r.reportId}`, undefined, (r) => r.tenantId);
+// Census wave E (ADR 0464 §9): eraseReportActors re-attributes them.
+declarePiiFields('campaign-ops:report', ['generatedBy', 'publishedBy', 'withdrawnBy'], { maskGloballyByFieldName: false });
 
 const MAX_SECTIONS = 12;
 const MAX_CAMPAIGNS = 50;
@@ -328,6 +338,30 @@ export async function listReports(tenantId: string, orgId: string, definitionId?
   return (await reports.listByPrefix(`${tenantId}::${orgId}::`))
     .filter((r) => r.tenantId === tenantId && r.orgId === orgId && (!definitionId || r.definitionId === definitionId))
     .sort((a, b) => b.generatedAt.localeCompare(a.generatedAt));
+}
+
+/** ADR 1170 P2 — read half of `eraseReportActors`: definitions this person
+ *  created, and reports they generated, published or withdrew (their own roles
+ *  only; nobody else is named). Never the snapshot. Read only. */
+export async function reportActorRows(tenantId: string, forms: ReadonlySet<string>): Promise<{
+  definitions: Array<{ orgId: string; definitionId: string; title: string; createdAt: string }>;
+  reports: Array<{ orgId: string; reportId: string; title: string; roles: string[]; generatedAt: string }>;
+}> {
+  const defs = (await definitions.listForTenantIndexed(tenantId))
+    .filter((d) => d.tenantId === tenantId && forms.has(d.createdBy))
+    .map((d) => ({ orgId: d.orgId, definitionId: d.definitionId, title: d.title, createdAt: d.createdAt }));
+  const named = (v: string | undefined): boolean => v !== undefined && forms.has(v);
+  const reps: Array<{ orgId: string; reportId: string; title: string; roles: string[]; generatedAt: string }> = [];
+  for (const r of await reports.listForTenantIndexed(tenantId)) {
+    if (r.tenantId !== tenantId) continue;
+    const roles = [
+      ...(forms.has(r.generatedBy) ? ['generated'] : []),
+      ...(named(r.publishedBy) ? ['published'] : []),
+      ...(named(r.withdrawnBy) ? ['withdrew'] : []),
+    ];
+    if (roles.length) reps.push({ orgId: r.orgId, reportId: r.reportId, title: r.title, roles, generatedAt: r.generatedAt });
+  }
+  return { definitions: defs, reports: reps };
 }
 
 /** Subject erasure: definitions and reports are the agency's record for a

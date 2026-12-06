@@ -54,8 +54,12 @@ services:
       OPENWOP_STORAGE_DSN: postgres://${POSTGRES_USER:-openwop}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-openwop}
       # Durable host surfaces (kv/table/cache/queue) over the same Postgres.
       OPENWOP_SURFACE_BACKEND: ${OPENWOP_SURFACE_BACKEND:-durable}
+      # ADR 1201 — with no backups this stack is the evaluation tier. Adding
+      # docker-compose.backup.yml raises it to small-team. Compose is for
+      # evaluation and small teams; production belongs on a managed Postgres.
+      OPENWOP_RECOVERY_TIER: ${OPENWOP_RECOVERY_TIER:-evaluation}
       # Portable BYOK secret encryption — local AES master key, no cloud KMS.
-      OPENWOP_BYOK_ENCRYPTION_KEY: ${OPENWOP_BYOK_ENCRYPTION_KEY:?generate with - openssl rand -base64 32}
+      OPENWOP_BYOK_ENCRYPTION_KEY: ${OPENWOP_BYOK_ENCRYPTION_KEY:?generate with - openssl rand -hex 32}
       OPENWOP_SESSION_SECRET: ${OPENWOP_SESSION_SECRET:?generate with - openssl rand -base64 32}
       OPENWOP_ADMIN_TOKEN: ${OPENWOP_ADMIN_TOKEN:-}
       # nginx terminates TLS in front (or you do); cookies Secure unless local.

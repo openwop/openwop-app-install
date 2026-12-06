@@ -79,7 +79,7 @@ export async function checkAutonomousRunBudget(
   now: number = Date.now(),
   cfg: RunBudgetConfig = defaultConfig(),
 ): Promise<BudgetDecision> {
-  return consumeBudget(storage, tenantId, now, cfg);
+  return consumeBudget(storage, tenantId, tenantId, now, cfg);
 }
 
 /** The ONE consume-and-decide step both budgets share: quantize the window,
@@ -88,6 +88,7 @@ export async function checkAutonomousRunBudget(
  *  two budgets can never share a counter. */
 async function consumeBudget(
   storage: Storage,
+  tenantId: string,
   scopeKey: string,
   now: number,
   cfg: RunBudgetConfig,
@@ -99,7 +100,9 @@ async function consumeBudget(
   // is what tenant fold + teardown match on; `run_budget` has no tenant_id column.
   // Keep in sync with `storage/tenantMigration.ts` `runBudgetBucketBelongsTo`.
   const bucket = `${bucketPrefix}${scopeKey}:${windowStart}`;
-  const current = await storage.consumeRunBudget(bucket, windowStart);
+  // ADR 1185 ISO-9 — the row's `tenant_id` is stamped from the caller's tenant,
+  // never parsed back out of the bucket (a deep bucket's split is ambiguous).
+  const current = await storage.consumeRunBudget(bucket, windowStart, tenantId);
   return { allowed: current <= cfg.limit, current, limit: cfg.limit };
 }
 
@@ -135,7 +138,7 @@ export async function checkDeepInvestigationBudget(
   now: number = Date.now(),
   cfg: RunBudgetConfig = deepRunBudgetConfig(),
 ): Promise<BudgetDecision> {
-  return consumeBudget(storage, `${tenantId}:${conversationId}`, now, cfg, 'deep:');
+  return consumeBudget(storage, tenantId, `${tenantId}:${conversationId}`, now, cfg, 'deep:');
 }
 
 /** Best-effort prune of budget rows for windows older than the current one.

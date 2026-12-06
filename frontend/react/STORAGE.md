@@ -71,10 +71,42 @@ by their owning module (all class `pref`/`content`):
 - `openwop-app.chat.activeAgentsPanel.open.<tenant>`
 - `MarkdownEditor` autosave keys (caller-supplied prefix; draft text only)
 
+## Sign-out sweep (ADR 1171)
+
+Every sign-out (the account menu, and `hardSignOut` when the server refuses a
+session, except an expired session) calls `sweepPersonalStorage()`. It removes every `content` and `ref`
+key, its subject-scoped copies, and every key under a `content`/`ref` prefix in
+`STORAGE_PREFIXES`. `pref` and `diag` keys stay. Keys marked `keepOnSignOut`
+stay too, because they have no server copy:
+
+| Key | Why it is kept |
+|---|---|
+| `openwop-app.prompts.user` | browser-only; subject-scoped and stamped |
+| `openwop-app.builder.workflows` | browser-only on an in-memory host; subject-scoped and stamped |
+| `openwop-app.chat.draft:`, `owp.draft.`, `owp-form-draft:` | unsent drafts; browser-only |
+| `openwop-app.chat.tabdeck:` | open chat tabs; browser-only, subject-stamped |
+
+### Declared prefixes
+
+| Prefix | Area | Class | Owner |
+|---|---|---|---|
+| `openwop-app.chat.draft:` | local | content | `chat/ChatSidebar.tsx` |
+| `openwop-app.chat.tabdeck:` | local | content | `chat/tabDeck` |
+| `owp.draft.` | local | content | `agents/AgentInstructionsPanel.tsx` |
+| `owp-form-draft:` | local | content | `features/forms/render/PublicFormRenderer.tsx` |
+| `claude-code:tab:` | local | ref | `features/claude-code/terminalTabStore.ts` |
+| `openwop:creative-briefs:pending-reel:` | session | ref | `features/creative-briefs/pendingReel.ts` |
+| `openwop-app.builder.workflows.migration.` | local | pref | `builder/persistence/localStore.ts` |
+| `openwop-app.chat.` | local | pref | `chat/` (longer prefixes above win) |
+| `team-ledger:seen:` | local | pref | `features/projects/teamLedgerClient.ts` |
+
 ## Adding a key
 
-1. Add an entry to `STORAGE_KEYS` in `src/platform/storage.ts` with its class.
+1. Add an entry to `STORAGE_KEYS` (a static key) or `STORAGE_PREFIXES` (a key
+   built from a prefix) in `src/platform/storage.ts` with its class.
 2. Add a row here.
-3. If the value could ever contain user input that may include a secret, it is
+3. Read and write it through the registry helpers. The number of modules that
+   call storage directly is capped (`signOutSweep.test.ts`) and may only go down.
+4. If the value could ever contain user input that may include a secret, it is
    class `secret` → it does not go in the browser. Store a server-side ref
    instead.

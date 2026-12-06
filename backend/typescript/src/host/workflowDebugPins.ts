@@ -15,12 +15,14 @@
  */
 
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { stripSecretsFromPersisted } from '../byok/ephemeralRunSecrets.js';
 import { sanitizeFreeTextDeep } from '../byok/textRedaction.js';
 import { onWorkflowDeleted, onWorkflowForked } from './workflowsRegistry.js';
 import { moveKeyedRows } from './forkRepoint.js';
 import { registerSubjectEraser } from './subjectErasure.js';
 import { subjectKeyForms } from './subjectErasureRedaction.js';
+import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 import { OpenwopError } from '../types.js';
 
 export interface WorkflowDebugPin {
@@ -43,6 +45,9 @@ const store = new DurableCollection<WorkflowDebugPin>(
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('workflow:debug-pin', { // ADR 1169 P2
+  owner: 'host', description: 'A pinned node output of a workflow for debug runs: node, the output (secret-stripped), the source run and the creating user', tenantKey: 'indexed', pii: ['output', 'createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'at most 200 pins per workflow, kept until unpinned; deleted with the workflow' }, references: [{ field: 'workflowId', target: 'wfreg', onDelete: 'cascade' }],
+});
 
 const keyOf = (tenantId: string, workflowId: string, nodeId: string): string =>
   `${tenantId}:${encodeURIComponent(workflowId)}:${encodeURIComponent(nodeId)}`;
@@ -130,6 +135,25 @@ export async function eraseSubjectDebugPins(tenantId: string, subjectKey: string
 /** ADR 0464 — called from `registerHostSubjectErasers()` (one explicit boot list). */
 export function registerDebugPinErasure(): void {
   registerSubjectEraser(eraseSubjectDebugPins);
+  registerSubjectExporter(exportSubjectDebugPins, { mirrors: ['eraseSubjectDebugPins'] });
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectDebugPins`, matched the
+ * SAME way (this tenant's prefix, `createdBy` in `subjectKeyForms`).
+ *  - `workflowDebugPins`: each pin the person made: workflow, node, the pinned
+ *    output (secret-stripped when it was written), source run, times. Read only.
+ */
+export async function exportSubjectDebugPins(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const out = (await store.listByPrefix(`${tenantId}:`))
+    .filter((r) => r.tenantId === tenantId && r.createdBy !== undefined && forms.has(r.createdBy))
+    .map((r) => ({
+      workflowId: r.workflowId, nodeId: r.nodeId, output: r.output,
+      ...(r.sourceRunId ? { sourceRunId: r.sourceRunId } : {}), createdBy: r.createdBy, createdAt: r.createdAt,
+    }));
+  return out.length ? { workflowDebugPins: out } : {};
 }
 
 // ADR 0789 — the fork keeps the shared definition's node ids, so the tenant's

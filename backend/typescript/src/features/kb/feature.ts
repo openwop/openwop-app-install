@@ -11,7 +11,8 @@
 import type { BackendFeature } from '../types.js';
 import { setKnowledgeBackend } from '../../host/knowledgeSurface.js';
 import { registerKbRoutes } from './routes.js';
-import { tenantRetrieve, TENANT_SCOPED_KB_ORGS } from './kbService.js';
+import { KB_FILE_TEXT, tenantRetrieve, TENANT_SCOPED_KB_ORGS } from './kbService.js';
+import { registerFileTextDefaults } from '../../host/fileTextExtraction.js';
 import { buildKbSurface } from './surface.js';
 import { assertHostEmbedderBootConfig, registerKbEmbeddingBudget } from './embedBudget.js';
 import { assertVertexRerankBootConfig } from './vertexReranker.js';
@@ -31,6 +32,9 @@ export const kbFeature: BackendFeature = {
     // backend). Closes the ADR-0011 open question; falls back to the seeded demo
     // corpus for tenants with no KB / KB disabled.
     setKnowledgeBackend({ retrieve: tenantRetrieve });
+    // ADR 1195 D3 (folded with ADR 1197 D3) — the bounded file-text seam parses with
+    // the host parser; the KB supplies its defaults: Document AI and the AI that OCRs.
+    registerFileTextDefaults(KB_FILE_TEXT);
   },
   // Face 2 (ADR 0014 Phase 1): the typed `ctx.features.kb` workflow surface.
   // ADR 0832 D2 — `_team` and feature-declared namespaces are tenant-level, not orgs: the

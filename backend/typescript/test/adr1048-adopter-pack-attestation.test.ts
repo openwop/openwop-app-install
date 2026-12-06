@@ -342,10 +342,9 @@ describe('ADR 1048 D5 — the adopter floor half is SERVED at runtime, not just 
   it('S11: the adopter-served `insert` is classified by the adopter arm and inserts nothing on a replay fork', async () => {
     expect(adopterServedTypeIds().has(T('insert'))).toBe(true);
     const mod = await getNodeRegistry().resolve(T('insert'));
-    // NOT the module flag: the adopter build decided this node, so the runtime
-    // floor leaves it alone and the adopter arm is what serves it.
-    expect(mod?.sideEffecting).toBeUndefined();
-    expect(classifyUnbuiltPackNode(T('insert'), { role: 'side-effect' })).toBeNull();
+    // ADR 1151: the selected explicit role also binds before the build arm.
+    expect(mod?.sideEffecting).toBe(true);
+    expect(classifyUnbuiltPackNode(T('insert'), { role: 'side-effect' })).toEqual({ served: true, why: 'role-side-effect' });
     expect(isSideEffectingNode(T('insert'), mod)).toBe(true);
     const r = await liveThenReplay(T('insert'));
     expect(r.live).toBe(1);
@@ -353,20 +352,22 @@ describe('ADR 1048 D5 — the adopter floor half is SERVED at runtime, not just 
     expect(r.same, 'the fork reproduces the source run\'s record id').toBe(true);
   });
 
-  it('an adopter node its build HOLDS (ai-invocation-log) is not reclassified — it stays live', async () => {
+  it('an explicit side-effect role binds even when the adopter build holds AI reach', async () => {
     const mod = await getNodeRegistry().resolve(T('draft'));
-    expect(mod?.sideEffecting).toBeUndefined();
-    expect(isSideEffectingNode(T('draft'), mod)).toBe(false);
+    expect(mod?.sideEffecting).toBe(true);
+    expect(isSideEffectingNode(T('draft'), mod)).toBe(true);
     const r = await liveThenReplay(T('draft'));
-    expect(r.replay, 'held live: the provider call replays from the invocation log one level down').toBe(1);
+    expect(r.live).toBe(1);
+    expect(r.replay, 'ADR 1151: replay reproduces the complete declared side effect').toBe(0);
+    expect(r.same).toBe(true);
   });
 });
 
-describe('ADR 1048 D5 — a typeId a build already classified is never reclassified', () => {
-  it('an upstream typeId the generator HELD (in the floor, not served) stays live even when a pack re-declares it side-effect', async () => {
+describe('ADR 1151 — explicit roles precede the build holdback', () => {
+  it('an accepted explicit side-effect role protects an upstream build-held typeId', async () => {
     const held = [...MANIFEST_SIDE_EFFECT_FLOOR].find((t) => !MANIFEST_FAST_PATH_SERVED.has(t));
     expect(held, 'non-vacuity: upstream holds at least one floor node back').toBeDefined();
-    expect(classifyUnbuiltPackNode(held!, { role: 'side-effect', capabilities: ['side-effectful'] })).toBeNull();
+    expect(classifyUnbuiltPackNode(held!, { role: 'side-effect', capabilities: ['side-effectful'] })).toEqual({ served: true, why: 'role-side-effect' });
     // Through the real loader: a registry-style pack re-shipping that typeId.
     const name = 'vendor.fixture1048.reship';
     const dir = join(root, name);
@@ -378,8 +379,8 @@ describe('ADR 1048 D5 — a typeId a build already classified is never reclassif
       process.env.OPENWOP_PACK_TRUST_ALLOW_UNSIGNED = 'true';
       const mod = await loadPackFromManifest(dir);
       expect(mod?.typeId).toBe(held);
-      expect(mod?.sideEffecting, 'the runtime floor must not override the build\'s holdback').toBeUndefined();
-      expect(isSideEffectingNode(held!, mod)).toBe(false);
+      expect(mod?.sideEffecting, 'the selected explicit role binds before static holdback').toBe(true);
+      expect(isSideEffectingNode(held!, mod)).toBe(true);
     } finally {
       if (prev === undefined) delete process.env.OPENWOP_PACK_TRUST_ALLOW_UNSIGNED;
       else process.env.OPENWOP_PACK_TRUST_ALLOW_UNSIGNED = prev;

@@ -17,12 +17,15 @@
  * deleted once resumed.
  */
 import { DurableCollection } from '../hostExtPersistence.js';
+import { declareCollection } from '../dataCatalog.js';
 import type { Storage } from '../../storage/storage.js';
 import type { HostAdapterSuite } from '../index.js';
 import { createLogger } from '../../observability/logger.js';
 import { isTerminalRunStatus } from '@openwop/openwop';
 import { openInterruptsForSweep } from '../../executor/openInterruptSweep.js';
 import { getApproval } from '../approvalService.js';
+import { registerDefaultWindowSweep, type PurgeOutcome } from '../retentionPurger.js';
+import { getRetentionHold } from '../retentionHold.js';
 
 const log = createLogger('autonomy-waiters');
 
@@ -36,6 +39,9 @@ const waiters = new DurableCollection<ApprovalWaiter>(
   undefined,
   (w) => w.tenantId,
 );
+declareCollection('autonomy:approval-waiter', { // ADR 1169 P2
+  owner: 'host', description: 'A run suspended waiting on one pending approval, by approval and run id', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept while its run waits, however long; deleted once the approval is decided and the run resumed, or by the default-window sweep once its run is gone or terminal (ADR 1169 RI-9)' }, references: [{ field: 'runId', target: 'run', onDelete: 'cascade' }],
+});
 
 export async function recordApprovalWaiter(tenantId: string, approvalId: string, runId: string): Promise<void> {
   await waiters.putIfAbsent({ tenantId, approvalId, runId, createdAt: new Date().toISOString() });
@@ -108,3 +114,45 @@ export async function reconcileApprovalWaits(storage: Storage, hostSuite: HostAd
   }
   return resumed;
 }
+
+// ── ADR 1169 RI-9 — a waiter whose run can no longer be resumed ──────────────
+
+/** A waiter is left this long before the sweep looks at its run: admission
+ *  records the waiter before `executeRun` persists the run's interrupt, so a
+ *  young row may belong to a run still starting. */
+export const APPROVAL_WAITER_MIN_AGE_DAYS = 7;
+const SWEEP_MAX_DELETES = 1000;
+
+/**
+ * The waiter row is deleted only when the approval is decided and its run
+ * resumed. An approval nobody ever decides (or a run cancelled, failed or
+ * deleted while it waited) left the row forever. This deletes a waiter older
+ * than {@link APPROVAL_WAITER_MIN_AGE_DAYS} whose run is gone or terminal: there
+ * is nothing left for it to resume. A waiter whose run is still waiting is kept
+ * however old it is. Skips a tenant under legal hold; bounded per tick.
+ */
+export async function sweepOrphanedApprovalWaiters(storage: Storage, nowMs: number = Date.now()): Promise<PurgeOutcome> {
+  const cutoff = nowMs - APPROVAL_WAITER_MIN_AGE_DAYS * 24 * 60 * 60 * 1000;
+  const held = new Map<string, boolean>();
+  let deleted = 0; let failed = 0;
+  for (const w of await waiters.list()) {
+    if (deleted >= SWEEP_MAX_DELETES) break;
+    const t = Date.parse(w.createdAt);
+    if (!Number.isFinite(t) || t >= cutoff) continue;
+    try {
+      if (!held.has(w.tenantId)) held.set(w.tenantId, (await getRetentionHold(w.tenantId)) !== null);
+      if (held.get(w.tenantId)) continue;
+      const run = await storage.getRun(w.runId);
+      if (run && run.tenantId === w.tenantId && !isTerminalRunStatus(run.status)) continue;
+      if (await waiters.compareAndDelete(w)) deleted++;
+    } catch (err) {
+      failed++;
+      log.warn('approval_waiter_sweep_failed', { approvalId: w.approvalId, runId: w.runId, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+  return { deleted, ...(failed ? { failed } : {}) };
+}
+registerDefaultWindowSweep({
+  feature: 'autonomy-approval-waiters',
+  sweep: async (nowMs) => (resumeDeps ? sweepOrphanedApprovalWaiters(resumeDeps.storage, nowMs) : { deleted: 0 }),
+});

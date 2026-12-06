@@ -13,6 +13,7 @@
  * @see docs/adr/0008-crm-full-port.md
  */
 
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
 import { OpenwopError } from '../../../types.js';
@@ -54,6 +55,9 @@ export interface Pipeline {
 // bounded per-tenant scan (`listForTenantIndexed`) instead of `list()`'s full-
 // collection scan + in-memory tenant filter (mirrors `contactsService`'s GOV-1 note).
 const pipelines = new DurableCollection<Pipeline>('crm:pipeline', (p) => p.pipelineId, undefined, (p) => p.tenantId);
+declareCollection('crm:pipeline', { // ADR 1169 P2
+  owner: 'crm', description: 'A pipeline definition: name, kind and ordered stages with probabilities', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'workspace configuration; deletion is refused while deals use it' },
+});
 
 const DEFAULT_STAGES: Array<{ name: string; probability: number }> = [
   { name: 'New', probability: 10 },

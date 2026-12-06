@@ -85,7 +85,8 @@ export function useActiveAgents(
     // ADR 0763 — a lineup saved (or derived) before the agent-id rename carries
     // legacy ids; read it in canonical form so every comparison below agrees.
     const persisted = (session.activeAgents?.lineup ?? []).map((r) => ({ ...r, agentId: canonicalAgentId(r.agentId) }));
-    return [DEFAULT_ASSISTANT_ROW, ...persisted];
+    // Spread so the row's persona is read now (brand/locale), not cached in the getter's object.
+    return [{ ...DEFAULT_ASSISTANT_ROW }, ...persisted];
   }, [session.activeAgents?.lineup]);
 
   const currentAgentId = canonicalAgentId(session.activeAgents?.currentAgentId ?? DEFAULT_ASSISTANT_ID);

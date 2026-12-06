@@ -15,7 +15,14 @@
  *      ⇒ RE-STAMP `removal_at` to the extended deadline and skip — overrides
  *      added AFTER a run completed are honored, the write-time stamp is only
  *      the default;
- *   5. otherwise ⇒ `deleteRun` (the ONE cascade: run + events + interrupts +
+ *   5. ADR 1172 correction (grade-workflows) — the candidate is the SOURCE of
+ *      a NON-TERMINAL run (`parent_run_id`: a replay/branch fork or a sub-run
+ *      still pending/running/waiting) ⇒ skip + push `removal_at` forward a day.
+ *      A resumed replay fork re-reads the source's events and resolved
+ *      interrupts; with the source gone its inherited side effects fire for
+ *      real. One indexed query per batch (`listRunIdsWithLiveDependents`); if
+ *      that read fails the whole batch is kept (fail closed);
+ *   6. otherwise ⇒ `deleteRun` (the ONE cascade: run + events + interrupts +
  *      invocation-log).
  *
  * Multi-instance: deliberately LEASE-FREE — deletes are idempotent
@@ -86,6 +93,8 @@ export interface SweepCounters {
   skippedHold: number;
   restampedOverride: number;
   clearedNonTerminal: number;
+  /** ADR 1172 correction — kept because a non-terminal run forks from it. */
+  skippedLiveFork: number;
   exported: number;
   exportFailed: number;
 }
@@ -116,9 +125,19 @@ function exportEnabled(): boolean {
 }
 
 export async function __runRetentionSweepOnce(storage: Storage, now: Date = new Date()): Promise<SweepCounters> {
-  const c: SweepCounters = { scanned: 0, swept: 0, skippedPinned: 0, skippedHold: 0, restampedOverride: 0, clearedNonTerminal: 0, exported: 0, exportFailed: 0 };
+  const c: SweepCounters = { scanned: 0, swept: 0, skippedPinned: 0, skippedHold: 0, restampedOverride: 0, clearedNonTerminal: 0, skippedLiveFork: 0, exported: 0, exportFailed: 0 };
   if (!inSweepWindow(now)) return c;
   const candidates = await storage.listRunsPastRemoval(now.toISOString(), batchSize());
+  // ADR 1172 correction (grade-workflows) — a live fork's source outlives it.
+  // One read per batch; a failed read keeps the batch (fail closed — a retained
+  // row is recoverable, a deleted replay source is not).
+  let liveSources: ReadonlySet<string>;
+  try {
+    liveSources = await storage.listRunIdsWithLiveDependents(candidates.map((r) => r.runId));
+  } catch (err) {
+    log.error('retention_live_fork_read_failed', { error: err instanceof Error ? err.message : String(err) });
+    return c;
+  }
   for (const run of candidates) {
     c.scanned += 1;
     if (!TERMINAL.has(run.status)) {
@@ -134,6 +153,13 @@ export async function __runRetentionSweepOnce(storage: Storage, now: Date = new 
     }
     if (await getRetentionHold(run.tenantId)) {
       c.skippedHold += 1;
+      continue;
+    }
+    if (liveSources.has(run.runId)) {
+      // Push the deadline a day out rather than leave it: a source kept for a
+      // long-waiting fork must not hold the head of the removal_at feed.
+      await storage.updateRun(run.runId, { removalAt: new Date(now.getTime() + DAY_MS).toISOString() });
+      c.skippedLiveFork += 1;
       continue;
     }
     const def = await getRegisteredWorkflowAsync(run.workflowId);

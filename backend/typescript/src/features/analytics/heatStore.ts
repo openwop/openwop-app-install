@@ -20,6 +20,7 @@
 
 import { createHash } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { registerKvAgeOut } from '../../host/kvAgeOut.js';
 import { createLogger } from '../../observability/logger.js';
 
@@ -83,10 +84,19 @@ const pageId = (p: Pick<HeatPage, 'tenantId' | 'orgId' | 'pageKey'>): string => 
 // teardown-reachability-coverage). The kv age-out deletes through the collection,
 // so the index markers go with the rows (`acceptIndexed`).
 const rows = new DurableCollection<HeatRow>('analytics:heat', rowId, undefined, (r) => r.tenantId);
+declareCollection('analytics:heat', { // ADR 1169 P2
+  owner: 'analytics', description: 'A daily heatmap aggregate for one page, device and experiment arm: views, grid click counts, scroll depth buckets, section attention and bot count, with no visitor field', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 396 },
+});
 const pages = new DurableCollection<HeatPage>('analytics:heat-page', pageId, undefined, (p) => p.tenantId);
+declareCollection('analytics:heat-page', { // ADR 1169 P2
+  owner: 'analytics', description: 'A legacy per-page heatmap index row of an org: page key with first and last seen times', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 396 },
+});
 // Legacy rows are adopted on the first catalog CAS, then retained until their
 // existing age-out. Over-cap legacy indexes remain readable without truncation.
 const catalogs = new DurableCollection<HeatPageCatalog>('analytics:heat-catalog', catalogId, undefined, (p) => p.tenantId);
+declareCollection('analytics:heat-catalog', { // ADR 1169 P2
+  owner: 'analytics', description: 'The heatmap page catalog of an org: the list of tracked page keys that enforces the page cap', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 396 },
+});
 
 registerKvAgeOut({ id: 'analytics:heat', prefix: 'hostext:analytics:heat:', ttlDays: HEAT_RETENTION_DAYS, timestampField: 'dayStart', acceptIndexed: true });
 registerKvAgeOut({ id: 'analytics:heat-page', prefix: 'hostext:analytics:heat-page:', ttlDays: HEAT_RETENTION_DAYS, timestampField: 'lastSeen', acceptIndexed: true });

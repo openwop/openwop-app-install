@@ -17,8 +17,12 @@ import { getRetentionHold, RetentionHoldError } from '../../host/retentionHold.j
 import {
   mergeConsentCategories, getConsent, listConsent, getPolicy, setPolicy, deleteSubject, readmitSubject, getErasureStatus, visitorDefaultRegime,
   type DefaultMode,
-  offeredVisitorChoices,
+  offeredVisitorChoices, hashSubjectKey,
 } from './consentService.js';
+import { exportSubject } from '../../host/subjectExport.js';
+import { completeDsarRequest, listDsarRequests, openDsarRequest, type DsarKind } from '../../host/dsarRequestLog.js';
+import { recordGovernanceDecision } from '../../host/governanceDecisionLog.js';
+import { callerSubject } from '../../host/requestSubject.js';
 import { mintPublicSubjectToken, verifyPublicSubjectToken } from './publicSubjectToken.js';
 import { requireCategories } from './surface.js';
 import { visitorRegionOf } from './visitorRegion.js';
@@ -321,6 +325,61 @@ export function registerConsentRoutes(deps: RouteDeps): void {
     } catch (err) { next(err); }
   });
 
+  // ADR 1170 — the ACCESS half of the DSAR console (GDPR Art. 15): everything the
+  // registered subject exporters hold about this key in this tenant, as one JSON
+  // download. Same lane and authority as the erase door beside it (look up,
+  // export, then erase), and like erasure it does not cross the tenant axis.
+  // Every export is recorded as a governance `access` decision.
+  // ADR 1178 — the data-subject request log: list (with urgency) and log a
+  // request that arrived outside the app (email, post). Same lane and authority
+  // as the export and erase doors; the answering export or erasure completes it.
+  app.get(`${ORG}/dsar-requests`, async (req, res, next) => {
+    try {
+      const { tenantId } = await dsarAuthz(req, 'workspace:read');
+      await requireRegimeAdmin(req, tenantId);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ requests: await listDsarRequests(tenantId) });
+    } catch (err) { next(err); }
+  });
+
+  app.post(`${ORG}/dsar-requests`, async (req, res, next) => {
+    try {
+      const { tenantId } = await dsarAuthz(req, 'workspace:write');
+      await requireRegimeAdmin(req, tenantId);
+      const body = (req.body ?? {}) as { kind?: unknown; subjectKey?: unknown; receivedAt?: unknown };
+      const kind = body.kind === 'access' || body.kind === 'erasure' ? (body.kind as DsarKind) : null;
+      const subjectKey = typeof body.subjectKey === 'string' && body.subjectKey.trim() ? body.subjectKey.trim() : null;
+      const receivedAt = body.receivedAt === undefined ? undefined : typeof body.receivedAt === 'string' && Number.isFinite(Date.parse(body.receivedAt)) ? body.receivedAt : null;
+      if (!kind || !subjectKey || receivedAt === null) {
+        throw new OpenwopError('validation_error', 'Send { kind: "access" | "erasure", subjectKey, receivedAt? (ISO date) }.', 400, {});
+      }
+      if (receivedAt !== undefined && Date.parse(receivedAt) > Date.now() + 60_000) {
+        throw new OpenwopError('validation_error', 'receivedAt cannot be in the future.', 400, {});
+      }
+      const row = await openDsarRequest({ tenantId, kind, subjectKey, channel: 'email', ...(receivedAt ? { receivedAt } : {}) });
+      res.status(201).json({ request: row });
+    } catch (err) { next(err); }
+  });
+
+  app.get(`${ORG}/subjects/:subjectKey/export`, async (req, res, next) => {
+    try {
+      const { tenantId } = await dsarAuthz(req, 'workspace:read');
+      await requireRegimeAdmin(req, tenantId);
+      const subjectKey = req.params.subjectKey;
+      const result = await exportSubject(tenantId, subjectKey);
+      void recordGovernanceDecision({
+        tenantId, kind: 'access', outcome: 'allow', reason: 'subject_export_admin',
+        subject: hashSubjectKey(tenantId, subjectKey),
+        ...(callerSubject(req) ? { principalId: callerSubject(req) } : {}),
+        detail: { rowCount: result.rowCount, failed: result.failed, failedExporters: result.failedExporters, total: result.total },
+      });
+      await completeDsarRequest({ tenantId, kind: 'access', subjectKey, channel: 'admin', ok: result.failed === 0, rows: result.rowCount, failed: result.failed });
+      res.setHeader('Content-Disposition', `attachment; filename="subject-export-${hashSubjectKey(tenantId, subjectKey)}.json"`);
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(200).json({ ok: result.failed === 0, ...result });
+    } catch (err) { next(err); }
+  });
+
   app.delete(`${ORG}/subjects/:subjectKey`, async (req, res, next) => {
     try {
       // ADR 0657 D6 — the SCOPE the users erase door also requires (`host:members:manage`;
@@ -356,6 +415,8 @@ export function registerConsentRoutes(deps: RouteDeps): void {
       // indistinguishable from a clean one. The HTTP status stays 200: the
       // request was accepted and is idempotently retryable, and a partial
       // erasure is a reportable outcome, not a transport error.
+      // ADR 1178 — the erasure answers (or records) a data-subject request.
+      await completeDsarRequest({ tenantId, kind: 'erasure', subjectKey: req.params.subjectKey, channel: 'admin', ok: result.erasure.failed === 0, rows: result.erasure.rowsTouched, failed: result.erasure.failed });
       res.status(200).json({ ok: result.erasure.failed === 0, ...result });
     } catch (err) { next(err); }
   });

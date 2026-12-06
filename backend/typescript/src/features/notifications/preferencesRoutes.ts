@@ -23,10 +23,14 @@ import { localClock } from '../../host/localClock.js';
 import type { Express } from 'express';
 import type { NotificationPriority } from '../../types.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { resolveCallerUser } from '../users/usersGuards.js';
 import { getUser } from '../users/usersService.js';
 import { setDevicePushSuppressionResolver, setNotificationMuteResolver } from '../../host/notificationPolicy.js';
+import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
+import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 
 /** Well-known types the prefs UI surfaces; unknown emitted types fall back to
  *  defaults (not muted, desktop on). The canonical source is the
@@ -99,6 +103,9 @@ const prefs = new DurableCollection<NotificationPreferences>(
   // two tenants' same-named users from colliding (CTI-1).
   (p) => `${p.tenantId}:${p.userId}`,
 );
+declareCollection('notifications:prefs', { // ADR 1169 P2
+  owner: 'notifications', description: 'The notification preferences of one user: global mute, per-type settings, quiet hours with time zone and muted conversations', tenantKey: 'id-prefix', pii: ['userId', 'quietHours.timezone', 'mutedConversations'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per user, overwritten on save and deleted on subject erasure' },
+});
 
 /** The seeded defaults, returned when a user has never saved prefs. Matches the
  *  frontend `defaultPreferences()` so a first GET is identical to the FE default. */
@@ -349,3 +356,30 @@ function hhmm(value: unknown, field: string): string {
   }
   return value;
 }
+
+// ── CAT-11 (ADR 1169/1170) — subject erasure and access export ──────────────
+// The row IS the person's own preferences (mutes, quiet hours and their time
+// zone, muted conversations), with no other reader, so erasure DELETES it for
+// every spelling of the key. Point deletes, no scan; idempotent.
+export async function eraseNotificationPreferencesSubject(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
+  if (!tenantId || !subjectKey) return { rowsTouched: 0 };
+  let touched = 0;
+  for (const form of subjectKeyForms(subjectKey).forms) {
+    if (await prefs.delete(`${tenantId}:${form}`)) touched += 1;
+  }
+  return { rowsTouched: touched };
+}
+registerSubjectEraser(eraseNotificationPreferencesSubject);
+
+/** ADR 1170 — the mirror of `eraseNotificationPreferencesSubject`: the person's
+ *  stored notification preferences, read the same way. Read only. */
+export async function exportNotificationPreferencesSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const out: NotificationPreferences[] = [];
+  for (const form of subjectKeyForms(subjectKey).forms) {
+    const row = await prefs.get(`${tenantId}:${form}`);
+    if (row && row.tenantId === tenantId && row.userId === form) out.push(row);
+  }
+  return out.length ? { notificationPreferences: out } : {};
+}
+registerSubjectExporter(exportNotificationPreferencesSubject, { mirrors: ['eraseNotificationPreferencesSubject'] });

@@ -11,6 +11,7 @@
  */
 import { createHash } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { cleanString } from '../../host/boundedStrings.js';
 
@@ -38,6 +39,9 @@ export interface BrandFont {
 }
 
 const fonts = new DurableCollection<BrandFont>('brand:font', (f) => `${f.tenantId}:${f.brandId}:${f.role}`);
+declareCollection('brand:font', { // ADR 1169 P2
+  owner: 'brand', description: 'A custom TTF/OTF face uploaded for one brand role (sans or serif): its family name, bytes, hash and the redistribution-license attestation', tenantKey: 'id-prefix', pii: ['attestedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept while the brand uses the font; deleted with the font or the brand' }, references: [{ field: 'brandId', target: 'brand:brand', onDelete: 'cascade' }],
+});
 
 const key = (tenantId: string, brandId: string, role: BrandFontRole): string => `${tenantId}:${brandId}:${role}`;
 
@@ -175,4 +179,13 @@ export async function eraseBrandFontSubject(tenantId: string, forms: ReadonlySet
     touched += 1;
   }
   return touched;
+}
+
+/** ADR 1170 P2 — the read twin of `eraseBrandFontSubject`: the tenant's fonts the
+ *  subject attested, over the same prefix and match. Metadata only, never the
+ *  font bytes. Read only. */
+export async function listBrandFontAttestationsForSubjectExport(tenantId: string, forms: ReadonlySet<string>): Promise<Array<{ brandId: string; role: BrandFontRole; family: string; attestedBy: string; createdAt: string }>> {
+  return (await fonts.listByPrefix(`${tenantId}:`))
+    .filter((row) => row.tenantId === tenantId && forms.has(row.attestedBy))
+    .map((row) => ({ brandId: row.brandId, role: row.role, family: row.family, attestedBy: row.attestedBy, createdAt: row.createdAt }));
 }

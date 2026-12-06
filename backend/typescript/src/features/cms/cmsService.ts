@@ -10,6 +10,7 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { DurableCollection, hostExtStorage } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { registerTenantIndexAdoption } from '../../host/tenantIndexAdoption.js';
 import { OpenwopError } from '../../types.js';
 import { isValidUploadDate } from '../../host/videoUploadDate.js';
@@ -42,6 +43,7 @@ import { fireCmsPageLifecycle, type CmsContentCollection } from '../../host/cmsP
 import { publicAssetGrantsActive, schedulePublicAssetResync } from '../../host/assetGrants.js';
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 import type { SubjectEraseReport } from '../../host/subjectErasure.js';
+import type { SubjectExportSections } from '../../host/subjectExport.js';
 import { eraseContentLanguageSettingsSubject } from '../../host/contentLocales.js';
 import { createLogger } from '../../observability/logger.js';
 import { isFragmentHref, isInternalHref } from '../../host/internalHref.js';
@@ -561,6 +563,9 @@ export interface Page {
  * one release (the migration's rollback window) — nothing reads it here.
  */
 const legacyPages = new DurableCollection<Page>('cms:page', (p) => p.pageId);
+declareCollection('cms:page', { // ADR 1169 P2
+  owner: 'cms', description: 'A legacy CMS page row from before pages moved to the content kernel: title, slug, sections, status, schedule, author and editors', tenantKey: 'field', pii: ['authorId', 'createdBy', 'updatedBy'], erasure: 'tenant-only', retention: { kind: 'permanent', reason: 'read-dark rollback copy of the kernel migration; nothing writes or deletes it and the CMS eraser reaches only the kernel pages' },
+});
 export const CMS_PAGE_TYPE = 'cms.page';
 
 // Kernel field keys are seam-normalized (lowercase + underscores) — the
@@ -724,12 +729,18 @@ function markerKey(tenantId: string, pageId: string): string {
   return `${encodeURIComponent(tenantId)}/${encodeURIComponent(pageId)}`;
 }
 const scheduledMarkers = new DurableCollection<ScheduledMarker>('cms:scheduled', (m) => markerKey(m.tenantId, m.pageId));
+declareCollection('cms:scheduled', { // ADR 1169 P2
+  owner: 'cms', description: 'A scheduled-publish marker for one page: tenant, org and due time', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'dropped when the schedule fires or is cleared, and by the sweep when its page is gone' },
+});
 /** ADR 0204 C2b — a SEPARATE marker lane for scheduled unpublish. The publish
  *  markers are keyed by pageId alone, so the embargo pair (publish 09:00 +
  *  unpublish 17:00 on ONE page) would collide in one collection — two lanes,
  *  same shape, same self-heal discipline. No subject data (pageId/tenant/org/
  *  at only), same DSAR class as `cms:scheduled`. */
 const scheduledUnpublishMarkers = new DurableCollection<ScheduledMarker>('cms:scheduled-unpublish', (m) => markerKey(m.tenantId, m.pageId));
+declareCollection('cms:scheduled-unpublish', { // ADR 1169 P2
+  owner: 'cms', description: 'A scheduled-unpublish marker for one page: tenant, org and due time', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'dropped when the schedule fires or is cleared, and by the sweep when its page is gone' },
+});
 
 /** Remove a page's marker — the tenant-qualified key, and a pre-ADR-0836 row
  *  stored under the bare `pageId`, but ONLY after reading it back and confirming
@@ -2876,6 +2887,9 @@ const isVersionMeta = (m: Record<string, unknown>): m is Record<string, unknown>
   typeof m.versionId === 'string' && typeof m.tenantId === 'string' && typeof m.orgId === 'string' && typeof m.pageId === 'string'
   && typeof m.version === 'number' && typeof m.publishedAt === 'string' && typeof m.baseline === 'boolean';
 const versions = new DurableCollection<PageVersion>('cms:pageversion', (v) => v.versionId, undefined, (v) => v.tenantId, versionMeta);
+declareCollection('cms:pageversion', { // ADR 1169 P2
+  owner: 'cms', description: 'One published snapshot of a CMS page: title, slug, sections, origin, publisher and time', tenantKey: 'indexed', pii: ['publishedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the newest 50 non-baseline versions per page are kept; every version of a deleted page is deleted' }, references: [{ field: 'pageId', target: 'entity:record', onDelete: 'cascade' }],
+});
 // ADR 0866 — the index gains `tenantOf` in a deploy, so reads stay on the full scan
 // until the hourly reconcile has verified it.
 registerTenantIndexAdoption('cms:pageversion', versions);
@@ -2926,6 +2940,9 @@ async function tenantVersions(tenantId: string): Promise<PageVersion[]> {
   return (await versions.list()).filter((v) => v.tenantId === tenantId);
 }
 const redirects = new DurableCollection<Redirect>('cms:redirect', (r) => r.redirectId);
+declareCollection('cms:redirect', { // ADR 1169 P2
+  owner: 'cms', description: 'A slug redirect of an org from an old page slug to the current one', tenantKey: 'field', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept until a slug change or the page delete removes it' },
+});
 const MAX_VERSIONS = 50;
 let versionSeq = 0;
 
@@ -3514,6 +3531,9 @@ export interface CmsLocaleGrant {
 }
 
 const localeGrants = new DurableCollection<CmsLocaleGrant>('cms:localegrant', (g) => g.grantId);
+declareCollection('cms:localegrant', { // ADR 1169 P2
+  owner: 'cms', description: 'A translator grant naming the locales one member may edit in an org, and who last set it', tenantKey: 'id-prefix', pii: ['subject', 'updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the grant is cleared; deleted when the member is erased' },
+});
 
 export async function listLocaleGrants(tenantId: string, orgId: string): Promise<CmsLocaleGrant[]> {
   return (await localeGrants.list()).filter((g) => g.tenantId === tenantId && g.orgId === orgId);
@@ -3624,6 +3644,9 @@ export interface SharedSection {
 }
 
 const sharedSections = new DurableCollection<SharedSection>('cms:sharedsection', (s) => s.sharedSectionId);
+declareCollection('cms:sharedsection', { // ADR 1169 P2
+  owner: 'cms', description: 'A reusable CMS section of an org: name, type, data, localizations, version and the creating and last editing users', tenantKey: 'field', pii: ['createdBy', 'updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the shared section' },
+});
 const MAX_SHARED_SECTIONS = 100;
 
 export async function listSharedSections(tenantId: string, orgId: string): Promise<SharedSection[]> {
@@ -4320,4 +4343,56 @@ export async function eraseCmsSubject(tenantId: string, subjectKey: string): Pro
   touched += await erasePageExperimentSubject(tenantId, forms, ERASED_SUBJECT);
   log.info('cms_subject_erased', { tenantId, rows: touched });
   return { rowsTouched: touched };
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseCmsSubject`, matched the SAME
+ * way (`subjectKeyForms`, the tenant's pages, versions, grants and shared
+ * sections). Pages and shared sections are the org's published site, so what
+ * comes back is the person's ATTRIBUTION on them, not the content:
+ *  - `cmsPagesAttributed`: pages the person is byline author of, created or last
+ *    updated: id, title, slug, status, kind and times, plus which of the three
+ *    roles are theirs; the other roles' ids become `other-participant`;
+ *  - `cmsVersionsPublished`: page versions the person published (id, page,
+ *    version, time), without the snapshot;
+ *  - `cmsSharedSections`: shared sections they created or last updated (id,
+ *    name, type, times), without the section data;
+ *  - `cmsLocaleGrants`: their own translator grants (org, locales); a grant
+ *    someone else set has `updatedBy` masked. Grants the person SET for someone
+ *    else are left out: that row describes the other member.
+ * Left out: page sections and localizations, the content-language settings and
+ * page-experiment attribution (org configuration the eraser re-attributes).
+ * Read only.
+ */
+export async function exportCmsSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const hit = (v: unknown): boolean => typeof v === 'string' && forms.has(v);
+  const mask = (v: string | undefined): string | undefined => (v === undefined || hit(v) ? v : 'other-participant');
+  const pageRows: unknown[] = [];
+  for (const p of await pages.listForTenant(tenantId)) {
+    if (p.tenantId !== tenantId) continue;
+    if (!hit(p.authorId) && !hit(p.createdBy) && !hit(p.updatedBy)) continue;
+    pageRows.push({
+      pageId: p.pageId, orgId: p.orgId, title: p.title, slug: p.slug, status: p.status, kind: p.kind ?? 'page',
+      createdAt: p.createdAt, updatedAt: p.updatedAt,
+      ...(p.authorId !== undefined ? { authorId: mask(p.authorId) } : {}),
+      createdBy: mask(p.createdBy), updatedBy: mask(p.updatedBy),
+    });
+  }
+  const versionRows = (await tenantVersions(tenantId))
+    .filter((v) => v.tenantId === tenantId && hit(v.publishedBy))
+    .map((v) => ({ versionId: v.versionId, pageId: v.pageId, orgId: v.orgId, version: v.version, publishedBy: v.publishedBy, publishedAt: v.publishedAt }));
+  const sectionRows = (await sharedSections.list())
+    .filter((s) => s.tenantId === tenantId && (hit(s.createdBy) || hit(s.updatedBy)))
+    .map((s) => ({ sharedSectionId: s.sharedSectionId, orgId: s.orgId, name: s.name, type: s.type, createdBy: mask(s.createdBy), updatedBy: mask(s.updatedBy), createdAt: s.createdAt, updatedAt: s.updatedAt }));
+  const grantRows = (await localeGrants.list())
+    .filter((g) => g.tenantId === tenantId && hit(g.subject))
+    .map((g) => ({ orgId: g.orgId, subject: g.subject, locales: g.locales, updatedBy: mask(g.updatedBy), updatedAt: g.updatedAt }));
+  return {
+    ...(pageRows.length ? { cmsPagesAttributed: pageRows } : {}),
+    ...(versionRows.length ? { cmsVersionsPublished: versionRows } : {}),
+    ...(sectionRows.length ? { cmsSharedSections: sectionRows } : {}),
+    ...(grantRows.length ? { cmsLocaleGrants: grantRows } : {}),
+  };
 }

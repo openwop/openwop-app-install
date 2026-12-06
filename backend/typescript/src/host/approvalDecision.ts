@@ -194,7 +194,16 @@ export interface ApprovalDecisionResult {
   challengeVersion?: number;
   approval?: PendingApproval;
   /** Quorum progress, present when the approval carries a multi-approver policy. */
-  policy?: { requiredApprovals: number; approvals: number; rejections: number };
+  policy?: QuorumProgress;
+}
+
+/** Quorum progress after a vote. `parties` (ADR 0924 P2b, review L2): a per-party
+ *  gate's approvals by party, against each party's minimum. */
+export interface QuorumProgress {
+  requiredApprovals: number;
+  approvals: number;
+  rejections: number;
+  parties?: Array<{ party: 'agency' | 'client'; min: number; approvals: number }>;
 }
 
 /**
@@ -214,7 +223,7 @@ async function evaluateQuorum(
   approval: PendingApproval,
   outcome: 'approved' | 'rejected',
   lane: VoteLane,
-): Promise<{ decision: 'finalize' } | { decision: 'pending'; progress: { requiredApprovals: number; approvals: number; rejections: number } }> {
+): Promise<{ decision: 'finalize' } | { decision: 'pending'; progress: QuorumProgress }> {
   const required = approval.policy && approval.policy.requiredApprovals > 1 ? approval.policy.requiredApprovals : 0;
   if (required === 0) return { decision: 'finalize' }; // not a quorum approval — unchanged
 
@@ -277,7 +286,7 @@ async function evaluateQuorum(
   return recordAndTally(deps, ctx, approval, outcome, lane, identity, required);
 }
 
-type QuorumStep = { decision: 'finalize' } | { decision: 'pending'; progress: { requiredApprovals: number; approvals: number; rejections: number } };
+type QuorumStep = { decision: 'finalize' } | { decision: 'pending'; progress: QuorumProgress };
 
 /** Record one vote (dedup per consumed identity), tally, and decide. Shared by
  *  both lanes so the client vote lands in the SAME ledger and the SAME threshold
@@ -335,7 +344,10 @@ async function recordAndTally(
       verdict = evaluateQuorumTally(tally, policy);
     }
   }
-  const progress = { requiredApprovals: required, approvals: tally.accepts.length, rejections: tally.rejects.length };
+  const progress: QuorumProgress = {
+    requiredApprovals: required, approvals: tally.accepts.length, rejections: tally.rejects.length,
+    ...(perParty ? { parties: perParty.map((p) => ({ party: p.party, min: p.min, approvals: tally.acceptsByParty?.[p.party]?.length ?? 0 })) } : {}),
+  };
   if ((outcome === 'approved' && verdict === 'accept') || (outcome === 'rejected' && verdict === 'reject')) {
     return { decision: 'finalize' };
   }

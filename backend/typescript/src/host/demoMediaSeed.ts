@@ -100,7 +100,7 @@ export async function seedDemoMedia(tenantId: string): Promise<{ created: number
     const { contentBase64, contentType } = renderMediaPng(asset.spec);
     const bytes = Buffer.byteLength(contentBase64, 'base64');
     await assertOrgCapacity(tenantId, orgId, bytes);
-    const stored = await mediaStorage.put(tenantId, { contentBase64, contentType });
+    const stored = await mediaStorage.put(tenantId, { contentBase64, contentType, owner: { orgId } }); // ADR 1211 D4 — the library row's org
     await createAsset({
       tenantId, orgId,
       collectionId: colIdByName.get(asset.collection),

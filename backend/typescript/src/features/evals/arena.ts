@@ -15,8 +15,10 @@
  *
  * @see docs/adr/0986-evals-attributed-leaderboard-and-bound-arena.md
  */
+import { declarePiiFields } from '../../host/dataClassification.js';
 import { createHash } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import type { Storage } from '../../storage/storage.js';
 import { CONVERSATION_WORKFLOW_ID, type ConversationTurn } from '../../host/conversation.js';
@@ -25,6 +27,7 @@ import { isNoContribution } from '../../host/exchange/contentParts.js';
 import { getTurnAttribution, type ServedModel } from '../../host/turnAttribution.js';
 import { conversationMessageId } from '../../host/conversationMessageId.js';
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
+import type { SubjectExportSections } from '../../host/subjectExport.js';
 import { bradleyTerry, type PairOutcome } from './bradleyTerry.js';
 
 export type ArenaWinner = 'A' | 'B' | 'tie';
@@ -49,6 +52,9 @@ export interface ArenaMatch {
 }
 
 const matches = new DurableCollection<ArenaMatch>('evals:arena-match', (m) => m.matchId, undefined, (m) => m.tenantId);
+declareCollection('evals:arena-match', { // ADR 1169 P2
+  owner: 'evals', description: 'One arena verdict between two runs that answered the same prompts: the attributed models and providers, the two run ids, the winner and the rating user', tenantKey: 'indexed', pii: ['raterSubject'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the verdict ledger the standings are fitted over; no age-out is registered' }, references: [{ field: 'runIdA', target: 'run', onDelete: 'keep' }, { field: 'runIdB', target: 'run', onDelete: 'keep' }],
+});
 
 /** EVC-2 — one rater's verdicts involving any single model are capped (either
  *  side, any opponent), so rotating the opponent cannot evade it. Each verdict
@@ -263,4 +269,29 @@ export async function eraseArenaRaterSubject(tenantId: string, subjectKey: strin
   for (const m of await matches.listForTenantIndexed(tenantId)) {
     if (forms.has(m.raterSubject)) await matches.put({ ...m, raterSubject: 'erased' });
   }
+}
+
+// Census wave G — the rater; eraseArenaRaterSubject tombstones it.
+declarePiiFields('evals:arena-match', ['raterSubject'], { maskGloballyByFieldName: false });
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseArenaRaterSubject`, matched the
+ * SAME way (this tenant's verdicts, `subjectKeyForms` on `raterSubject`):
+ *  - `arenaVerdicts`: each verdict the person cast: the two attributed models and
+ *    providers, the two run ids, the winner and when. The rater is the only
+ *    personal field (the eraser tombstones it); a model is not a person.
+ * Read only. Registered beside the eraser in the evals feature.
+ */
+export async function exportArenaRaterSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const forms = subjectKeyForms(subjectKey).forms;
+  const out = (await matches.listForTenantIndexed(tenantId))
+    .filter((m) => m.tenantId === tenantId && forms.has(m.raterSubject))
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.matchId.localeCompare(b.matchId))
+    .map((m) => ({
+      matchId: m.matchId, modelA: m.modelA, modelB: m.modelB,
+      ...(m.providerA ? { providerA: m.providerA } : {}), ...(m.providerB ? { providerB: m.providerB } : {}),
+      ...(m.runIdA ? { runIdA: m.runIdA } : {}), ...(m.runIdB ? { runIdB: m.runIdB } : {}),
+      winner: m.winner, raterSubject: m.raterSubject, createdAt: m.createdAt,
+    }));
+  return out.length ? { arenaVerdicts: out } : {};
 }

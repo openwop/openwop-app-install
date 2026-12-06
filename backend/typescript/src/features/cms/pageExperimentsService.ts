@@ -21,6 +21,8 @@
 import { schedulePublicAssetResync } from '../../host/assetGrants.js';
 import { randomUUID } from 'node:crypto';
 import { DurableCollection, hostExtStorage } from '../../host/hostExtPersistence.js';
+import { onOrgDeleted } from '../../host/accessControlService.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { cleanString } from '../../host/boundedStrings.js';
 import { assignArm } from '../../host/experiments/assign.js';
@@ -100,6 +102,9 @@ export interface PageExperiment {
  * engine, so it still finds every experiment.
  */
 const legacyMirror = new DurableCollection<PageExperiment>('cms:pageexperiment', (e) => e.experimentId);
+declareCollection('cms:pageexperiment', { // ADR 1169 P2
+  owner: 'cms', description: 'A legacy CMS page experiment from before the experiment engine: page, variants, status, salt and the creating user', tenantKey: 'field', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'a contracted rollback mirror nothing writes; every boot imports its rows into the experiment engine and deletes them' },
+});
 
 /** The engine surface kind for a CMS page experiment. */
 export const CMS_PAGE_SURFACE = 'cms.page';
@@ -148,6 +153,9 @@ export function fromEngineExperiment(e: Experiment): PageExperiment | null {
 const migrations = new DurableCollection<{ key: string; tenantId: string; at: string }>(
   'experiments:legacy-migration', (m) => m.key, undefined, (m) => m.tenantId,
 );
+declareCollection('experiments:legacy-migration', { // ADR 1169 P2
+  owner: 'cms', description: 'The marker that one org\'s legacy page experiments were migrated into the experiment engine', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'a once-per-org migration marker, deleted with its org' },
+});
 
 /**
  * Migrate an org's legacy rows into the engine, once. The legacy collection has
@@ -162,6 +170,20 @@ async function ensureOrgMigrated(tenantId: string, orgId: string): Promise<void>
     if (row.tenantId === tenantId && row.orgId === orgId) await insertExperimentRowIfAbsent(toEngineExperiment(row));
   }
   await migrations.put({ key: markerKey, tenantId, at: nowIso() });
+}
+
+/** RI-13 (ADR 1161) — the marker carries no `orgId` (the org is only in its key),
+ *  so `deleteOrg`'s guard never saw it; it goes with the org by hook. */
+export async function deleteLegacyMigrationMarkerForOrg(tenantId: string, orgId: string): Promise<number> {
+  return (await migrations.delete(`${tenantId}::${orgId}::${CMS_PAGE_SURFACE}`)) ? 1 : 0;
+}
+
+/** RI-13 (ADR 1161) — register the org-delete hook for the marker. ADR 1191
+ *  review M4: the org is in the row KEY, so the store is covered by key, not by
+ *  a catalog reference. Called by the feature's `registerRoutes`; exported so a
+ *  test can register the real hook. */
+export function registerLegacyMigrationOrgDeletedHook(): void {
+  onOrgDeleted('cms.experiments-legacy-migration', (d) => deleteLegacyMigrationMarkerForOrg(d.tenantId, d.orgId), { collections: ['experiments:legacy-migration'], keyedByOrg: true });
 }
 
 /** Write through the engine (authoritative), then mirror for rollback. */

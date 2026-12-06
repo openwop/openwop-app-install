@@ -194,7 +194,7 @@ describe('SHA-256 dedup (P2)', () => {
     expect(hit.deduplicated).toBe(true);
 
     // Fresh bytes (scratch token, no library row) → created WITH a contentHash…
-    const scratch = await mediaStorage.put(created.body.tenantId, { contentBase64: PNG_B, contentType: 'image/png' });
+    const scratch = await mediaStorage.put(created.body.tenantId, { owner: { orgId: created.body.tenantId }, contentBase64: PNG_B, contentType: 'image/png' });
     const fresh = await surface.createAssetFromServeUrl!({ orgId, url: scratch.serveToken, name: 'gen.png' }) as Record<string, unknown>;
     expect(fresh.deduplicated).toBeUndefined();
     const got = await c.get<AssetView>(M(orgId, `/assets/${fresh.assetId}`));

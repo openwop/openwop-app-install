@@ -800,6 +800,36 @@ second implementation of the executor.
 | the single-`input` unwrap + fixture-wins merge (the half the mirror DID have) | same sabotage | **stays green** — the three reds are the drift, not a blanket |
 | the executor is behaviourally unchanged by the extraction | *(regression)* | `dag-execution`, `scheduler`, `executor-durability-adr0326`, `executor-terminal-failure`, `executor-default-safefetch`, `chain-backed-flagships`, `migration-retarget-notify`, `scheduled-agent-chats`, `node-inputs-expansion`, `run-input-interpolation`, `repair-stripped-workflow-inputs`, `reseed-rows-deferred`, `cms-chain-execution`, `workflow-chain-content-execution` — all green |
 
+### Accepted addendum to §Correction 9 (2026-11-08) — preserve the helper; version the consumer
+
+**Accepted direction only; implementation/publication/qualification pending.**
+The extraction and legacy single-`input` unwrap described above remain the
+current shared host behavior. Do not globally remove unwrap, make it depend on
+node schemas, or create a parallel host normalization seam for this repair.
+
+The real scheduler/helper/AI-pack diagnostic now exposes a consumer compatibility
+gap: a named string output to the default target becomes a scalar before
+ChatCompletion, whose old runtime/schema expects an object. The bounded decision
+is the new immutable ChatCompletion-only scalar contract in ADR 0498's accepted
+2026-11-08 addendum. Shared `toMessages`, other nodes, declared-input precedence,
+legacy full-object RAG delivery and old version pins are preserved. Exact scalar
+text, including whitespace, becomes one user turn; empty string retains `[]`.
+
+Builder55's source-output discriminator is complementary: preserving an absent
+source output keeps an original portless full RAG envelope on the passing path.
+It does not repair an explicit named source with an absent target. Do not expand
+that Builder change into a stored-edge rewrite or a target-alias normalization
+change. The existing named `prompt` target remains a valid authoring alternative
+for new definitions, without claiming it repairs historical definitions. ADR 0440
+needs no additional decision for this pack-only work.
+
+Keep the old three-control/one-failure integration receipt and use the same real
+libraries, not copied scheduler/input/message algorithms, for new-version
+qualification. The failed live Google run's saved wire/request cause remains
+unobserved. Public signed AI-pack publication and the single demo pin require
+separate concrete approval after review; no new RFC or global host seam is
+proposed. Historical statements and completed phases in this ADR remain intact.
+
 ### §Correction 10 — two guarantees this ADR CLAIMED that no test covered
 
 Sabotage proves an assertion is load-bearing; it cannot invent the assertion
@@ -924,3 +954,29 @@ unpiped, exit 0); all strategy / planning / priority-matrix suites plus
 **Every sabotage was restored and verified against the committed file**, not
 merely reverted in the working tree: `git status --porcelain` is empty, and each
 sabotaged line was re-read out of `git show HEAD:<path>`.
+
+
+### Descriptor-version admission correction (2026-11-08, accepted)
+
+Further source review found that chain readiness uses literal equality for each
+node descriptor pin (`chainRequirements` / `chainPinRule.pinMismatches`), while
+bare executor lookup uses typeId and runtime module version is the pack version.
+The initial descriptor 1.1.0 proposal therefore does not preserve readiness of
+existing `core.ai.chatCompletion@1.0.0` chains. The earlier typeId-only assessment
+was insufficient; its source-review and unexecuted candidate evidence are retained.
+
+Keep the ChatCompletion descriptor at **1.0.0** within the new immutable **1.6.0**
+pack. This adds support for previously unsupported scalar input while preserving
+all previously valid object, configuration and trust behavior. Do not weaken exact
+pin checks or rewrite saved chains. Consumers that need the extension require pack
+1.6.0; descriptor 1.0.0 alone does not promise scalar support on older/foreign hosts.
+Publishing new versions of every affected chain, with migration for private pins,
+is a separate broader alternative and is not part of this repair.
+
+Qualification must separately demonstrate the negative installed-1.1 versus
+pinned-1.0 readiness control, positive installed-1.0 admission, actual validated
+saved-definition execution, and replay returning the recorded old-pack answer
+without a new dispatch. A bare legacy `nodes[].version` field is not exact pin
+proof. Preserve immutable 1.5.0 bytes and the original ordinary failing integration.
+The source proposal, focused/full checks, signing, publication, app pin rollout
+and deployed acceptance remain distinct; no completion is claimed here.

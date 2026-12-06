@@ -20,9 +20,12 @@
  * @see docs/adr/0070-quorum-review-policies.md
  */
 
+import { createHash } from 'node:crypto';
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { registerSubjectEraser } from './subjectErasure.js';
 import { subjectKeyForms } from './subjectErasureRedaction.js';
+import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 
 export type DecisionOutcome = 'approved' | 'rejected' | 'override_approved';
 
@@ -57,9 +60,10 @@ export interface ReviewDecision {
    *  type only to tolerate LEGACY rows written before this field existed — the
    *  eraser handles those via a ref-match-only full scan (see `eraseReviewDecisionsForSubject`). */
   tenantId?: string;
-  /** ADR 0464 — the FROZEN original `reviewerRef`, set ONLY at erasure time so the
-   *  row's deterministic key can stay stable while the readable `reviewerRef`
-   *  FIELD is anonymized. Absent on every normal write (the key then derives from
+  /** ADR 0464 — the key ref, set ONLY at erasure time so the readable
+   *  `reviewerRef` FIELD can be anonymized without two erased voters colliding on
+   *  one key. Since ADR 1169/1170 CAT-10 it is `erased:<sha256(gate, ref)>` when
+   *  the ref named the erased subject (the row is re-keyed), never the raw id. Absent on every normal write (the key then derives from
    *  `reviewerRef` exactly as before). See `keyOf` + `eraseReviewDecisionsForSubject`. */
   keyRef?: string;
   outcome: DecisionOutcome;
@@ -84,6 +88,9 @@ export interface ReviewDecision {
 // the quorum count — byte-stable while the queryable identity is scrubbed.
 const keyOf = (d: ReviewDecision): string => `${d.gateId}:${d.keyRef ?? d.reviewerRef}`;
 const decisions = new DurableCollection<ReviewDecision>('review:decision', keyOf);
+declareCollection('review:decision', { // ADR 1169 P2
+  owner: 'host', description: 'One reviewer vote on one approval or interrupt gate: the reviewer, the delegate who cast it, outcome, party, reason and when', tenantKey: 'field', pii: ['reviewerRef', 'actedBy', 'reason', 'keyRef'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'approval audit trail; cleared when its gate is reset' }, references: [{ field: 'gateId', target: 'approval', onDelete: 'keep' }, { field: 'gateId', target: 'sql:interrupts', onDelete: 'keep' }],
+});
 
 /** Record (or overwrite) one reviewer's decision for a gate. Overwrite-by-key is
  *  the dedup: a reviewer who votes twice has exactly one row, so they count once. */
@@ -280,9 +287,10 @@ export async function clearDecisions(gateId: string): Promise<void> {
  * and redacts the free-text `reason`, IN PLACE, PRESERVING the tally/quorum shape:
  *   - the key stays frozen (via `keyRef`), so the row still counts as exactly one
  *     vote at its gate and a RESOLVED gate's outcome can never change;
- *   - `reviewerRef`/`actedBy` FIELDS → sentinel (the readable identity is scrubbed;
- *     the id survives only inside the opaque storage key, which the tally never
- *     exposes — the documented structural residual, ADR 0464 §review:decision).
+ *   - `reviewerRef`/`actedBy` FIELDS → sentinel. (CORRECTED ADR 1169/1170 CAT-10:
+ *     this said the id "survives only inside the opaque storage key" — it also
+ *     survived in the `keyRef` field. The key ref is now a digest and the row is
+ *     re-keyed, so the id survives nowhere in the row.)
  *
  * The ledger has no tenant secondary index (rows key on gate + reviewer), so this
  * is a full scan. Rows carrying `tenantId` are tenant-scoped; LEGACY rows without
@@ -302,24 +310,46 @@ export async function eraseReviewDecisionsForSubject(tenantId: string, subjectKe
     if (d.tenantId !== undefined && d.tenantId !== tenantId) continue;
     const hitReviewer = forms.has(d.reviewerRef);
     const hitActedBy = d.actedBy !== undefined && forms.has(d.actedBy);
-    if (!hitReviewer && !hitActedBy) continue;
+    // ADR 1169/1170 CAT-10 — the ref the KEY is built from. Before this, erasure
+    // froze the subject's raw id into `keyRef`, so the id survived in a field
+    // AND in the storage key. Now a key ref naming the subject is replaced by a
+    // digest of (gate, ref) and the row is RE-KEYED: still one distinct vote per
+    // voter at the gate (two erased voters get two digests, never one key), so
+    // the tally and a resolved gate's outcome are unchanged. Rows an older run
+    // already froze (keyRef = raw id) are re-keyed the same way.
+    const keyRefNow = d.keyRef ?? d.reviewerRef;
+    const hitKey = forms.has(keyRefNow);
+    if (!hitReviewer && !hitActedBy && !hitKey) continue;
     const next: ReviewDecision = {
       ...d,
-      // Freeze the ORIGINAL reviewerRef into the key so anonymizing the field
-      // below does not re-key (and thus cannot collide/drop a vote).
-      keyRef: d.keyRef ?? d.reviewerRef,
+      ...(hitKey ? { keyRef: erasedKeyRef(d.gateId, keyRefNow) } : {}),
       ...(hitReviewer ? { reviewerRef: ERASED_REF } : {}),
       ...(hitActedBy ? { actedBy: ERASED_REF } : {}),
       ...(d.reason !== undefined ? { reason: ERASED_REF } : {}),
     };
-    // Idempotency: nothing left to change once fields are already sentinels and
-    // the key is already frozen.
+    // An anonymized reviewerRef must not become the key ref (two erased voters
+    // would collide on `[erased]`): freeze the other principal's ref instead.
+    if (!hitKey && hitReviewer) next.keyRef = keyRefNow;
     if (next.reviewerRef === d.reviewerRef && next.actedBy === d.actedBy
         && next.reason === d.reason && next.keyRef === d.keyRef) continue;
+    if (keyOf(next) !== keyOf(d)) {
+      // Delete first, then write: an interruption between the two loses the
+      // erased voter's vote (a pending gate needs it re-cast), never counts it
+      // twice. The digest is deterministic, so a concurrent erasure of the same
+      // row writes the same key.
+      await decisions.delete(keyOf(d));
+    }
     await decisions.put(next);
     touched += 1;
   }
   return touched;
+}
+
+/** The key ref an erased voter's row is re-keyed to: a SHA-256 of the gate and
+ *  the original ref. Deterministic (so retries and concurrent erasures agree),
+ *  distinct per voter at a gate, and it never stores the id itself. */
+function erasedKeyRef(gateId: string, ref: string): string {
+  return `erased:${createHash('sha256').update(`${gateId}\u0000${ref}`).digest('hex')}`;
 }
 
 /** ADR 0464 — cover this host store on the subject-erasure seam. Called from
@@ -327,6 +357,33 @@ export async function eraseReviewDecisionsForSubject(tenantId: string, subjectKe
  *  invokes the eraser once per linked identity key. */
 export function registerReviewDecisionErasure(): void {
   registerSubjectEraser(async function eraseReviewDecisions(tenantId, subjectKey) { await eraseReviewDecisionsForSubject(tenantId, subjectKey); });
+  registerSubjectExporter(exportReviewDecisionsSubject, { mirrors: ['eraseReviewDecisions'] });
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseReviewDecisions`, matched the
+ * SAME way (the full scan; `reviewerRef` or `actedBy` in `subjectKeyForms`), but
+ * only rows stamped with THIS tenant: a legacy row with no `tenantId` cannot be
+ * attributed to a workspace, so it is not exported from any one (the eraser
+ * scrubs it from every tenant; see the ADR 1170 gap list).
+ *  - `reviewDecisions`: each vote the person cast, or cast for someone, at a
+ *    review gate: gate, outcome, party, reason, when. The principal a delegate
+ *    voted for, or the delegate who voted for the person, is `other-participant`.
+ * Read only.
+ */
+export async function exportReviewDecisionsSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const out = (await decisions.list())
+    .filter((d) => d.tenantId === tenantId && (forms.has(d.reviewerRef) || (d.actedBy !== undefined && forms.has(d.actedBy))))
+    .sort((a, b) => a.decidedAt.localeCompare(b.decidedAt))
+    .map((d) => ({
+      gateId: d.gateId, outcome: d.outcome, ...(d.party !== undefined ? { party: d.party } : {}),
+      reviewerRef: forms.has(d.reviewerRef) ? d.reviewerRef : 'other-participant',
+      ...(d.actedBy !== undefined ? { actedBy: forms.has(d.actedBy) ? d.actedBy : 'other-participant' } : {}),
+      ...(d.reason !== undefined ? { reason: d.reason } : {}), decidedAt: d.decidedAt,
+    }));
+  return out.length ? { reviewDecisions: out } : {};
 }
 /** Test-only: clear the whole ledger. */
 export async function __clearDecisionLedger(): Promise<void> {

@@ -50,6 +50,9 @@ import { getCadenceConfig } from '../src/features/strategy/cadence.js';
 import { listJobs, registerJob, getJob } from '../src/host/schedulingService.js';
 import { listOwned } from '../src/host/workflowOwnership.js';
 import type { NodeContext, WorkflowDefinition } from '../src/executor/types.js';
+import type { Organization } from '../src/host/accessControlService.js';
+import type { Strategy } from '../src/features/strategy/types.js';
+import type { Pipeline } from '../src/features/crm/entities/pipelines.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(__dirname, '..', '..', '..');
@@ -109,7 +112,7 @@ async function ownerOrg(): Promise<{ owner: Client; orgId: string; tenantId: str
   const tenantId = `org:schx-${Date.now()}-${n++}`;
   const owner = client();
   expect((await owner.post('/host/openwop-app/test/login', { email: `schx-${Date.now()}-${n++}@acme.test`, tenantId })).status).toBe(201);
-  const org = await owner.post('/host/openwop-app/orgs', { name: 'Acme' });
+  const org = await owner.post<Organization>('/host/openwop-app/orgs', { name: 'Acme' });
   expect(org.status).toBe(201);
   return { owner, orgId: org.body.orgId, tenantId };
 }
@@ -179,7 +182,7 @@ async function inbox(tenantId: string) {
 
 /** A measured, active strategy with one sourced KR (crm-deal-total) and one unsourced. */
 async function activeMeasuredStrategy(owner: Client, orgId: string): Promise<string> {
-  const s = (await owner.post('/host/openwop-app/strategy', {
+  const s = (await owner.post<Strategy>('/host/openwop-app/strategy', {
     orgId, title: 'Chain plan',
     objectives: [{ title: 'Grow', keyResults: [
       { title: 'Sourced ARR', measure: { kind: 'currency', baseline: 0, target: 100, source: { kind: 'crm-deal-total', orgId } } },
@@ -211,7 +214,7 @@ describe('strategy chains — end-to-end execution (STRAT-A1)', () => {
     const sid = await activeMeasuredStrategy(owner, orgId);
     // Two paid CRM deals ⇒ commerce/crm revenue the sync reads.
     for (const amount of [40, 30]) {
-      const pipe = (await owner.post(`/host/openwop-app/crm/orgs/${orgId}/pipelines`, { name: `P${amount}` })).body;
+      const pipe = (await owner.post<Pipeline>(`/host/openwop-app/crm/orgs/${orgId}/pipelines`, { name: `P${amount}` })).body;
       await owner.post(`/host/openwop-app/crm/orgs/${orgId}/deals`, { title: `D${amount}`, amount, pipelineId: pipe.pipelineId, stageId: pipe.stages?.[0]?.stageId });
     }
 
@@ -422,7 +425,7 @@ describe('ADR 0597 §Correction 2 — a refused cadence PUT persists NOTHING', (
     expect(refused.status, JSON.stringify(refused.body)).toBe(400);
 
     // 1. The config the caller was told was REJECTED must not be readable back.
-    const readBack = await owner.get('/host/openwop-app/strategy/cadence');
+    const readBack = await owner.get<{ config: Awaited<ReturnType<typeof getCadenceConfig>> }>('/host/openwop-app/strategy/cadence');
     expect(readBack.status).toBe(200);
     expect(readBack.body.config, 'a refused PUT persisted the schedule it refused').toBeNull();
     expect(await cadenceOf(tenantId), 'the durable row survived the refusal').toBeNull();

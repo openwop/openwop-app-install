@@ -9,14 +9,19 @@
  * conversation-mode messages are dropped (fail empty).
  */
 import { DurableCollection, hostExtStorage } from '../host/hostExtPersistence.js';
+import { declareCollection } from '../host/dataCatalog.js';
 import { registerSubjectEraser, type SubjectEraseReport } from '../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../host/subjectExport.js';
 import { subjectKeyForms } from '../host/subjectErasureRedaction.js';
-import { eraseRelayRegistrationSubject } from './relayLifecycle.js';
-import { deleteRelayInboundClaims } from './inboundClaims.js';
+import { eraseRelayRegistrationSubject, listRelayRegistrationsForExport } from './relayLifecycle.js';
+import { deleteRelayInboundClaims, listRelayInboundClaimsForExport } from './inboundClaims.js';
 
 interface RelayOwner { relayId: string; tenantId: string; ownerUserId: string; ownerPersonalTenant?: string; ownerAccountId?: string; recordedAt: string }
 
 const owners = new DurableCollection<RelayOwner>('messaging:relay-owner', (o) => o.relayId, undefined, (o) => o.tenantId);
+declareCollection('messaging:relay-owner', { // ADR 1169 P2
+  owner: 'host', description: 'The person a relay device belongs to: the owner user, their personal workspace and their own account id on the channel', tenantKey: 'indexed', pii: ['ownerUserId', 'ownerAccountId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the device is revoked or its owner is erased' },
+});
 
 export async function recordRelayOwner(relayId: string, tenantId: string, ownerUserId: string, ownerPersonalTenant?: string, ownerAccountId?: string): Promise<void> {
   await owners.put({
@@ -92,4 +97,49 @@ export async function eraseRelayOwnerSubject(tenantId: string, subjectKey: strin
 /** Called from `host/hostSubjectErasers.ts` (rows are written with the feature off too). */
 export function registerRelayOwnerErasure(): void {
   registerSubjectEraser(eraseRelayOwnerSubject);
+  registerSubjectExporter(exportRelayOwnerSubject, { mirrors: ['eraseRelayOwnerSubject'] });
+}
+
+/** The delivery-log read cap (`listDeliveryLog` clamps at 1000, newest first). */
+export const RELAY_EXPORT_LOG_LIMIT = 1000;
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseRelayOwnerSubject`, matched the
+ * SAME way (the tenant index, `ownerUserId` in `subjectKeyForms`; claims of the
+ * owned devices or whose conversation equals the key; registrations by them):
+ *  - `relayDevicesOwned`: each relay device the person owns: the device id,
+ *    their personal workspace and their own account id on the channel, when.
+ *  - `relayDeliveryLog`: the owned devices' delivery-log rows: channel,
+ *    direction, status, when. The external contact (`conversationId`) is
+ *    `other-participant`, and the free-text `detail` is left out. The log is
+ *    read newest first up to `RELAY_EXPORT_LOG_LIMIT` rows across the tenant
+ *    (it ages out after 7 days); `relayDeliveryLogCapped` says when that cap
+ *    was reached.
+ *  - `relayInboundClaims`: the dedup claims of the owned devices, and of the key
+ *    as a contact: device, when (no platform message id).
+ *  - `relayRegistrations`: devices the person registered and has not activated.
+ * Read only.
+ */
+export async function exportRelayOwnerSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const forms = subjectKeyForms(subjectKey).forms;
+  const owned = (await owners.listForTenantIndexed(tenantId)).filter((o) => o.tenantId === tenantId && forms.has(o.ownerUserId))
+    .sort((a, b) => a.relayId.localeCompare(b.relayId));
+  const ids = new Set(owned.map((o) => o.relayId));
+  const log = ids.size ? await hostExtStorage().listDeliveryLog({ tenantId, limit: RELAY_EXPORT_LOG_LIMIT }) : [];
+  const logRows = log.filter((r) => r.tenantId === tenantId && r.relayId !== undefined && ids.has(r.relayId))
+    .map((r) => ({ logId: r.logId, relayId: r.relayId, channel: r.channel, direction: r.direction, conversationId: 'other-participant', status: r.status, at: r.at }));
+  const claims = await listRelayInboundClaimsForExport(tenantId, { relayIds: [...ids], conversationId: subjectKey });
+  const registrations = await listRelayRegistrationsForExport(tenantId, subjectKey);
+  return {
+    ...(owned.length ? { relayDevicesOwned: owned.map((o) => ({
+      relayId: o.relayId, ownerUserId: o.ownerUserId,
+      ...(o.ownerPersonalTenant ? { ownerPersonalTenant: o.ownerPersonalTenant } : {}),
+      ...(o.ownerAccountId ? { ownerAccountId: o.ownerAccountId } : {}), recordedAt: o.recordedAt,
+    })) } : {}),
+    ...(logRows.length ? { relayDeliveryLog: logRows } : {}),
+    ...(log.length >= RELAY_EXPORT_LOG_LIMIT ? { relayDeliveryLogCapped: [{ limit: RELAY_EXPORT_LOG_LIMIT }] } : {}),
+    ...(claims.length ? { relayInboundClaims: claims } : {}),
+    ...(registrations.length ? { relayRegistrations: registrations } : {}),
+  };
 }

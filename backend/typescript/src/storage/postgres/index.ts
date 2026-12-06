@@ -38,11 +38,15 @@ import { Pool, type PoolClient, type PoolConfig } from 'pg';
 import { jsonbStringify, nulSafe } from '../jsonbSafe.js';
 import { createPubSubListener } from './pubsubListener.js';
 import { aggregateHostExtTenantActivity, HOSTEXT_ACTIVITY_ROW_CAP } from '../hostExtActivity.js';
+import { kvPrefixRegistry, pgKvNamespaceStatsSql, sortKvPrefixStats } from '../kvNamespaceStats.js';
+import { readPgIsolationPosture } from '../isolationPosture.js';
+import { isJsonbRefusal, kvJsonCopyEligible, kvJsonCopyMaxBytes, withKvJsonCopy, KV_JSON_COPY_REFUSED_ESCAPE_SQL } from '../kvJsonCopy.js';
 import { withRemovalStamp } from '../runRetentionStamp.js';
-import { planHostExtRekey, rekeyTenantSegment, runBudgetBucketBelongsTo, tenantFoldNeedles } from '../tenantMigration.js';
+import { planHostExtRekey, rekeyTenantSegment, runBudgetBucketBelongsTo, runBudgetBucketTenant, tenantFoldNeedles, TENANT_FOLD_SUM_COLUMNS, quoteIdent } from '../tenantMigration.js';
 import { TERMINAL_RUN_STATUSES } from '@openwop/openwop';
 import { randomUUID } from 'node:crypto';
 import type { UsageLikeMatcher } from '../storage.js';
+import type { IdempotentClaim } from '../../host/idempotentResponse.js';
 import type {
   ChatMessageRecord,
   ChatSessionRecord,
@@ -71,13 +75,19 @@ import type {
   RelayDeviceRecord,
 } from '../../messaging/types.js';
 import { egressExtraJson, applyEgressExtra } from '../../messaging/types.js';
-import { ADMISSION_HOLDING_STATUSES, AdmissionRefusedError, IdempotentCommitRejectedError, PAYLOAD_KEY_RE, RUN_FINAL_STATUSES, type Storage } from '../storage.js';
-import { applyMigrations } from './schema.js';
+import { ADMISSION_HOLDING_STATUSES, AdmissionRefusedError, IdempotentCommitRejectedError, PAYLOAD_KEY_RE, RUN_FINAL_STATUSES, kvMetaParams, type Storage } from '../storage.js';
+import { applyMigrationsLocked, withAdvisoryLock, APP_MIGRATION_LOCK_ID } from './schema.js';
+import { decodeRecord, foldConflictError, pageOf, planFoldCollisions, typedTableFoldPolicy, planCount, planDelete, planGet, planInsert, planDeleteIds, planPurgeSelect, planQuery, planSwap, planUpsert, type WritePlan } from '../typedTable.js';
 import { createLogger } from '../../observability/logger.js';
+import { beginTenantTx, beginTenantTxFolded, callSiteBelow, noteAutocommitStatement, probeTenantTxContext, resolveTxScope } from '../tenantTxContext.js';
+import { clearTxClientStamp, tenantRowShadowOn, txSiteOf, watchPgResult } from '../tenantRowShadow.js';
+import { noteDbShadowNotice, readPgRlsMode, rlsShadowReconcileSettled, startRlsShadowReconcile, stopRlsShadowRetry } from './rlsShadowPolicies.js';
 import { isForwardExecutionEvent, RunLogClosedError, TERMINAL_RUN_EVENT_TYPES } from '../runLogClosure.js';
 import { nextChatMessageCreatedAt } from '../chatMessageOrder.js';
 import { startPoolPressureProbe } from '../../observability/saturationProbe.js';
 import { toolBoundaryKeyPatterns, clarificationCheckpointKeyPattern } from '../runKvKeys.js';
+import { auditTenantOf, TENANT_BULK_EXEMPT_TABLES, RUN_CHILD_TENANT_TABLES, PARENT_TENANT_TABLES, PARENT_TENANT_SOURCE, isTenantBulkTable } from '../auditTenant.js';
+import { analyticsOutboxEnabled, noteAnalyticsOutboxInsertFailed, runAnalyticsOutboxFault, runEventOutboxRow, admitRunEventOutboxRow, validateAnalyticsOutboxRow, AnalyticsOutboxBudget, ANALYTICS_OUTBOX_LIMITS, ANALYTICS_DEAD_LETTER_FLOOR, type AnalyticsOutboxRow, type StoredAnalyticsOutboxRow, type AppendEventOptions } from '../analyticsOutbox.js';
 
 const log = createLogger('storage.postgres');
 
@@ -98,6 +108,24 @@ type Row = Record<string, unknown>;
  * for a column whose value is already a JSON STRING (e.g.
  * `webhook_deliveries.payload`, typed `string`) — that would double-encode.
  */
+/**
+ * ADR 0287 + ADR 1172 correction (grade-workflows) — the ONE selection of runs
+ * the engine-table prune may delete (shared by `pruneTerminalRuns` and its dry-run
+ * `countPrunableEngineRows`, so the two cannot drift). Aliased `r`. A run is kept
+ * when it is non-terminal, fresh, of a held tenant, pinned (`metadata.pinned`
+ * true or "true" — keep when unsure), or the `parent_run_id` of any NON-terminal
+ * run (a live fork re-reads its source's events). The subquery is UNcorrelated
+ * (pg-mem cannot resolve an outer alias inside one) and its `IS NOT NULL` keeps
+ * NOT IN's null trap shut; it rides the partial parent_run_id index. Placeholders: terminal statuses (text[]), cutoff ISO,
+ * held tenant ids (text[]).
+ */
+function prunableRunWhere(terminal: string, cutoff: string, held: string): string {
+  return `WHERE r.status = ANY(${terminal}::text[]) AND r.updated_at < ${cutoff}
+    AND NOT (r.tenant_id = ANY(${held}::text[]))
+    AND COALESCE(r.metadata->>'pinned', '') <> 'true'
+    AND r.run_id NOT IN (SELECT f.parent_run_id FROM runs f WHERE f.parent_run_id IS NOT NULL AND NOT (f.status = ANY(${terminal}::text[])))`;
+}
+
 function jsonbParam(value: unknown): string | null {
   return value === undefined || value === null ? null : JSON.stringify(value, nulSafe);
 }
@@ -306,6 +334,129 @@ export interface PostgresStorageOptions extends PoolConfig {
  *  Phase 4c, mirrors the sqlite adapter) — introspection, so a new tenant table
  *  is covered automatically. */
 const tenantTablesPgCache = new WeakMap<Pool, string[]>();
+/**
+ * ADR 1165 — tables that carry a `tenant_id` column but are NOT touched by the
+ * tenant-wide bulk operations (teardown, the anon→user fold).
+ *
+ * `audit_log`: security events persist past account deletion BY DESIGN (see
+ * `countAuditRows`). Before ADR 1165 it survived teardown only because it had
+ * no `tenant_id` column for the introspection below to find. Adding the column
+ * without this exemption would have made every account deletion erase that
+ * tenant's audit trail, and every fold rewrite it. Ratchet:
+ * `adr1165-tenant-keys.test.ts`.
+ */
+export { TENANT_BULK_EXEMPT_TABLES };
+/** ADR 1192 — a timestamp column as ISO-8601, whether node-postgres parsed it
+ *  into a Date (the default for TIMESTAMPTZ) or left it as text. */
+function pgIso(v: unknown): string {
+  return v instanceof Date ? v.toISOString() : new Date(String(v)).toISOString();
+}
+
+/** ADR 1192 — an `analytics_event_outbox` row as the exporter reads it. */
+function rowToStoredOutbox(r: Record<string, unknown>): StoredAnalyticsOutboxRow {
+  return {
+    id: String(r.id),
+    tenantId: String(r.tenant_id),
+    subjectRef: String(r.subject_ref),
+    eventType: String(r.event_type),
+    occurredAt: pgIso(r.occurred_at),
+    source: String(r.source),
+    propertiesJson: typeof r.properties === 'string' ? r.properties : JSON.stringify(r.properties ?? {}),
+    dedupeKey: String(r.dedupe_key),
+    createdAt: pgIso(r.created_at),
+    // `created_at::text` keeps the microseconds `pgIso` rounds away, so the
+    // keyset cursor never re-reads (or skips) a row in the same millisecond.
+    cursorCreatedAt: typeof r.created_at_exact === 'string' ? r.created_at_exact : pgIso(r.created_at),
+  };
+}
+
+/** ADR 1186 — `(id, tenant_id, subject_ref, event_type, occurred_at, source,
+ *  properties, dedupe_key)` tuples for an `analytics_event_outbox` insert. */
+function analyticsOutboxTuples(rows: readonly AnalyticsOutboxRow[]): { tuples: string[]; params: unknown[] } {
+  const tuples: string[] = [];
+  const params: unknown[] = [];
+  for (const r of rows) {
+    const p = params.length;
+    tuples.push(`($${p + 1},$${p + 2},$${p + 3},$${p + 4},$${p + 5},$${p + 6},$${p + 7},$${p + 8})`);
+    params.push(randomUUID(), r.tenantId, r.subjectRef, r.eventType, r.occurredAt, r.source, JSON.stringify(r.properties), r.dedupeKey);
+  }
+  return { tuples, params };
+}
+
+/**
+ * ADR 1186 (WS14 ANA-2) — the run events' outbox rows, written on the APPEND'S
+ * OWN client inside its open transaction, so the event and its analytics row
+ * commit or roll back together. The tenant is read from the run row in the
+ * same statement (ADR 1165's rule for `events.tenant_id`); an event whose run
+ * row is missing, or whose run is a `replay` fork (D3b), yields no outbox row.
+ *
+ * Only `RUN_EVENT_ANALYTICS_TYPES` become rows (D3a), and only under the
+ * pending cap (D6). The insert runs inside a SAVEPOINT (L2): an outbox failure
+ * rolls back to it, is counted and logged, and the event still commits. An
+ * analytics backlog never fails or stalls a run event.
+ */
+async function writeRunEventOutbox(client: PoolClient, events: readonly EventRecord[], budget: AnalyticsOutboxBudget, opts?: AppendEventOptions): Promise<void> {
+  if (opts?.analytics === 'skip') return;
+  const tuples: string[] = [];
+  const params: unknown[] = [];
+  for (const e of events) {
+    const o = runEventOutboxRow(e);
+    if (!o) continue;
+    if (!admitRunEventOutboxRow(o)) continue; // ANA-A — a bad row is skipped, not the batch
+    const p = params.length;
+    tuples.push(`($${p + 1},$${p + 2},$${p + 3},$${p + 4},$${p + 5}::timestamptz,$${p + 6},$${p + 7}::jsonb,$${p + 8})`);
+    params.push(randomUUID(), e.runId, o.subjectRef, o.eventType, o.occurredAt, o.source, JSON.stringify(o.properties), o.dedupeKey);
+  }
+  if (tuples.length === 0 || !budget.admit(tuples.length)) return;
+  await client.query('SAVEPOINT analytics_outbox');
+  try {
+    const res = await client.query(
+      `INSERT INTO analytics_event_outbox (id, tenant_id, subject_ref, event_type, occurred_at, source, properties, dedupe_key)
+       SELECT v.id, r.tenant_id, v.subject_ref, v.event_type, v.occurred_at, v.source, v.properties, v.dedupe_key
+       FROM (VALUES ${tuples.join(',')}) AS v (id, run_id, subject_ref, event_type, occurred_at, source, properties, dedupe_key)
+       JOIN runs r ON r.run_id = v.run_id
+       WHERE r.fork_mode IS NULL OR r.fork_mode <> 'replay'
+       ON CONFLICT (dedupe_key) DO NOTHING`,
+      params,
+    );
+    runAnalyticsOutboxFault('insert');
+    await client.query('RELEASE SAVEPOINT analytics_outbox');
+    budget.record(res.rowCount ?? 0);
+  } catch (err) {
+    // If the rollback itself fails the connection is broken and the caller's
+    // ROLLBACK handles it; that error propagates as the append's.
+    await client.query('ROLLBACK TO SAVEPOINT analytics_outbox');
+    noteAnalyticsOutboxInsertFailed(tuples.length, err);
+  }
+  runAnalyticsOutboxFault('after');
+}
+
+/** D6 — the cached pending count, re-read on the POOL (outside the append's
+ *  transaction and its advisory lock) at most once a minute. */
+function refreshOutboxBudget(pool: Pool, budget: AnalyticsOutboxBudget): Promise<void> {
+  return budget.refresh(async () => {
+    const { rows } = await pool.query<{ n: string }>(`SELECT COUNT(*)::text AS n FROM analytics_event_outbox WHERE exported_at IS NULL`);
+    return Number(rows[0]?.n ?? 0);
+  });
+}
+
+/** ADR 1203 — one typed-table write statement in a tenant-stamped transaction;
+ *  the RETURNING row, or null when the statement wrote nothing. */
+async function typedTableWrite(pool: Pool, site: string, tenantId: string, w: WritePlan): Promise<Record<string, unknown> | null> {
+  const client = await pool.connect();
+  try {
+    await beginTenantTx(client, site, { tenantId });
+    const { rows } = await client.query<Record<string, unknown>>(w.sql, w.params);
+    await client.query('COMMIT');
+    return rows[0] ?? null;
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => { /* connection already broken */ });
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 async function tenantScopedTablesPg(pool: Pool): Promise<string[]> {
   const cached = tenantTablesPgCache.get(pool);
   if (cached) return cached;
@@ -314,9 +465,152 @@ async function tenantScopedTablesPg(pool: Pool): Promise<string[]> {
      WHERE table_schema = 'public' AND column_name = 'tenant_id'
      ORDER BY table_name`,
   );
-  const names = rows.map((r) => r.table_name);
+  // ADR 1165 STO-1 — and never the run's child tables (see `isTenantBulkTable`).
+  const names = rows.map((r) => r.table_name).filter(isTenantBulkTable);
   tenantTablesPgCache.set(pool, names);
   return names;
+}
+
+/** Runs per statement in {@link restampRunChildrenPg}: each is bounded well
+ *  inside the 30 s `statement_timeout`, however many runs a tenant has. */
+/** ADR 1180 P7 — the `v_json` expression for a value parameter `$v` and a copy
+ *  flag `$f` (`kvJsonCopy.ts`). The CASE yields the TEXT or NULL and only then
+ *  is cast, so a false flag never casts the value (pg-mem evaluates a CASE's
+ *  branches eagerly, so `CASE WHEN $f THEN $v::jsonb END` fails there for a
+ *  non-JSON value). `$v` is typed text inside the CASE: a bare `$v::jsonb`
+ *  could infer the parameter as jsonb and store jsonb's normalised text in `v`. */
+const kvJsonCopyExpr = (v: number, flag: number): string => `(CASE WHEN $${flag}::boolean THEN $${v}::text END)::jsonb`;
+const KV_JSON_COPY_OF_2 = kvJsonCopyExpr(2, 7);
+
+/** ADR 1180 P7 — a JSONB copy the tenant fold's transaction could not cast. The
+ *  failed statement aborted the transaction, so the fold rolls back and runs
+ *  again with no copy for `key` (no savepoint per row: pg-mem cannot parse one,
+ *  and the common case pays nothing). */
+class FoldKvJsonCopyRefused extends Error {
+  // KVJ-4 — the key stays in memory for the retry; the message and the log
+  // carry only the SQLSTATE and the value's size.
+  constructor(readonly key: string, readonly code: string, readonly bytes: number) {
+    super(`jsonb refused a copy (${code}, ${bytes} bytes)`);
+  }
+}
+
+/** Bound on the fold's re-runs for refused copies; past it the fold runs with
+ *  no copies at all (NULL is always a correct `v_json`). */
+const FOLD_KV_JSON_RETRIES = 8;
+
+const RUN_CHILD_RESTAMP_CHUNK = 1000;
+
+/**
+ * ADR 1165 STO-1/STO-2 — the fold's re-stamp of the run's child tables.
+ *
+ * Addressed BY `run_id` (every child table's leading index column), for exactly
+ * the runs this fold moved, never by `tenant_id` (no index; a full scan of
+ * `events`). It runs AFTER `runs` moved, as the fold's last statement before
+ * COMMIT, so a child row written mid-fold (whose tenant is read from the run
+ * row at write time) is caught here. The `IS NULL OR <>` predicate (pg-mem has
+ * no `IS DISTINCT FROM`) also fills a row the `run-children-tenant-column`
+ * backfill has not reached yet.
+ */
+async function restampRunChildrenPg(
+  client: PoolClient,
+  toTenant: string,
+  runIds: readonly string[],
+): Promise<Record<string, number>> {
+  const counts: Record<string, number> = {};
+  for (const table of RUN_CHILD_TENANT_TABLES) counts[table] = 0;
+  for (let i = 0; i < runIds.length; i += RUN_CHILD_RESTAMP_CHUNK) {
+    const chunk = runIds.slice(i, i + RUN_CHILD_RESTAMP_CHUNK);
+    for (const table of RUN_CHILD_TENANT_TABLES) {
+      // `table` is a compile-time constant from RUN_CHILD_TENANT_TABLES.
+      const r = await client.query(
+        `UPDATE ${table} SET tenant_id = $1 WHERE run_id = ANY($2::text[]) AND (tenant_id IS NULL OR tenant_id <> $1)`,
+        [toTenant, chunk],
+      );
+      counts[table] = (counts[table] ?? 0) + (r.rowCount ?? 0);
+    }
+  }
+  return counts;
+}
+
+/**
+ * ADR 1185 ISO-9 — the fold's re-stamp of the {@link PARENT_TENANT_TABLES}
+ * (except `run_budget`, whose moved rows are inserted with the new tenant).
+ *
+ * Each is addressed through its PARENT key, never its unindexed `tenant_id`, and
+ * runs AFTER the parents moved, so a row written mid-fold with the old tenant
+ * (read from the parent before the move) is caught. Chat messages and relay
+ * egress are reached through the destination's sessions and relay devices (an
+ * indexed `tenant_id` on the parent, then the child's leading parent-key index);
+ * the escape ledger through the runs this fold moved, by run_id, in chunks.
+ * `IS NULL OR <>` (pg-mem has no `IS DISTINCT FROM`) also fills a row the
+ * `parent-tenant-columns` conversion has not reached yet.
+ */
+async function restampParentTenantTablesPg(
+  client: PoolClient,
+  toTenant: string,
+  runIds: readonly string[],
+): Promise<Record<string, number>> {
+  const chat = await client.query(
+    `UPDATE chat_messages SET tenant_id = $1
+      WHERE session_id IN (SELECT session_id FROM chat_sessions WHERE tenant_id = $1)
+        AND (tenant_id IS NULL OR tenant_id <> $1)`,
+    [toTenant],
+  );
+  const relay = await client.query(
+    `UPDATE relay_outbound SET tenant_id = $1
+      WHERE relay_id IN (SELECT relay_id FROM relay_devices WHERE tenant_id = $1)
+        AND (tenant_id IS NULL OR tenant_id <> $1)`,
+    [toTenant],
+  );
+  let escapes = 0;
+  for (let i = 0; i < runIds.length; i += RUN_CHILD_RESTAMP_CHUNK) {
+    const r = await client.query(
+      `UPDATE effect_escape_ledger SET tenant_id = $1 WHERE run_id = ANY($2::text[]) AND (tenant_id IS NULL OR tenant_id <> $1)`,
+      [toTenant, runIds.slice(i, i + RUN_CHILD_RESTAMP_CHUNK)],
+    );
+    escapes += r.rowCount ?? 0;
+  }
+  return { chat_messages: chat.rowCount ?? 0, relay_outbound: relay.rowCount ?? 0, effect_escape_ledger: escapes };
+}
+
+/**
+ * ADR 1175 — per tenant table, the OTHER columns of each unique key (primary key
+ * or unique index) that includes `tenant_id`. A fold must resolve collisions on
+ * these before re-keying. Expression and partial indexes are skipped. A backend
+ * whose catalog cannot answer (pg-mem) gets an empty map, i.e. the old behaviour.
+ */
+const tenantUniqueKeysPgCache = new WeakMap<Pool, Map<string, string[][]>>();
+async function tenantUniqueKeysPg(pool: Pool): Promise<Map<string, string[][]>> {
+  const cached = tenantUniqueKeysPgCache.get(pool);
+  if (cached) return cached;
+  const out = new Map<string, string[][]>();
+  try {
+    const { rows } = await pool.query<{ tbl: string; cols: string[] }>(
+      `SELECT c.relname::text AS tbl, array_agg(a.attname::text ORDER BY k.ord) AS cols
+         FROM pg_index x
+         JOIN pg_class c ON c.oid = x.indrelid
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         JOIN LATERAL unnest(x.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord) ON true
+         JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum
+        WHERE x.indisunique AND x.indexprs IS NULL AND x.indpred IS NULL AND n.nspname = 'public'
+        GROUP BY c.relname, x.indexrelid`,
+    );
+    for (const r of rows) {
+      const cols = Array.isArray(r.cols) ? r.cols : [];
+      if (!cols.includes('tenant_id')) continue;
+      const list = out.get(r.tbl) ?? [];
+      list.push(cols.filter((col) => col !== 'tenant_id'));
+      out.set(r.tbl, list);
+    }
+  } catch (err) {
+    // Catalog not queryable here (pg-mem, or a restricted role): the fold keeps
+    // the old collision-unsafe behaviour. Said out loud, and NOT cached, so the
+    // next fold tries again (review finding, ADR 1175).
+    log.warn('tenant_fold_unique_keys_unavailable', { error: err instanceof Error ? err.message : String(err) });
+    return out;
+  }
+  tenantUniqueKeysPgCache.set(pool, out);
+  return out;
 }
 
 /**
@@ -331,7 +625,7 @@ async function tenantScopedTablesPg(pool: Pool): Promise<string[]> {
  * in production.
  */
 export function buildListAuditQuery(
-  filter?: { actionPrefix?: string; resource?: string; sinceIso?: string; beforeIso?: string; limit?: number },
+  filter?: { actionPrefix?: string; resource?: string; sinceIso?: string; beforeIso?: string; limit?: number; tenantId?: string },
 ): { sql: string; params: unknown[] } {
   const limit = Math.min(Math.max(filter?.limit ?? 100, 1), 500);
   const params: unknown[] = [`${(filter?.actionPrefix ?? '').replace(/[%_\\]/g, '\\$&')}%`];
@@ -342,6 +636,13 @@ export function buildListAuditQuery(
   if (filter?.resource) {
     params.push(filter.resource);
     sinceClause = ` AND resource = $${params.length}`;
+  }
+  // ADR 1165 — tenant pushdown (idx_audit_tenant_ts). The COALESCE reads the
+  // payload stamp for rows the `audit-tenant-column` conversion has not reached
+  // yet, so the filter is correct from the first boot, not only once it is done.
+  if (filter?.tenantId !== undefined) {
+    params.push(filter.tenantId);
+    sinceClause += ` AND COALESCE(tenant_id, CASE WHEN jsonb_typeof(payload) = 'object' AND jsonb_typeof(payload->'tenantId') = 'string' THEN payload->>'tenantId' END) = $${params.length}`;
   }
   if (filter?.sinceIso) {
     params.push(filter.sinceIso);
@@ -354,7 +655,7 @@ export function buildListAuditQuery(
   }
   params.push(limit);
   return {
-    sql: `SELECT audit_id, timestamp, principal_id, action, resource, outcome, payload
+    sql: `SELECT audit_id, timestamp, principal_id, action, resource, outcome, payload, tenant_id
            FROM audit_log
           WHERE action LIKE $1${sinceClause}
           ORDER BY timestamp DESC
@@ -371,6 +672,10 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
   // MUST stay under it, or connection acquisition times out and stalls in-flight
   // runs. Default 10; clamped ≥ 1.
   const poolMax = Math.max(1, Number(process.env.OPENWOP_PG_POOL_MAX ?? 10) || 10);
+  // ADR 1185 ISO-6b — refuse OPENWOP_PG_RLS=enforce (ISO-8 is not built) or an
+  // unknown value before anything connects: a typed boot error, never a silent
+  // fallback to a weaker mode than the operator asked for.
+  readPgRlsMode();
   const pool = new Pool({
     max: poolMax,
     idleTimeoutMillis: 30_000,
@@ -395,6 +700,38 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
     ...opts,
   });
 
+  // ADR 1189 (ISO-5) — count every autocommit `pool.query` by tenant scope, and
+  // the untenanted ones by call site, so ISO-7 can see what ISO-5c still has to
+  // wrap (Data Health, `tenant-context`). Counting only: the statement, its
+  // parameters and its result are untouched, and no round trip is added. The
+  // call-site name (a one-frame stack capture) is taken only for an untenanted
+  // statement. Transactions are counted in `beginTenantTx` instead.
+  //
+  // ADR 1185 ISO-6a — the same pass-through hands the result promise to the
+  // result-row tenant shadow when `OPENWOP_TENANT_SHADOW=log`. Off, that is one
+  // cached boolean read. The caller gets the same promise either way; the scope
+  // is resolved here, synchronously, in the caller's async context.
+  const boundQuery = pool.query.bind(pool);
+  function countedQuery(...args: unknown[]): unknown {
+    noteAutocommitStatement(() => callSiteBelow(countedQuery));
+    const out: unknown = Reflect.apply(boundQuery, undefined, args);
+    if (tenantRowShadowOn()) watchPgResult(out, resolveTxScope({}, { countMismatch: false }), args[0]);
+    return out;
+  }
+  Object.defineProperty(pool, 'query', { value: countedQuery, writable: true, configurable: true, enumerable: false });
+  // ADR 1185 ISO-6a — a released client's transaction is over: drop its shadow
+  // stamp (COMMIT / ROLLBACK already does; this covers a client released without one).
+  pool.on('release', (_err: Error | undefined, client: object) => { clearTxClientStamp(client); });
+  // ADR 1185 ISO-6b — the database shadow's RAISE WARNING reaches the client as a
+  // notice. Count it for Data Health (rls-shadow, database layer), attributed to
+  // the site beginTenantTx stamped on this client. Any other notice is ignored.
+  pool.on('connect', (client) => {
+    client.on('notice', (notice: { message?: string }) => { noteDbShadowNotice(notice.message, txSiteOf(client)); });
+  });
+
+  // ADR 1186 D6 — this instance's cached analytics-outbox pending count.
+  const outboxBudget = new AnalyticsOutboxBudget();
+
   // A pooled client can emit 'error' asynchronously while idle (server-side
   // termination, network reset). node-pg re-raises this on the Pool, and an
   // UNHANDLED 'error' here crashes the Node process — the classic pg footgun.
@@ -416,12 +753,37 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
 
   // Run migrations once at boot. Single dedicated client; avoid
   // holding a pool slot for the duration of DDL.
+  // ADR 1163 — serialised across instances by a session advisory lock: a second
+  // instance booting at the same time waits, then finds the version current.
   const migrationClient = await pool.connect();
   try {
-    await applyMigrations(migrationClient);
+    const migrationStarted = Date.now();
+    const result = await applyMigrationsLocked(migrationClient, {
+      onWait: () => log.info('pg_schema_migration_waiting', { note: 'another instance holds the migration lock' }),
+      onUnavailable: (reason) => log.warn('pg_migration_lock_unavailable', { reason, note: 'this database has no advisory locks; migrating unlocked' }),
+    });
+    log.info('pg_schema_migration_done', { from: result.from, to: result.to, applied: result.applied.length, ms: Date.now() - migrationStarted });
   } finally {
     migrationClient.release();
   }
+
+  // ADR 1189 review — probe the tenant setting once, after migrations, on a pool
+  // client: `BEGIN; SELECT set_config('app.tenant_id', 'probe', true); ROLLBACK`.
+  // A database that refuses it would abort every transaction below; instead the
+  // feature latches off for this process (as OPENWOP_DB_TENANT_CONTEXT=off does)
+  // and Data Health shows `latched-off`. Logged once; never fails the boot.
+  await probeTenantTxContext(pool, (error) => {
+    log.warn('pg_tenant_context_latched_off', { error, note: 'set_config refused at boot; transactions will not carry app.tenant_id on this instance' });
+  }, (error, attempt, retryInMs) => {
+    // TXC-2 — a connect/BEGIN failure is transient: off for now, re-probed later.
+    log.warn('pg_tenant_context_probe_deferred', { error, attempt, retryInMs, note: 'could not reach the database to probe set_config; transactions carry no app.tenant_id until a re-probe succeeds' });
+  });
+
+  // ADR 1185 ISO-6b — bring the group-1 shadow policies to what OPENWOP_PG_RLS
+  // asks (default off: on a fresh install one catalog read, no DDL). NOT awaited:
+  // every table change is bounded by a 2 s lock_timeout, a busy table is retried
+  // in the background, and boot never waits on any of it.
+  void startRlsShadowReconcile(pool);
 
   // ── cross-instance pub/sub via LISTEN/NOTIFY ──
   // One physical channel (`openwop_host_ext`) multiplexes all logical channels;
@@ -508,6 +870,8 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
 
   // ADR 0549 P1 compare-and-set commit; ONE text so `insertRun`'s in-transaction
   // commit (H56) and `completeIdempotentResponse` cannot drift apart.
+  // `$2` is the claim's `claimedAs` (ADR 1194 I1): the namespace the claimed row
+  // lives in, which in I1 is the legacy `/v1` spelling for a new row.
   const COMPLETE_IDEMPOTENT_RESPONSE_SQL = `UPDATE idempotent_response
             SET state = 'completed', response_status = $4, response_body = $5,
                 run_id = $6, updated_at = $7::timestamptz
@@ -532,7 +896,7 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       // the run + outbox rows with it. Must match the SQLite adapter exactly.
       const client = await pool.connect();
       try {
-        await client.query('BEGIN');
+        await beginTenantTx(client, 'insertRun', { tenantId: run.tenantId });
         // ADR 0549 H56 — the idempotency compare-and-set does not depend on the
         // admission count, so it runs BEFORE the admission lock below (ADR 0987
         // Q3): every statement between the lock and COMMIT is time another
@@ -752,6 +1116,17 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       await pool.query(`UPDATE runs SET removal_at = NULL WHERE run_id = $1`, [runId]);
     },
 
+    async listRunIdsWithLiveDependents(runIds) {
+      // ADR 1172 correction — a live fork's source must outlive the fork.
+      // Served by runs_parent_run_id_idx; one query per sweep batch.
+      if (runIds.length === 0) return new Set<string>();
+      const { rows } = await pool.query<{ parent_run_id: string }>(
+        `SELECT DISTINCT parent_run_id FROM runs WHERE parent_run_id = ANY($1::text[]) AND NOT (status = ANY($2::text[]))`,
+        [[...runIds], [...TERMINAL_RUN_STATUSES]],
+      );
+      return new Set(rows.map((r) => r.parent_run_id));
+    },
+
     async listTenantActivity(tenantPrefix, limit) {
       // ADR 0372 — activity evidence per tenant. `metadata->>'schedule' IS
       // NULL` = a human/API-initiated run (the scheduler stamps every run it
@@ -761,8 +1136,12 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       const esc = tenantPrefix.replace(/[\\%_]/g, (m) => `\\${m}`);
       const { rows } = await pool.query<{ tenant_id: string; first_run_at: string | null; last_human_run_at: string | null; last_chat_at: string | null }>(
         `SELECT r.tenant_id,
-                min(r.created_at)::text AS first_run_at,
-                max(CASE WHEN r.metadata->>'schedule' IS NULL THEN r.created_at END)::text AS last_human_run_at,
+                -- TDW-8: rendered as UTC ISO, never ::text. The ::text form is
+                -- 'YYYY-MM-DD hh:mm:ss+00' in the SESSION time zone, and its
+                -- space sorts below the 'T' of an ISO cutoff, so a same-day
+                -- run compared as older than a teardown it came after.
+                to_char(min(r.created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS first_run_at,
+                to_char(max(CASE WHEN r.metadata->>'schedule' IS NULL THEN r.created_at END) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS last_human_run_at,
                 (SELECT to_char(max(c.updated_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') FROM chat_sessions c WHERE c.tenant_id = r.tenant_id) AS last_chat_at
          FROM runs r
          WHERE r.tenant_id LIKE $1
@@ -807,8 +1186,10 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       return agg.map((a) => ({ ...a, lastChatAt: chatBy.get(a.tenantId) ?? null }));
     },
 
-    async appendEvent(input) {
+    async appendEvent(input, opts) {
       const eventId = input.eventId || randomUUID();
+      const outbox = analyticsOutboxEnabled() && opts?.analytics !== 'skip';
+      if (outbox) await refreshOutboxBudget(pool, outboxBudget);
       // Serialize per-run via a transaction-scoped advisory lock so
       // concurrent appends can't both read MAX(sequence) before either
       // INSERTs. Without this, parallel critic dispatches (Triple-AI
@@ -826,8 +1207,9 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       // serialized regions later without aliasing.
       const client = await pool.connect();
       try {
-        await client.query('BEGIN');
-        await client.query('SELECT pg_advisory_xact_lock(hashtext($1), 1)', [input.runId]);
+        // ADR 1189 — the tenant setting rides the lock statement (no extra round trip).
+        const fold = await beginTenantTxFolded(client, 'appendEvent');
+        await client.query(`SELECT pg_advisory_xact_lock(hashtext($1), 1)${fold.sql(2)}`, [input.runId, ...fold.params]);
         // RFC 0194 §A — the STORE is the authority for the closed log: this
         // check runs under the per-run lock every appender takes, so it holds
         // across instances (a cancel on one, the executor on another).
@@ -842,16 +1224,18 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
           `WITH next AS (
              SELECT COALESCE(MAX(sequence) + 1, 0) AS seq FROM events WHERE run_id = $1
            )
-           INSERT INTO events (event_id, run_id, sequence, type, node_id, payload, timestamp, causation_id)
-           SELECT $2, $1, next.seq, $3, $4, $5, $6, $7 FROM next
+           INSERT INTO events (event_id, run_id, sequence, type, node_id, payload, timestamp, causation_id, tenant_id)
+           SELECT $2, $1, next.seq, $3, $4, $5, $6, $7, (SELECT tenant_id FROM runs WHERE run_id = $1) FROM next
            RETURNING event_id, run_id, sequence, type, node_id, payload, timestamp, causation_id`,
           [
             input.runId, eventId, input.type, input.nodeId ?? null,
             jsonbParam(input.payload), input.timestamp, input.causationId ?? null,
           ],
         );
+        const appended = rowToEvent(rows[0]!);
+        if (outbox) await writeRunEventOutbox(client, [appended], outboxBudget, opts);
         await client.query('COMMIT');
-        return rowToEvent(rows[0]!);
+        return appended;
       } catch (err) {
         await client.query('ROLLBACK').catch(() => { /* connection already broken */ });
         throw err;
@@ -860,17 +1244,29 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       }
     },
 
-    async appendEventsBatch(inputs) {
+    async appendEventsBatch(inputs, opts) {
       if (inputs.length === 0) return [];
       const withIds = inputs.map((i) => ({ ...i, eventId: i.eventId || randomUUID() }));
-      const runIds = [...new Set(withIds.map((i) => i.runId))];
+      // ADR 1165 — SORTED, so every batch takes its per-run locks in the same
+      // order. Two batches naming the same runs in opposite order used to be able
+      // to deadlock (each holding the lock the other waits for).
+      const runIds = [...new Set(withIds.map((i) => i.runId))].sort();
+      const outbox = opts?.analytics !== 'skip' && analyticsOutboxEnabled();
+      if (outbox) await refreshOutboxBudget(pool, outboxBudget);
       const client = await pool.connect();
       try {
-        await client.query('BEGIN');
+        // ADR 1189 — the tenant setting rides the first lock statement.
+        const fold = await beginTenantTxFolded(client, 'appendEventsBatch');
         // Same per-run serialization as appendEvent (advisory lock per run), so a
         // concurrent appender can't race sequence assignment.
+        let folded = false;
         for (const rid of runIds) {
-          await client.query('SELECT pg_advisory_xact_lock(hashtext($1), 1)', [rid]);
+          if (!folded) {
+            folded = true;
+            await client.query(`SELECT pg_advisory_xact_lock(hashtext($1), 1)${fold.sql(2)}`, [rid, ...fold.params]);
+          } else {
+            await client.query('SELECT pg_advisory_xact_lock(hashtext($1), 1)', [rid]);
+          }
         }
         // One read of the current max sequence per run.
         const { rows: maxRows } = await client.query<{ run_id: string; max: string }>(
@@ -888,15 +1284,19 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
         for (const e of withIds) {
           const seq = (nextSeq.get(e.runId) ?? -1) + 1;
           nextSeq.set(e.runId, seq);
-          tuples.push(`($${++p},$${++p},$${++p},$${++p},$${++p},$${++p},$${++p},$${++p})`);
+          // ADR 1165 — `tenant_id` is read from the run row in the same statement
+          // ($p+2 is this tuple's run_id), so it can never disagree with the run.
+          tuples.push(`($${p + 1},$${p + 2},$${p + 3},$${p + 4},$${p + 5},$${p + 6},$${p + 7},$${p + 8},(SELECT tenant_id FROM runs WHERE run_id = $${p + 2}))`);
+          p += 8;
           params.push(e.eventId, e.runId, seq, e.type, e.nodeId ?? null, e.payload ?? null, e.timestamp, e.causationId ?? null);
           out.push({ ...e, sequence: seq });
         }
         // One multi-row INSERT — the round-trip win over N appendEvent calls.
         await client.query(
-          `INSERT INTO events (event_id, run_id, sequence, type, node_id, payload, timestamp, causation_id) VALUES ${tuples.join(',')}`,
+          `INSERT INTO events (event_id, run_id, sequence, type, node_id, payload, timestamp, causation_id, tenant_id) VALUES ${tuples.join(',')}`,
           params,
         );
+        if (outbox) await writeRunEventOutbox(client, out, outboxBudget);
         await client.query('COMMIT');
         return out;
       } catch (err) {
@@ -905,6 +1305,112 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       } finally {
         client.release();
       }
+    },
+
+    async appendAnalyticsOutbox(rows) {
+      if (rows.length === 0) return { inserted: 0 };
+      if (rows.length > ANALYTICS_OUTBOX_LIMITS.maxBatch) throw new Error(`appendAnalyticsOutbox: batch of ${rows.length} exceeds ${ANALYTICS_OUTBOX_LIMITS.maxBatch}`);
+      for (const r of rows) validateAnalyticsOutboxRow(r);
+      await refreshOutboxBudget(pool, outboxBudget);
+      if (!outboxBudget.admit(rows.length)) return { inserted: 0 };
+      const { tuples, params } = analyticsOutboxTuples(rows);
+      // One statement is one transaction: the whole batch lands or none of it.
+      const res = await pool.query(
+        `INSERT INTO analytics_event_outbox (id, tenant_id, subject_ref, event_type, occurred_at, source, properties, dedupe_key)
+         VALUES ${tuples.join(',')}
+         ON CONFLICT (dedupe_key) DO NOTHING`,
+        params,
+      );
+      outboxBudget.record(res.rowCount ?? 0);
+      return { inserted: res.rowCount ?? 0 };
+    },
+
+    async listPendingAnalyticsOutbox(opts) {
+      const limit = Math.max(1, Math.min(Math.floor(opts.limit), ANALYTICS_OUTBOX_LIMITS.maxBatch));
+      // The partial index `idx_analytics_outbox_unexported (created_at) WHERE
+      // exported_at IS NULL` serves this; `anon:` rows younger than the hold are
+      // filtered, not claimed (ADR 1192 D5).
+      const { rows } = await pool.query<Record<string, unknown>>(
+        `SELECT id, tenant_id, subject_ref, event_type, occurred_at, source, properties, dedupe_key, created_at, created_at::text AS created_at_exact
+         FROM analytics_event_outbox
+         WHERE exported_at IS NULL
+           AND ($2::timestamptz IS NULL OR tenant_id NOT LIKE 'anon:%' OR created_at < $2::timestamptz)
+           AND ($3::timestamptz IS NULL OR (created_at, id) > ($3::timestamptz, $4::text))
+         ORDER BY created_at, id
+         LIMIT $1`,
+        [limit, opts.anonHeldBefore ?? null, opts.after?.createdAt ?? null, opts.after?.id ?? ''],
+      );
+      return rows.map(rowToStoredOutbox);
+    },
+
+    async markAnalyticsOutboxExported(ids, exportedAt) {
+      if (ids.length === 0) return { updated: 0 };
+      const res = await pool.query(
+        `UPDATE analytics_event_outbox SET exported_at = $2::timestamptz WHERE id = ANY($1::text[]) AND exported_at IS NULL`,
+        [ids, exportedAt],
+      );
+      return { updated: res.rowCount ?? 0 };
+    },
+
+    async analyticsOutboxBacklog() {
+      // PQ-4 — the oldest NON-anon pending row too: `anon:` rows wait out the
+      // fold hold on purpose, so only the others measure the exporter's lag.
+      const { rows } = await pool.query<{ n: string; oldest: unknown; oldest_non_anon: unknown; dead: string }>(
+        `SELECT
+           (SELECT COUNT(*) FROM analytics_event_outbox WHERE exported_at IS NULL)::text AS n,
+           (SELECT MIN(created_at) FROM analytics_event_outbox WHERE exported_at IS NULL) AS oldest,
+           (SELECT MIN(created_at) FROM analytics_event_outbox WHERE exported_at IS NULL AND tenant_id NOT LIKE 'anon:%') AS oldest_non_anon,
+           (SELECT COUNT(*) FROM analytics_event_outbox WHERE exported_at >= $1::timestamptz)::text AS dead`,
+        [ANALYTICS_DEAD_LETTER_FLOOR],
+      );
+      const r = rows[0];
+      return {
+        pending: Number(r?.n ?? 0), oldestCreatedAt: r?.oldest ? pgIso(r.oldest) : null, deadLettered: Number(r?.dead ?? 0),
+        oldestNonAnonCreatedAt: r?.oldest_non_anon ? pgIso(r.oldest_non_anon) : null,
+      };
+    },
+
+    async deleteAnalyticsOutboxForTenant(tenantId) {
+      // PQ-5 — every row of the tenant, exported, pending or dead-lettered.
+      const res = await pool.query(`DELETE FROM analytics_event_outbox WHERE tenant_id = $1`, [tenantId]);
+      return { deleted: res.rowCount ?? 0 };
+    },
+
+    async hasPendingAnalyticsOutbox(opts) {
+      // PQ-7 — the anon hold filter of `listPendingAnalyticsOutbox`, so held
+      // rows alone never wake the exporter.
+      const { rows } = await pool.query(
+        `SELECT 1 FROM analytics_event_outbox
+          WHERE exported_at IS NULL AND ($1::timestamptz IS NULL OR tenant_id NOT LIKE 'anon:%' OR created_at < $1::timestamptz)
+          LIMIT 1`,
+        [opts?.anonHeldBefore ?? null],
+      );
+      return rows.length > 0;
+    },
+
+    async analyticsOutboxTenantsPresent(ids) {
+      if (ids.length === 0) return [];
+      const { rows } = await pool.query<{ tenant_id: string }>(
+        `SELECT DISTINCT tenant_id FROM analytics_event_outbox WHERE id = ANY($1::text[])`,
+        [ids],
+      );
+      return rows.map((r) => String(r.tenant_id));
+    },
+
+    async analyticsOutboxHasTenant(tenantId) {
+      // PQ-1 review (PR #6455) — any row, exported or not; idx_analytics_outbox_tenant.
+      const { rows } = await pool.query(`SELECT 1 FROM analytics_event_outbox WHERE tenant_id = $1 LIMIT 1`, [tenantId]);
+      return rows.length > 0;
+    },
+
+    async pruneExportedAnalyticsOutbox(before, limit) {
+      const res = await pool.query(
+        `DELETE FROM analytics_event_outbox WHERE id IN (
+           SELECT id FROM analytics_event_outbox WHERE exported_at IS NOT NULL AND exported_at < $1::timestamptz LIMIT $2
+         )`,
+        [before, Math.max(1, Math.floor(limit))],
+      );
+      return { deleted: res.rowCount ?? 0 };
     },
 
     async listEvents(runId, opts = {}) {
@@ -943,8 +1449,8 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
 
     async insertInterrupt(record) {
       await pool.query(
-        `INSERT INTO interrupts (interrupt_id, run_id, node_id, kind, token, data, resume_schema, created_at, expires_at, resolved_at, resolved_value)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+        `INSERT INTO interrupts (interrupt_id, run_id, node_id, kind, token, data, resume_schema, created_at, expires_at, resolved_at, resolved_value, tenant_id)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,(SELECT tenant_id FROM runs WHERE run_id = $2))`,
         [
           record.interruptId, record.runId, record.nodeId, record.kind, record.token,
           // Same JSONB marshalling trap as `insertWebhook` above, and confirmed
@@ -1143,7 +1649,7 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       // then matches no row, so no retry is ever started.
       const client = await pool.connect();
       try {
-        await client.query('BEGIN');
+        await beginTenantTx(client, 'deleteWebhook');
         await client.query(`SELECT 1 FROM webhooks WHERE subscription_id = $1 FOR UPDATE`, [subscriptionId]);
         await client.query(
           `DELETE FROM webhook_deliveries WHERE subscription_id = $1 AND status = 'pending'`,
@@ -1391,7 +1897,7 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
         // `db.transaction` — so this is also an adapter-parity fix.
         const client = await pool.connect();
         try {
-          await client.query('BEGIN');
+          await beginTenantTx(client, 'putWorkspaceFile', { tenantId: input.tenantId });
           const { rows } = await client.query(
             `INSERT INTO workspace_files
                (tenant_id, workspace_id, path, content, content_type, version, etag, size_bytes, updated_at)
@@ -1462,102 +1968,41 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
     },
 
     async claimIdempotentResponse(input) {
-      // ADR 0549 — one statement decides the outcome, so there is no window
-      // between "is there a row" and "what does it say". The INSERT wins or
-      // the ON CONFLICT DO NOTHING loses; only the loser reads.
-      const claimExpiresAt = new Date(Date.parse(input.createdAt) + input.leaseMs).toISOString();
-      const firstToken = randomUUID();
-      const ins = await pool.query(
-        `INSERT INTO idempotent_response
-           (tenant_id, endpoint_id, idempotency_key, request_digest, state,
-            claim_token, claim_expires_at, created_at, updated_at)
-         VALUES ($1,$2,$3,$4,'pending',$5,$6::timestamptz,$7::timestamptz,$7::timestamptz)
-         ON CONFLICT (tenant_id, endpoint_id, idempotency_key) DO NOTHING
-         RETURNING idempotency_key`,
-        [input.tenantId, input.endpoint, input.key, input.requestDigest, firstToken, claimExpiresAt, input.createdAt],
-      );
-      if (ins.rowCount === 1) return { outcome: 'claimed', claimToken: firstToken };
-      const { rows } = await pool.query(
-        `SELECT request_digest, state, response_status, response_body, claim_token, claim_expires_at
-           FROM idempotent_response
-          WHERE tenant_id = $1 AND endpoint_id = $2 AND idempotency_key = $3`,
-        [input.tenantId, input.endpoint, input.key],
-      );
-      // NOT "reachable only when a row exists" — that comment was wrong, and the
-      // `!` it justified was a 500 waiting for a race.
+      // ADR 1194 I1 — ONE transaction under a transaction-scoped advisory lock on
+      // (tenant, key), partition 4 of the advisory-lock space (1: event sequence,
+      // 2: chat sessions, 3: run admission). The ledger now spans two namespaces
+      // for one key (the persisted `/v1` spelling and the canonical id), and a
+      // primary key cannot make two different `endpoint_id`s exclusive: without
+      // the lock, an I1 claim and an I2 claim could each find "no row" and insert
+      // under different namespaces, and both callers would create work
+      // (`idempotency.md` "MUST process exactly one"). I2 takes the same lock.
       //
-      // The INSERT conflicted, so a row existed at THAT instant. Between the
-      // conflict and this SELECT the winner can finish and its `finally` can
-      // release the pending row (`DELETE ... WHERE claim_token = ...`), leaving
-      // this read empty. `rows[0]!` then made `r.request_digest` throw a
-      // TypeError, and the caller got a 500 for a request that should simply
-      // have re-claimed. SQLite is immune — its claim is one transaction — so
-      // this is a production-adapter-only defect, on the path that decides
-      // whether a retry duplicates a run.
+      // A pre-I1 binary takes no lock, but it inserts under the same legacy
+      // namespace I1 inserts under, so the INSERT … ON CONFLICT below still keeps
+      // the two exclusive on the primary key, exactly as before.
       //
-      // The row vanishing means nobody owns the key any more, so the honest
-      // answer is to try the claim again. Bounded to ONE retry: a second empty
-      // read means something other than a race is happening, and a loop here
-      // would turn a storage anomaly into a hot spin on the request path.
-      if (rows.length === 0) {
-        const retry = await pool.query(
-          `INSERT INTO idempotent_response
-             (tenant_id, endpoint_id, idempotency_key, request_digest, state,
-              claim_token, claim_expires_at, created_at, updated_at)
-           VALUES ($1,$2,$3,$4,'pending',$5,$6::timestamptz,$7::timestamptz,$7::timestamptz)
-           ON CONFLICT (tenant_id, endpoint_id, idempotency_key) DO NOTHING
-           RETURNING idempotency_key`,
-          [input.tenantId, input.endpoint, input.key, input.requestDigest, firstToken, claimExpiresAt, input.createdAt],
-        );
-        if (retry.rowCount === 1) return { outcome: 'claimed', claimToken: firstToken };
-        const again = await pool.query(
-          `SELECT request_digest, state, response_status, response_body, claim_token, claim_expires_at
-             FROM idempotent_response
-            WHERE tenant_id = $1 AND endpoint_id = $2 AND idempotency_key = $3`,
-          [input.tenantId, input.endpoint, input.key],
-        );
-        if (again.rows.length === 0) {
-          throw new Error(
-            'idempotent_response row vanished twice between conflict and read — the claim keyspace is not behaving as a keyspace',
-          );
-        }
-        rows.push(again.rows[0]);
+      // ADR 1185 (tenant-scoped transactions, Proposed): its D7.3 rule is that a
+      // port method that already opens its own transaction puts the tenant
+      // `set_config(…, true)` right after its own BEGIN. The lock is
+      // transaction-scoped like that setting, so the two compose: BEGIN with the
+      // tenant settings (ADR 1189 TXC-4, `beginTenantTx`), this lock, the claim,
+      // COMMIT. Nothing here is session-scoped, so a pooled connection carries
+      // neither past COMMIT.
+      const client = await pool.connect();
+      try {
+        await beginTenantTx(client, 'claimIdempotentResponse', { tenantId: input.tenantId });
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1), 4)', [
+          `${input.tenantId.length}:${input.tenantId}:${input.key}`,
+        ]);
+        const result = await claimIdempotentResponseIn(client, input);
+        await client.query('COMMIT');
+        return result;
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => { /* connection already broken */ });
+        throw err;
+      } finally {
+        client.release();
       }
-      const r = rows[0]!;
-      if ((r.request_digest as string) !== input.requestDigest) return { outcome: 'mismatch' };
-      if ((r.state as string) === 'completed') {
-        return {
-          outcome: 'replay',
-          responseStatus: (r.response_status as number | null) ?? 200,
-          responseBody: (r.response_body as string | null) ?? '',
-        };
-      }
-      // ADR 0549 P1 — pending. An EXPIRED lease means the holder is dead (a
-      // live one cannot outlive a lease derived from the request timeout), so
-      // reclaim. The `claim_token IS NOT DISTINCT FROM` predicate is the
-      // compare-and-set — two callers racing to reclaim the same dead claim
-      // cannot both win, and it tolerates a NULL token on legacy rows.
-      const reclaimToken = randomUUID();
-      const re = await pool.query(
-        `UPDATE idempotent_response
-            SET claim_token = $4, claim_expires_at = $5::timestamptz, updated_at = $6::timestamptz
-          WHERE tenant_id = $1 AND endpoint_id = $2 AND idempotency_key = $3
-            AND state = 'pending'
-            AND claim_expires_at < $6::timestamptz
-            AND claim_token IS NOT DISTINCT FROM $7
-          RETURNING idempotency_key`,
-        [
-          input.tenantId, input.endpoint, input.key,
-          reclaimToken, claimExpiresAt, input.createdAt,
-          (r.claim_token as string | null),
-        ],
-      );
-      // `reclaimed` distinguishes THIS branch from a first claim for ADR 0556
-      // P1's recovery signal — the CAS predicate above is what makes it a fact
-      // rather than an assumption. Must match the SQLite adapter exactly; the
-      // adapter-parity suite is what holds the two together.
-      if (re.rowCount === 1) return { outcome: 'claimed', claimToken: reclaimToken, reclaimed: true };
-      return { outcome: 'in-flight' };
     },
     async completeIdempotentResponse(input) {
       const res = await pool.query(
@@ -1654,14 +2099,125 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       return Number(rows[0]?.n ?? 0);
     },
 
+    // ADR 1165 — background conversions (ADR 1164). Each call converts one
+    // window and returns where the next one starts; `null` means finished.
+    async backfillAuditTenant(afterAuditId, limit) {
+      const window = await pool.query<{ audit_id: string }>(
+        `SELECT audit_id FROM audit_log WHERE ($1::text IS NULL OR audit_id > $1) ORDER BY audit_id LIMIT $2`,
+        [afterAuditId, limit],
+      );
+      if (window.rows.length === 0) return { cursor: null, updated: 0 };
+      const ids = window.rows.map((r) => r.audit_id);
+      const res = await pool.query(
+        `UPDATE audit_log SET tenant_id = payload->>'tenantId'
+          WHERE audit_id = ANY($1::text[]) AND tenant_id IS NULL
+            AND jsonb_typeof(payload) = 'object' AND jsonb_typeof(payload->'tenantId') = 'string' AND payload->>'tenantId' <> ''`,
+        [ids],
+      );
+      return { cursor: window.rows.length < limit ? null : ids[ids.length - 1]!, updated: res.rowCount ?? 0 };
+    },
+    async backfillRunChildrenTenant(afterRunId, limit) {
+      const window = await pool.query<{ run_id: string }>(
+        `SELECT run_id FROM runs WHERE ($1::text IS NULL OR run_id > $1) ORDER BY run_id LIMIT $2`,
+        [afterRunId, limit],
+      );
+      if (window.rows.length === 0) return { cursor: null, updated: 0 };
+      const ids = window.rows.map((r) => r.run_id);
+      let updated = 0;
+      for (const table of RUN_CHILD_TENANT_TABLES) {
+        // `table` is a compile-time constant from RUN_CHILD_TENANT_TABLES.
+        const res = await pool.query(
+          `UPDATE ${table} c SET tenant_id = r.tenant_id FROM runs r
+            WHERE c.run_id = r.run_id AND c.run_id = ANY($1::text[]) AND c.tenant_id IS NULL`,
+          [ids],
+        );
+        updated += res.rowCount ?? 0;
+      }
+      return { cursor: window.rows.length < limit ? null : ids[ids.length - 1]!, updated };
+    },
+    async backfillParentTenant(table, afterKey, limit) {
+      // ADR 1185 ISO-9 — one window of PARENT keys; each UPDATE only touches
+      // rows still NULL, so a repeated or concurrent batch is a no-op.
+      if (table === 'run_budget') {
+        // No parent row: the tenant is parsed from an autonomous bucket key
+        // (`runBudgetBucketTenant`); a deep bucket stays NULL and ages out.
+        const w = await pool.query<{ bucket: string }>(
+          `SELECT bucket FROM run_budget WHERE ($1::text IS NULL OR bucket > $1) ORDER BY bucket LIMIT $2`,
+          [afterKey, limit],
+        );
+        if (w.rows.length === 0) return { cursor: null, updated: 0 };
+        let updated = 0;
+        for (const { bucket } of w.rows) {
+          const tenant = runBudgetBucketTenant(bucket);
+          if (tenant === null) continue;
+          const r = await pool.query(`UPDATE run_budget SET tenant_id = $1 WHERE bucket = $2 AND tenant_id IS NULL`, [tenant, bucket]);
+          updated += r.rowCount ?? 0;
+        }
+        return { cursor: w.rows.length < limit ? null : w.rows[w.rows.length - 1]!.bucket, updated };
+      }
+      const parent = PARENT_TENANT_SOURCE[table];
+      // `parent.*` are compile-time constants (PARENT_TENANT_SOURCE).
+      const w = await pool.query<{ k: string; tenant_id: string }>(
+        `SELECT ${parent.key} AS k, tenant_id FROM ${parent.table} WHERE ($1::text IS NULL OR ${parent.key} > $1) ORDER BY ${parent.key} LIMIT $2`,
+        [afterKey, limit],
+      );
+      if (w.rows.length === 0) return { cursor: null, updated: 0 };
+      let updated = 0;
+      // Grouped by tenant: one UPDATE per tenant in the window, on the child's
+      // parent-key index.
+      const byTenant = new Map<string, string[]>();
+      for (const r of w.rows) {
+        if (typeof r.tenant_id !== 'string' || r.tenant_id === '') continue;
+        const keys = byTenant.get(r.tenant_id) ?? [];
+        keys.push(r.k);
+        byTenant.set(r.tenant_id, keys);
+      }
+      for (const [tenant, keys] of byTenant) {
+        const r = await pool.query(
+          `UPDATE ${table} SET tenant_id = $1 WHERE ${parent.key} = ANY($2::text[]) AND tenant_id IS NULL`,
+          [tenant, keys],
+        );
+        updated += r.rowCount ?? 0;
+      }
+      return { cursor: w.rows.length < limit ? null : w.rows[w.rows.length - 1]!.k, updated };
+    },
+    async countRowsMissingTenant() {
+      const out: Record<string, number> = {};
+      const audit = await pool.query<{ n: string }>(
+        `SELECT count(*) AS n FROM audit_log
+          WHERE tenant_id IS NULL AND jsonb_typeof(payload) = 'object' AND jsonb_typeof(payload->'tenantId') = 'string' AND payload->>'tenantId' <> ''`,
+      );
+      out.audit_log = Number(audit.rows[0]?.n ?? 0);
+      for (const table of RUN_CHILD_TENANT_TABLES) {
+        const r = await pool.query<{ n: string }>(
+          `SELECT count(*) AS n FROM ${table} c WHERE c.tenant_id IS NULL AND EXISTS (SELECT 1 FROM runs r WHERE r.run_id = c.run_id)`,
+        );
+        out[table] = Number(r.rows[0]?.n ?? 0);
+      }
+      // ADR 1185 ISO-9 — rows whose parent can still name the tenant.
+      for (const table of PARENT_TENANT_TABLES) {
+        if (table === 'run_budget') {
+          const nulls = await pool.query<{ bucket: string }>(`SELECT bucket FROM run_budget WHERE tenant_id IS NULL`);
+          out[table] = nulls.rows.filter((r) => runBudgetBucketTenant(r.bucket) !== null).length;
+          continue;
+        }
+        const parent = PARENT_TENANT_SOURCE[table];
+        const r = await pool.query<{ n: string }>(
+          `SELECT count(*) AS n FROM ${table} c WHERE c.tenant_id IS NULL AND EXISTS (SELECT 1 FROM ${parent.table} p WHERE p.${parent.key} = c.${parent.key} AND p.tenant_id IS NOT NULL AND p.tenant_id <> '')`,
+        );
+        out[table] = Number(r.rows[0]?.n ?? 0);
+      }
+      return out;
+    },
+
     async appendAudit(input) {
       await pool.query(
-        `INSERT INTO audit_log (audit_id, timestamp, principal_id, action, resource, outcome, payload)
-         VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+        `INSERT INTO audit_log (audit_id, timestamp, principal_id, action, resource, outcome, payload, tenant_id)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
         [
           randomUUID(), input.timestamp, input.principalId ?? null,
           input.action, input.resource ?? null, input.outcome ?? null,
-          input.payload ?? null,
+          input.payload ?? null, auditTenantOf(input),
         ],
       );
     },
@@ -1676,6 +2232,7 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
         resource: string | null;
         outcome: string | null;
         payload: unknown;
+        tenant_id: string | null;
       }>(sql, params);
       return rows.map((r) => ({
         auditId: r.audit_id,
@@ -1685,6 +2242,7 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
         ...(r.resource !== null ? { resource: r.resource } : {}),
         ...(r.outcome !== null ? { outcome: r.outcome } : {}),
         ...(r.payload !== null && r.payload !== undefined ? { payload: r.payload } : {}),
+        ...(r.tenant_id !== null && r.tenant_id !== undefined ? { tenantId: r.tenant_id } : {}),
       }));
     },
 
@@ -1722,8 +2280,8 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       // `presented_key` keeps the stored value when an update carries none —
       // the same property the sqlite twin gets from its COALESCE.
       await pool.query(
-        `INSERT INTO invocation_log (run_id, node_id, attempt, invocation_id, result, created_at, presented_key, llm_cache_key)
-         VALUES ($1,$2,$3,$4,$5,NOW(),$6,$7)
+        `INSERT INTO invocation_log (run_id, node_id, attempt, invocation_id, result, created_at, presented_key, llm_cache_key, tenant_id)
+         VALUES ($1,$2,$3,$4,$5,NOW(),$6,$7,(SELECT tenant_id FROM runs WHERE run_id = $1))
          ON CONFLICT (run_id, node_id, attempt, invocation_id) DO UPDATE SET
            result = EXCLUDED.result,
            created_at = EXCLUDED.created_at,
@@ -1737,8 +2295,8 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       // insert-if-absent and the stale-takeover cannot interleave between two
       // instances. `rowCount > 0` iff THIS caller now holds the claim.
       const res = await pool.query(
-        `INSERT INTO invocation_claim (run_id, node_id, invocation_id, claimed_at)
-         VALUES ($1,$2,$3,$4)
+        `INSERT INTO invocation_claim (run_id, node_id, invocation_id, claimed_at, tenant_id)
+         VALUES ($1,$2,$3,$4,(SELECT tenant_id FROM runs WHERE run_id = $1))
          ON CONFLICT (run_id, node_id, invocation_id) DO UPDATE SET claimed_at = $4
            WHERE invocation_claim.claimed_at < $5`,
         [runId, nodeId, invocationId, nowMs, nowMs - staleAfterMs],
@@ -1758,9 +2316,10 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
     // raise rather than silently collapse.
     async appendEffectEscape({ runId, nodeId, invocationId, effectKind, createdAt }) {
       await pool.query(
+        // ADR 1185 ISO-9 — `tenant_id` is the run's, read in the same statement.
         `INSERT INTO effect_escape_ledger
-           (run_id, node_id, invocation_id, effect_kind, created_at)
-         VALUES ($1,$2,$3,$4,$5)`,
+           (run_id, node_id, invocation_id, effect_kind, created_at, tenant_id)
+         VALUES ($1,$2,$3,$4,$5,(SELECT r.tenant_id FROM runs r WHERE r.run_id = $1))`,
         [runId, nodeId, invocationId, effectKind, createdAt],
       );
     },
@@ -1824,6 +2383,15 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       return rows[0]?.encrypted_record ?? null;
     },
 
+    async compareAndSwapEncryptedSecret(credentialRef, expectedRecordJson, nextRecordJson, now) {
+      const res = await pool.query(
+        `UPDATE byok_secrets SET encrypted_record = $3, updated_at = $4
+          WHERE tenant_id = '__global__' AND credential_ref = $1 AND encrypted_record = $2`,
+        [credentialRef, expectedRecordJson, nextRecordJson, now],
+      );
+      return (res.rowCount ?? 0) === 1;
+    },
+
     async deleteSecret(credentialRef) {
       await pool.query(
         `DELETE FROM byok_secrets WHERE tenant_id = '__global__' AND credential_ref = $1`,
@@ -1838,23 +2406,67 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       return rows.map((r) => r.credential_ref);
     },
 
-    async upsertTenantSecret(tenantId, credentialRef, encryptedRecordJson, now) {
+    async upsertTenantSecret(tenantId, credentialRef, encryptedRecordJson, now, expiresAt) {
+      // ADR 1202 — the upsert always writes `expires_at`, so a rewrite without
+      // one (every signed-in write) clears any expiry the row had.
       await pool.query(
-        `INSERT INTO byok_secrets (credential_ref, tenant_id, encrypted_record, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $4)
+        `INSERT INTO byok_secrets (credential_ref, tenant_id, encrypted_record, created_at, updated_at, expires_at)
+         VALUES ($1, $2, $3, $4, $4, $5::timestamptz)
          ON CONFLICT (tenant_id, credential_ref) DO UPDATE SET
            encrypted_record = EXCLUDED.encrypted_record,
-           updated_at = EXCLUDED.updated_at`,
-        [credentialRef, tenantId, encryptedRecordJson, now],
+           updated_at = EXCLUDED.updated_at,
+           expires_at = EXCLUDED.expires_at`,
+        [credentialRef, tenantId, encryptedRecordJson, now, expiresAt ?? null],
       );
     },
 
     async getTenantSecret(tenantId, credentialRef) {
       const { rows } = await pool.query<{ encrypted_record: string }>(
-        `SELECT encrypted_record FROM byok_secrets WHERE tenant_id = $1 AND credential_ref = $2`,
-        [tenantId, credentialRef],
+        `SELECT encrypted_record FROM byok_secrets
+          WHERE tenant_id = $1 AND credential_ref = $2 AND (expires_at IS NULL OR expires_at > $3::timestamptz)`,
+        [tenantId, credentialRef, new Date().toISOString()],
       );
       return rows[0]?.encrypted_record ?? null;
+    },
+
+    async getTenantSecretWithExpiry(tenantId, credentialRef) {
+      const { rows } = await pool.query<{ encrypted_record: string; expires_at: Date | string | null }>(
+        `SELECT encrypted_record, expires_at FROM byok_secrets
+          WHERE tenant_id = $1 AND credential_ref = $2 AND (expires_at IS NULL OR expires_at > $3::timestamptz)`,
+        [tenantId, credentialRef, new Date().toISOString()],
+      );
+      const row = rows[0];
+      if (!row) return null;
+      const exp = row.expires_at;
+      return { encryptedRecord: row.encrypted_record, expiresAt: exp === null ? null : new Date(exp).toISOString() };
+    },
+
+    async purgeExpiredTenantSecrets(nowIso, limit) {
+      // Never the `__global__` partition: tenant rows only, expired only. Two
+      // steps (pick a bounded batch, then delete it) so no row-value IN is
+      // needed; the delete re-checks the expiry, so a row re-set in between
+      // (new expiry) survives. `expires_at <= $n` already excludes NULL rows;
+      // no `IS NOT NULL` beside it, because pg-mem answers that conjunction
+      // through the index as empty (MEASURED).
+      const { rows } = await pool.query<{ tenant_id: string; credential_ref: string }>(
+        `SELECT tenant_id, credential_ref FROM byok_secrets
+          WHERE expires_at <= $1::timestamptz AND tenant_id <> '__global__'
+          LIMIT $2`,
+        [nowIso, limit],
+      );
+      if (rows.length === 0) return 0;
+      // Grade fix ANS-1 — delete exactly the picked (tenant, ref) PAIRS. The
+      // earlier `tenant_id = ANY($1) AND credential_ref = ANY($2)` matched the
+      // cross product of the batch's tenants and refs, so one call could delete
+      // more than `limit` rows. One parameter pair per row, OR-ed (pg-mem has no
+      // row-value IN and no multi-array unnest).
+      const pairs = rows.map((_, i) => `(tenant_id = $${2 * i + 2} AND credential_ref = $${2 * i + 3})`).join(' OR ');
+      const res = await pool.query(
+        `DELETE FROM byok_secrets
+          WHERE expires_at <= $1::timestamptz AND tenant_id <> '__global__' AND (${pairs})`,
+        [nowIso, ...rows.flatMap((r) => [r.tenant_id, r.credential_ref])],
+      );
+      return res.rowCount ?? 0;
     },
 
     async deleteTenantSecret(tenantId, credentialRef) {
@@ -1866,8 +2478,9 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
 
     async listTenantSecretRefs(tenantId) {
       const { rows } = await pool.query<{ credential_ref: string }>(
-        `SELECT credential_ref FROM byok_secrets WHERE tenant_id = $1 ORDER BY credential_ref ASC`,
-        [tenantId],
+        `SELECT credential_ref FROM byok_secrets
+          WHERE tenant_id = $1 AND (expires_at IS NULL OR expires_at > $2::timestamptz) ORDER BY credential_ref ASC`,
+        [tenantId, new Date().toISOString()],
       );
       return rows.map((r) => r.credential_ref);
     },
@@ -1880,7 +2493,7 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
     async deleteRun(runId) {
       const client = await pool.connect();
       try {
-        await client.query('BEGIN');
+        await beginTenantTx(client, 'deleteRun');
         // ADR 0889 EVD-2 — the tool-boundary capture is keyed by the run's TENANT,
         // so read it before the run row goes.
         const owner = await client.query<{ tenant_id: string }>(`SELECT tenant_id FROM runs WHERE run_id = $1`, [runId]);
@@ -2126,7 +2739,7 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       }));
     },
 
-    async pruneTerminalRuns(cutoffIso, limit) {
+    async pruneTerminalRuns(cutoffIso, limit, opts) {
       // ADR 0287 — whole-run retention: terminal runs past the cutoff go WITH
       // all their children in one transaction (never event-thinning under a
       // kept run). Racing instances may select overlapping batches; the second
@@ -2135,10 +2748,13 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       const TERMINAL = [...TERMINAL_RUN_STATUSES];
       const client = await pool.connect();
       try {
-        await client.query('BEGIN');
+        await beginTenantTx(client, 'pruneTerminalRuns', { hostJob: 'retention-prune' });
+        // ADR 1172 correction (grade-workflows) — the same keeps the run-
+        // retention sweeper honours, in the selection itself so kept rows never
+        // fill the batch: a held tenant, a pinned run, a live fork's source.
         const picked = await client.query<{ run_id: string; tenant_id: string }>(
-          `SELECT run_id, tenant_id FROM runs WHERE status = ANY($1::text[]) AND updated_at < $2 ORDER BY updated_at ASC LIMIT $3`,
-          [TERMINAL, cutoffIso, limit],
+          `SELECT r.run_id, r.tenant_id FROM runs r ${prunableRunWhere('$1', '$2', '$4')} ORDER BY r.updated_at ASC LIMIT $3`,
+          [TERMINAL, cutoffIso, limit, [...(opts?.heldTenantIds ?? [])]],
         );
         const runIds = picked.rows.map((r) => r.run_id);
         if (runIds.length === 0) {
@@ -2202,11 +2818,11 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       return r.rowCount ?? 0;
     },
 
-    async countPrunableEngineRows(cutoffIso, cutoffMs) {
+    async countPrunableEngineRows(cutoffIso, cutoffMs, opts) {
       // The same predicates as the two prunes above, counted.
       const runs = await pool.query<{ n: string }>(
-        `SELECT COUNT(*) AS n FROM runs WHERE status = ANY($1::text[]) AND updated_at < $2`,
-        [[...TERMINAL_RUN_STATUSES], cutoffIso],
+        `SELECT COUNT(*) AS n FROM runs r ${prunableRunWhere('$1', '$2', '$3')}`,
+        [[...TERMINAL_RUN_STATUSES], cutoffIso, [...(opts?.heldTenantIds ?? [])]],
       );
       const deliveries = await pool.query<{ n: string }>(
         `SELECT COUNT(*) AS n FROM webhook_deliveries WHERE status IN ('delivered','dead') AND updated_at < $1`,
@@ -2220,13 +2836,15 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       // `reassignTenant` below (same doctrine: every `tenant_id` table is covered
       // by construction — the previous hand-kept 7-table list silently orphaned
       // chat, user_agents, webhooks, messaging, and the usage meters). `audit_log`
-      // has no tenant column, so introspection excludes it naturally — security
-      // events persist past deletion BY DESIGN. Children without `tenant_id`
+      // is exempt from introspection (ADR 1165 `isTenantBulkTable`) — security
+      // events persist past deletion BY DESIGN. The run's child tables carry a
+      // `tenant_id` too (ADR 1165) but are exempt as well (STO-1: unindexed, a
+      // full scan): the run_id-keyed cascade below is what removes them. Children without `tenant_id`
       // (run-/session-/subscription-keyed) are cascaded explicitly first.
       const tables = await tenantScopedTablesPg(pool);
       const client = await pool.connect();
       try {
-        await client.query('BEGIN');
+        await beginTenantTx(client, 'deleteAllTenantData', { tenantId, hostJob: 'tenant-teardown' });
         const runRows = await client.query<{ run_id: string }>(
           `SELECT run_id FROM runs WHERE tenant_id = $1`,
           [tenantId],
@@ -2269,6 +2887,18 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
           const dr = await client.query(`DELETE FROM webhook_deliveries WHERE subscription_id = ANY($1::text[])`, [hookRows.rows.map((r) => r.subscription_id)]);
           otherRows += dr.rowCount ?? 0;
         }
+        // ADR 1185 ISO-9 — a relay device's egress queue leaves with the device,
+        // keyed by relay_id (its index), before the introspected delete below
+        // removes the devices. `relay_outbound.tenant_id` is never the key
+        // (`PARENT_TENANT_TABLES`: unindexed, and NULL on rows before mig 58).
+        const relayRows = await client.query<{ relay_id: string }>(
+          `SELECT relay_id FROM relay_devices WHERE tenant_id = $1`,
+          [tenantId],
+        );
+        if (relayRows.rows.length > 0) {
+          const ro = await client.query(`DELETE FROM relay_outbound WHERE relay_id = ANY($1::text[])`, [relayRows.rows.map((r) => r.relay_id)]);
+          otherRows += ro.rowCount ?? 0;
+        }
         const named: Record<string, number> = {};
         for (const t of tables) {
           // `t` comes from information_schema (trusted catalog), quoted defensively.
@@ -2309,7 +2939,7 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       }
     },
 
-    async reassignTenant(fromTenant, toTenant) {
+    async reassignTenant(fromTenant, toTenant, opts) {
       // ADR 0003 Phase 4c — adopt-migration (see sqlite/index.ts + tenantMigration.ts
       // for the full contract). ONE transaction: every `tenant_id` SQL table
       // (discovered by introspection — complete by construction) + a read-modify-
@@ -2317,94 +2947,207 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       // EXCLUDING the tenant-key-encoding access-control scaffolding. Atomic +
       // idempotent (a re-run finds nothing under `from`).
       const tables = await tenantScopedTablesPg(pool);
-      const client = await pool.connect();
-      try {
-        await client.query('BEGIN');
-        const counts: Record<string, number> = {};
-        for (const t of tables) {
-          // `t` comes from information_schema (trusted catalog), quoted defensively.
-          const r = await client.query(
-            `UPDATE "${t.replace(/"/g, '""')}" SET tenant_id = $1 WHERE tenant_id = $2`,
-            [toTenant, fromTenant],
+      // ADR 1180 P7 — keys whose JSONB copy Postgres refused in an earlier run
+      // of this transaction (see FoldKvJsonCopyRefused).
+      const noCopy = new Set<string>();
+      let copyNone = false;
+      const uniqueKeys = await tenantUniqueKeysPg(pool);
+      for (;;) {
+        const client = await pool.connect();
+        try {
+          await beginTenantTx(client, 'reassignTenant', { hostJob: 'tenant-fold' });
+          const counts: Record<string, number> = {};
+          const foldCollisions: Record<string, number> = {};
+          let analyticsOutboxReopened = 0;
+          // ADR 1165 STO-1 — the runs this fold moves, for the run-child re-stamp below.
+          let movedRunIds: string[] = [];
+          for (const t of tables) {
+            // ADR 1175 — resolve unique-key collisions first, or the UPDATE below
+            // throws and rolls back the whole fold. Counters are summed into the
+            // destination row; any other row keeps the destination's copy.
+            const qt = quoteIdent(t);
+            // ADR 1203 D5 (2026-12-01 correction) — a typed table answers a
+            // collision by its DECLARED policy, never the silent ADR 1175
+            // destination-wins delete: `refuse` rolls the fold back,
+            // `keep-destination` deletes the source row and counts it.
+            const typedFold = typedTableFoldPolicy(t);
+            if (typedFold !== undefined) {
+              const plan = planFoldCollisions('postgres', t, fromTenant, toTenant, typedFold === 'refuse' ? 'count' : 'delete');
+              const r = await client.query<{ n: string | number }>(plan.sql, plan.params);
+              if (typedFold === 'refuse') {
+                const n = Number(r.rows[0]?.n ?? 0);
+                if (n > 0) throw foldConflictError(t, n);
+              } else if ((r.rowCount ?? 0) > 0) {
+                foldCollisions[t] = (foldCollisions[t] ?? 0) + (r.rowCount ?? 0);
+              }
+            }
+            for (const others of typedFold !== undefined ? [] : uniqueKeys.get(t) ?? []) {
+              const match = others.length ? others.map((col) => `d.${quoteIdent(col)} IS NOT DISTINCT FROM s.${quoteIdent(col)}`).join(' AND ') : 'TRUE';
+              const sum = TENANT_FOLD_SUM_COLUMNS[t];
+              if (sum) {
+                await client.query(
+                  `UPDATE ${qt} AS d SET ${sum.map((col) => `${quoteIdent(col)} = d.${quoteIdent(col)} + s.${quoteIdent(col)}`).join(', ')}
+                     FROM ${qt} AS s WHERE d.tenant_id = $1 AND s.tenant_id = $2 AND ${match}`,
+                  [toTenant, fromTenant],
+                );
+              }
+              const dropped = await client.query(
+                `DELETE FROM ${qt} AS s WHERE s.tenant_id = $2 AND EXISTS (SELECT 1 FROM ${qt} AS d WHERE d.tenant_id = $1 AND ${match})`,
+                [toTenant, fromTenant],
+              );
+              if ((dropped.rowCount ?? 0) > 0) foldCollisions[t] = (foldCollisions[t] ?? 0) + (dropped.rowCount ?? 0);
+            }
+            if (t === 'runs') {
+              const r = await client.query<{ run_id: string }>(
+                `UPDATE runs SET tenant_id = $1 WHERE tenant_id = $2 RETURNING run_id`,
+                [toTenant, fromTenant],
+              );
+              movedRunIds = r.rows.map((row) => row.run_id);
+              counts[t] = r.rowCount ?? 0;
+              continue;
+            }
+            if (t === 'analytics_event_outbox' && opts?.reopenAnalyticsOutbox) {
+              // ADR 1192 PQ-N3 (review, PR #6455) — reopen INSIDE the fold
+              // transaction, then re-key below: the exported rows come back
+              // pending under `to` in one commit, so no exporter batch can run
+              // between a reopen and the re-key and export them again under
+              // `from` (whose files the caller purges next). A dead-lettered row
+              // (exported_at at or past the floor) stays dead-lettered.
+              const reopened = await client.query(
+                `UPDATE analytics_event_outbox SET exported_at = NULL
+                  WHERE tenant_id = $1 AND exported_at IS NOT NULL AND exported_at < $2::timestamptz`,
+                [fromTenant, ANALYTICS_DEAD_LETTER_FLOOR],
+              );
+              analyticsOutboxReopened = reopened.rowCount ?? 0;
+            }
+            // `t` comes from information_schema (trusted catalog), quoted defensively.
+            const r = await client.query(
+              `UPDATE "${t.replace(/"/g, '""')}" SET tenant_id = $1 WHERE tenant_id = $2`,
+              [toTenant, fromTenant],
+            );
+            counts[t] = r.rowCount ?? 0;
+          }
+          // GEN-1c: run_budget has no tenant_id column (introspection skips it) — move
+          // the tenant's buckets by rewriting the encoded-tenant segment; keep the
+          // TARGET on a same-window collision (its own budget wins). Counts into `counts`.
+          // Bounded to buckets that contain `from` (tenantFoldNeedles): the rewrite below
+          // needs that substring, so no bucket it would move is dropped.
+          const [fromNeedle, fromJsonNeedle] = tenantFoldNeedles(fromTenant);
+          const budgetRows = await client.query<{ bucket: string; window_start: number; count: number }>(
+            `SELECT bucket, window_start, count FROM run_budget WHERE strpos(bucket, $1) > 0`,
+            [fromNeedle],
           );
-          counts[t] = r.rowCount ?? 0;
-        }
-        // GEN-1c: run_budget has no tenant_id column (introspection skips it) — move
-        // the tenant's buckets by rewriting the encoded-tenant segment; keep the
-        // TARGET on a same-window collision (its own budget wins). Counts into `counts`.
-        // Bounded to buckets that contain `from` (tenantFoldNeedles): the rewrite below
-        // needs that substring, so no bucket it would move is dropped.
-        const [fromNeedle, fromJsonNeedle] = tenantFoldNeedles(fromTenant);
-        const budgetRows = await client.query<{ bucket: string; window_start: number; count: number }>(
-          `SELECT bucket, window_start, count FROM run_budget WHERE strpos(bucket, $1) > 0`,
-          [fromNeedle],
-        );
-        let runBudgetMoved = 0;
-        for (const r of budgetRows.rows) {
-          const nb = rekeyTenantSegment(r.bucket, fromTenant, toTenant);
-          if (nb === r.bucket) continue;
-          await client.query(
-            `INSERT INTO run_budget (bucket, window_start, count) VALUES ($1, $2, $3) ON CONFLICT (bucket) DO NOTHING`,
-            [nb, r.window_start, r.count],
+          let runBudgetMoved = 0;
+          for (const r of budgetRows.rows) {
+            const nb = rekeyTenantSegment(r.bucket, fromTenant, toTenant);
+            if (nb === r.bucket) continue;
+            await client.query(
+              `INSERT INTO run_budget (bucket, window_start, count, tenant_id) VALUES ($1, $2, $3, $4) ON CONFLICT (bucket) DO NOTHING`,
+              [nb, r.window_start, r.count, toTenant],
+            );
+            await client.query(`DELETE FROM run_budget WHERE bucket = $1`, [r.bucket]);
+            runBudgetMoved++;
+          }
+          if (runBudgetMoved > 0) counts.run_budget = runBudgetMoved;
+          // host-ext KV: content re-key IN PLACE (tenantId/orgId value) + GEN-1b
+          // tenant-embedded KEY move (primary PK rows + `hostextidx:` markers).
+          // Excludes the access-control scaffolding in BOTH keyspaces (re-seeded at
+          // the destination via ensurePersonalWorkspace, never moved). `planHostExtRekey`
+          // decides each row's action purely; see tenantMigration.ts for the semantics.
+          const now = new Date().toISOString();
+          // Only rows whose key or value text contains `from` (tenantFoldNeedles
+          // proves this is a superset of what planHostExtRekey rewrites). This used to read
+          // the WHOLE table and parse every value on each adoption (KT-AUTH-2 follow-up).
+          const kv = await client.query<{ k: string; v: string; ns: string | null; tenant_id: string | null; expires_at: string | null }>(
+            `SELECT k, v, ns, tenant_id, expires_at FROM host_ext_kv
+             WHERE k NOT LIKE 'hostext:access-orgs:%'    AND k NOT LIKE 'hostext:access-members:%'
+               AND k NOT LIKE 'hostextidx:access-orgs:%' AND k NOT LIKE 'hostextidx:access-members:%'
+               AND (strpos(k, $1) > 0 OR strpos(v, $2) > 0)`,
+            [fromNeedle, fromJsonNeedle],
           );
-          await client.query(`DELETE FROM run_budget WHERE bucket = $1`, [r.bucket]);
-          runBudgetMoved++;
-        }
-        if (runBudgetMoved > 0) counts.run_budget = runBudgetMoved;
-        // host-ext KV: content re-key IN PLACE (tenantId/orgId value) + GEN-1b
-        // tenant-embedded KEY move (primary PK rows + `hostextidx:` markers).
-        // Excludes the access-control scaffolding in BOTH keyspaces (re-seeded at
-        // the destination via ensurePersonalWorkspace, never moved). `planHostExtRekey`
-        // decides each row's action purely; see tenantMigration.ts for the semantics.
-        const now = new Date().toISOString();
-        // Only rows whose key or value text contains `from` (tenantFoldNeedles
-        // proves this is a superset of what planHostExtRekey rewrites). This used to read
-        // the WHOLE table and parse every value on each adoption (KT-AUTH-2 follow-up).
-        const kv = await client.query<{ k: string; v: string }>(
-          `SELECT k, v FROM host_ext_kv
-           WHERE k NOT LIKE 'hostext:access-orgs:%'    AND k NOT LIKE 'hostext:access-members:%'
-             AND k NOT LIKE 'hostextidx:access-orgs:%' AND k NOT LIKE 'hostextidx:access-members:%'
-             AND (strpos(k, $1) > 0 OR strpos(v, $2) > 0)`,
-          [fromNeedle, fromJsonNeedle],
-        );
-        let hostExt = 0;
-        let hostExtKeysRekeyed = 0;
-        let hostExtKeysDeduped = 0;
-        for (const row of kv.rows) {
-          const action = planHostExtRekey(row.k, row.v, fromTenant, toTenant);
-          if (action.kind === 'none') continue;
-          if (action.kind === 'value') {
-            await client.query(`UPDATE host_ext_kv SET v = $1, updated_at = $2 WHERE k = $3`, [
-              action.v, now, row.k,
-            ]);
-            hostExt++;
+          let hostExt = 0;
+          let hostExtKeysRekeyed = 0;
+          let hostExtKeysDeduped = 0;
+          for (const row of kv.rows) {
+            const action = planHostExtRekey(row.k, row.v, fromTenant, toTenant);
+            if (action.kind === 'none') continue;
+            // ADR 1180 P2 — a fold moves the row to `toTenant`, so a `tenant_id`
+            // stamp of `fromTenant` moves with it (a stale stamp would name the
+            // wrong tenant); `ns`/`expires_at` carry over, and `version` bumps.
+            // KV-2 (grade-data): the stamp is computed in SQL from the row AS IT IS
+            // NOW, never from the value read above. The ns/tenant backfill can stamp
+            // the row between that read and this write, and writing the read value
+            // back would put NULL over the backfill's stamp.
+            // ADR 1180 P7 — the rewritten value's JSONB copy replaces the old one.
+            const destKey = action.kind === 'value' ? row.k : action.k;
+            const copy = !copyNone && !noCopy.has(destKey) && kvJsonCopyEligible(action.v);
+            const foldWrite = async <R>(q: Promise<R>): Promise<R> => {
+              try { return await q; } catch (err) {
+                if (copy && isJsonbRefusal(err)) {
+                  const code = typeof err === 'object' && err !== null && typeof (err as { code?: unknown }).code === 'string' ? String((err as { code: string }).code) : 'unknown';
+                  throw new FoldKvJsonCopyRefused(destKey, code, Buffer.byteLength(action.v, 'utf8'));
+                }
+                throw err;
+              }
+            };
+            if (action.kind === 'value') {
+              await foldWrite(client.query(
+                `UPDATE host_ext_kv SET v = $1, updated_at = $2,
+                   tenant_id = CASE WHEN tenant_id = $4 THEN $5 ELSE tenant_id END,
+                   version = version + 1,
+                   v_json = ${kvJsonCopyExpr(1, 6)}
+                 WHERE k = $3`,
+                [action.v, now, row.k, fromTenant, toTenant, copy],
+              ));
+              hostExt++;
+              continue;
+            }
+            // move: keep the destination's own row on collision (fold dedup), then
+            // drop the source key either way. The new row's stamps come from the
+            // source row as it is now (KV-2), not from the read above.
+            const ins = await foldWrite(client.query(
+              `INSERT INTO host_ext_kv (k, v, updated_at, ns, tenant_id, expires_at, version, v_json)
+               SELECT $1, $2, $3, ns, CASE WHEN tenant_id = $5 THEN $6 ELSE tenant_id END, expires_at, 1, ${KV_JSON_COPY_OF_2}
+                 FROM host_ext_kv WHERE k = $4
+               ON CONFLICT (k) DO NOTHING`,
+              [action.k, action.v, now, row.k, fromTenant, toTenant, copy],
+            ));
+            await client.query(`DELETE FROM host_ext_kv WHERE k = $1`, [row.k]);
+            if ((ins.rowCount ?? 0) > 0) hostExtKeysRekeyed++; else hostExtKeysDeduped++;
+          }
+
+          // ADR 1165 STO-1/STO-2 — LAST, after `runs` moved: re-stamp the moved
+          // runs' children by run_id (see restampRunChildrenPg).
+          Object.assign(counts, await restampRunChildrenPg(client, toTenant, movedRunIds));
+          // ADR 1185 ISO-9 — the same for the parent-tenant tables, from their
+          // parents (which have all moved by now).
+          Object.assign(counts, await restampParentTenantTablesPg(client, toTenant, movedRunIds));
+          await client.query('COMMIT');
+          if (Object.keys(foldCollisions).length > 0) log.info('tenant_fold_collisions', { foldCollisions });
+          return {
+            tables: counts,
+            hostExt,
+            hostExtKeysRekeyed,
+            hostExtKeysDeduped,
+            foldCollisions,
+            ...(opts?.reopenAnalyticsOutbox ? { analyticsOutboxReopened } : {}),
+            runs: counts.runs ?? 0,
+            workflows: counts.workflows ?? 0,
+            notifications: counts.notifications ?? 0,
+            pushSubscriptions: counts.push_subscriptions ?? 0,
+          };
+        } catch (err) {
+          await client.query('ROLLBACK').catch(() => {});
+          if (err instanceof FoldKvJsonCopyRefused) {
+            if (noCopy.size >= FOLD_KV_JSON_RETRIES) copyNone = true;
+            noCopy.add(err.key);
+            log.warn('kv_json_copy_refused_in_fold', { code: err.code, bytes: err.bytes, retrying: true });
             continue;
           }
-          // move: keep the destination's own row on collision (fold dedup), then
-          // drop the source key either way.
-          const ins = await client.query(
-            `INSERT INTO host_ext_kv (k, v, updated_at) VALUES ($1, $2, $3) ON CONFLICT (k) DO NOTHING`,
-            [action.k, action.v, now],
-          );
-          await client.query(`DELETE FROM host_ext_kv WHERE k = $1`, [row.k]);
-          if ((ins.rowCount ?? 0) > 0) hostExtKeysRekeyed++; else hostExtKeysDeduped++;
+          throw err;
+        } finally {
+          client.release();
         }
-        await client.query('COMMIT');
-        return {
-          tables: counts,
-          hostExt,
-          hostExtKeysRekeyed,
-          hostExtKeysDeduped,
-          runs: counts.runs ?? 0,
-          workflows: counts.workflows ?? 0,
-          notifications: counts.notifications ?? 0,
-          pushSubscriptions: counts.push_subscriptions ?? 0,
-        };
-      } catch (err) {
-        await client.query('ROLLBACK').catch(() => {});
-        throw err;
-      } finally {
-        client.release();
       }
     },
 
@@ -2482,6 +3225,18 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
            stt_bytes = media_provider_usage.stt_bytes + EXCLUDED.stt_bytes`,
         [tenantId, dateUtc, ttsChars, sttBytes],
       );
+    },
+
+    async listUsageForBucket(bucket) {
+      // ADR 1170 P2 — DSAR export path. Exact bucket match, never a LIKE.
+      const managed = await pool.query<{ provider_id: string; date: string; input_tokens: number | string; output_tokens: number | string }>(
+        `SELECT provider_id, date, input_tokens, output_tokens FROM managed_provider_usage WHERE tenant_id = $1 ORDER BY date, provider_id`, [bucket]);
+      const media = await pool.query<{ date: string; tts_chars: number | string; stt_bytes: number | string }>(
+        `SELECT date, tts_chars, stt_bytes FROM media_provider_usage WHERE tenant_id = $1 ORDER BY date`, [bucket]);
+      return {
+        managed: managed.rows.map((r) => ({ providerId: r.provider_id, dateUtc: String(r.date), inputTokens: Number(r.input_tokens), outputTokens: Number(r.output_tokens) })),
+        media: media.rows.map((r) => ({ dateUtc: String(r.date), ttsChars: Number(r.tts_chars), sttBytes: Number(r.stt_bytes) })),
+      };
     },
 
     async getMediaUsage(tenantId, dateUtc) {
@@ -2763,13 +3518,14 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       // row level instead of racing on read-then-write.
       const client = await pool.connect();
       try {
-        await client.query('BEGIN');
+        // ADR 1189 — the tenant setting rides the session lock below.
+        const fold = await beginTenantTxFolded(client, 'appendChatMessage');
         // Stamp strictly after the session's newest message so same-ms
         // appends list in append order (`chatMessageOrder.ts`). The xact lock
         // serialises appends to ONE session: without it two READ COMMITTED
         // transactions read the same head and mint the same stamp. Key 2
         // keeps it apart from the per-run lock (`hashtext(runId), 1`).
-        await client.query('SELECT pg_advisory_xact_lock(hashtext($1), 2)', [record.sessionId]);
+        await client.query(`SELECT pg_advisory_xact_lock(hashtext($1), 2)${fold.sql(2)}`, [record.sessionId, ...fold.params]);
         const headRes = await client.query<{ head: Date | null }>(
           'SELECT MAX(created_at) AS head FROM chat_messages WHERE session_id = $1',
           [record.sessionId],
@@ -2777,8 +3533,9 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
         const head = headRes.rows[0]?.head ?? null;
         const createdAt = nextChatMessageCreatedAt(record.createdAt, head ? head.toISOString() : null);
         await client.query(
-          `INSERT INTO chat_messages (message_id, session_id, role, content, meta, author_subject, created_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+          // ADR 1185 ISO-9 — `tenant_id` is the session's, read in the same statement.
+          `INSERT INTO chat_messages (message_id, session_id, role, content, meta, author_subject, created_at, tenant_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, (SELECT s.tenant_id FROM chat_sessions s WHERE s.session_id = $2))`,
           [
             record.messageId,
             record.sessionId,
@@ -2833,6 +3590,25 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
         [tenantId, [...authorRefs], meta, replacementAuthor, at],
       );
       return res.rowCount ?? res.rows.length;
+    },
+
+    // ADR 1170 P2 — the read mirror of the redact above (same tenant join, same ANY).
+    async listChatMessagesByAuthor(tenantId, authorRefs, limit = 10_001) {
+      if (!tenantId || authorRefs.length === 0) return [];
+      const res = await pool.query<{ message_id: string; session_id: string; role: string; content: string; meta: string | null; author_subject: string | null; created_at: string | Date }>(
+        `SELECT m.message_id, m.session_id, m.role, m.content, m.meta, m.author_subject, m.created_at
+           FROM chat_messages m
+           JOIN chat_sessions s ON s.session_id = m.session_id
+          WHERE s.tenant_id = $1 AND m.author_subject = ANY($2::text[])
+          ORDER BY m.created_at ASC, m.message_id ASC LIMIT $3`,
+        [tenantId, [...authorRefs], limit],
+      );
+      return res.rows.map((row) => ({
+        messageId: row.message_id, sessionId: row.session_id,
+        role: row.role as 'user' | 'assistant' | 'system' | 'workflow_run',
+        content: row.content, meta: row.meta, authorSubject: row.author_subject,
+        createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
+      }));
     },
 
     async getChatMessageAuthor(sessionId, messageId) {
@@ -3060,6 +3836,21 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
         [tenantId, subjectKey],
       );
       return r.rowCount ?? 0;
+    },
+
+    // ADR 1170 P2 — the read mirror of the delete above (same WHERE clause).
+    async listNotificationsForSubject(tenantId, subjectKey, limit = 10_001) {
+      if (!tenantId || !subjectKey) return [];
+      const r = await pool.query<Row>(
+        `SELECT * FROM notifications
+          WHERE tenant_id = $1
+            AND (recipient_user_id = $2
+              OR metadata->>'actorId' = $2
+              OR metadata->>'recipientId' = $2)
+          ORDER BY created_at DESC LIMIT $3`,
+        [tenantId, subjectKey, limit],
+      );
+      return r.rows.map(rowToNotification);
     },
 
     async insertPushSubscription(record) {
@@ -3305,12 +4096,15 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       );
       return rows.map(rowToRelayDevicePg);
     },
-    async consumeRunBudget(bucket, windowStart) {
+    async consumeRunBudget(bucket, windowStart, tenantId) {
+      // ADR 1185 ISO-9 — stamp `tenant_id`; a row already stamped keeps it, and a
+      // NULL one (written before mig 58) takes the stamp on its next consume.
       const { rows } = await pool.query<{ count: string }>(
-        `INSERT INTO run_budget (bucket, window_start, count) VALUES ($1, $2, 1)
-         ON CONFLICT (bucket) DO UPDATE SET count = run_budget.count + 1
+        `INSERT INTO run_budget (bucket, window_start, count, tenant_id) VALUES ($1, $2, 1, $3)
+         ON CONFLICT (bucket) DO UPDATE SET count = run_budget.count + 1,
+           tenant_id = COALESCE(run_budget.tenant_id, EXCLUDED.tenant_id)
          RETURNING count`,
-        [bucket, windowStart],
+        [bucket, windowStart, tenantId ?? null],
       );
       // INSERT … RETURNING always yields exactly one row; default defensively.
       return rows[0] ? Number(rows[0].count) : 0;
@@ -3350,8 +4144,10 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
     },
     async enqueueRelayOutbound(record) {
       await pool.query(
-        `INSERT INTO relay_outbound (egress_id, relay_id, channel, conversation_id, text, reply_to_message_id, enqueued_at, extra)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+        // ADR 1185 ISO-9 — `tenant_id` is the relay device's, read in the same
+        // statement (NULL for a relay with no device row, never a guess).
+        `INSERT INTO relay_outbound (egress_id, relay_id, channel, conversation_id, text, reply_to_message_id, enqueued_at, extra, tenant_id)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,(SELECT d.tenant_id FROM relay_devices d WHERE d.relay_id = $2))`,
         [record.egressId, record.relayId, record.channel, record.conversationId, record.text, record.replyToMessageId ?? null, record.enqueuedAt, egressExtraJson(record)],
       );
     },
@@ -3611,23 +4407,39 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       return (r.rowCount ?? 0) > 0;
     },
 
-    async kvGet(key) {
-      const { rows } = await pool.query<{ v: string }>(`SELECT v FROM host_ext_kv WHERE k = $1`, [key]);
-      return rows[0]?.v ?? null;
+    async kvGet(key, onVersion) {
+      // ADR 1180 P5 — the version rides the same single-row read (one more
+      // column). BIGINT arrives as a string from node-postgres.
+      const { rows } = await pool.query<{ v: string; version: string }>(`SELECT v, version FROM host_ext_kv WHERE k = $1`, [key]);
+      const r = rows[0];
+      if (!r) return null;
+      onVersion?.(Number(r.version));
+      return r.v;
     },
-    async kvSet(key, value) {
-      await pool.query(
-        `INSERT INTO host_ext_kv (k, v, updated_at) VALUES ($1, $2, $3)
-         ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v, updated_at = EXCLUDED.updated_at`,
-        [key, value, new Date().toISOString()],
-      );
+    async kvSet(key, value, meta) {
+      // ADR 1180 P2 — `version` is bumped here, by the database, on every write;
+      // an omitted meta field keeps the stored stamp (COALESCE), never clears it.
+      // ADR 1180 P7 — `v_json` is REPLACED on every write (never COALESCEd: a
+      // stale copy of an older value would be wrong), NULL for a non-JSON value.
+      const ts = new Date().toISOString();
+      await withKvJsonCopy(value, (copy) => pool.query(
+        `INSERT INTO host_ext_kv (k, v, updated_at, ns, tenant_id, expires_at, version, v_json)
+         VALUES ($1, $2, $3, $4, $5, $6, 1, ${KV_JSON_COPY_OF_2})
+         ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v, updated_at = EXCLUDED.updated_at,
+           ns = COALESCE(EXCLUDED.ns, host_ext_kv.ns),
+           tenant_id = COALESCE(EXCLUDED.tenant_id, host_ext_kv.tenant_id),
+           expires_at = COALESCE(EXCLUDED.expires_at, host_ext_kv.expires_at),
+           version = host_ext_kv.version + 1, v_json = EXCLUDED.v_json`,
+        [key, value, ts, ...kvMetaParams(meta), copy],
+      ));
     },
-    async kvList(keyPrefix) {
+    async kvList(keyPrefix, onVersion) {
       const escaped = keyPrefix.replace(/[\\%_]/g, '\\$&');
-      const { rows } = await pool.query<{ k: string; v: string }>(
-        `SELECT k, v FROM host_ext_kv WHERE k LIKE $1 ESCAPE '\\' ORDER BY k`,
+      const { rows } = await pool.query<{ k: string; v: string; version: string }>(
+        `SELECT k, v, version FROM host_ext_kv WHERE k LIKE $1 ESCAPE '\\' ORDER BY k`,
         [`${escaped}%`],
       );
+      if (onVersion) for (const r of rows) onVersion(r.k, Number(r.version)); // ADR 1180 P5
       return rows.map((r) => ({ key: r.k, value: r.v }));
     },
     async kvListPage(keyPrefix, { after, limit }) {
@@ -3660,6 +4472,155 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
         totalRows: Number(r.total_rows), tenantsAtOrOver: r.over,
       }));
     },
+    async kvNamespaceStats(collectionPrefixes) {
+      // ADR 1180 P1 — one aggregate over the table; only groups come back. The
+      // grouping rule is `kvGroupOf` (kvNamespaceStats.ts), expressed as SQL.
+      const reg = kvPrefixRegistry(collectionPrefixes);
+      const { rows } = await pool.query<{ key_prefix: string; kind: 'registered' | 'unregistered' | 'other'; rows: string; bytes: string; max_bytes: string; oldest: string | null }>(
+        pgKvNamespaceStatsSql(reg),
+        [[...reg.prefixes]],
+      );
+      const size = await pool.query<{ n: string }>(`SELECT pg_total_relation_size('host_ext_kv')::bigint AS n`);
+      const n = size.rows[0]?.n;
+      return {
+        groups: sortKvPrefixStats(rows.map((r) => ({
+          keyPrefix: r.key_prefix, kind: r.kind, rows: Number(r.rows), bytes: Number(r.bytes),
+          maxBytes: Number(r.max_bytes), oldestUpdatedAt: r.oldest,
+        }))),
+        tableBytes: n === undefined ? null : Number(n),
+      };
+    },
+    async dbIsolationPosture() {
+      // ADR 1185 ISO-12 (observe half) — catalog reads only (isolationPosture.ts).
+      return readPgIsolationPosture(pool);
+    },
+    async kvListUnstamped({ after, limit, tenantNamespaces, tenantOnly, maxBytes }) {
+      // ADR 1180 P3 — byte order (`~>~` / `~<~`, the `kvListPage` order), so
+      // the backfill's cursor resumes exactly on the next page. KV-3: also the
+      // rows of a tenantOf namespace with `ns` set but `tenant_id` NULL.
+      const tns = [...(tenantNamespaces ?? [])];
+      const tenantMissing = `(tenant_id IS NULL AND ns = ANY($3::text[]))`;
+      const where = tenantOnly ? tenantMissing : `(ns IS NULL OR ${tenantMissing})`;
+      // KV-NEW-1 — the KVJ-1 cap: a value over `maxBytes` is never read
+      // (`octet_length` of a TOASTed value comes from the TOAST pointer).
+      const { rows } = await pool.query<{ k: string; v: string | null; version: string; updated_at: string; ns: string | null }>(
+        `SELECT k, CASE WHEN $4::bigint IS NULL OR octet_length(v) <= $4::bigint THEN v END AS v, version, updated_at, ns
+           FROM host_ext_kv WHERE ${where} AND k ~>~ $1 ORDER BY k USING ~<~ LIMIT $2`,
+        [after ?? '', Math.max(0, Math.floor(limit)), tns, maxBytes === undefined ? null : Math.max(0, Math.floor(maxBytes))],
+      );
+      return rows.map((r) => ({ key: r.k, value: r.v ?? '', version: Number(r.version), updatedAt: r.updated_at, ns: r.ns, ...(r.v === null ? { oversize: true } : {}) }));
+    },
+    async kvStampBatch(stamps) {
+      // ADR 1180 P3 — a stamp is not a write: `v`, `updated_at` and `version`
+      // are untouched, so no concurrent CAS holder's view goes stale. Only NULL
+      // columns are filled; the tenant half also needs the row unchanged since
+      // it was read (its value is what the tenant came from). One statement.
+      const use = stamps.filter((x) => x.ns.length > 0);
+      if (use.length === 0) return 0;
+      const res = await pool.query(
+        `UPDATE host_ext_kv h SET ns = COALESCE(h.ns, s.ns),
+           tenant_id = CASE WHEN h.tenant_id IS NULL AND h.version = s.ver AND h.updated_at = s.upd THEN s.tid ELSE h.tenant_id END
+          FROM unnest($1::text[], $2::text[], $3::text[], $4::bigint[], $5::text[]) AS s(k, ns, tid, ver, upd)
+         WHERE h.k = s.k`,
+        [
+          use.map((x) => x.key),
+          use.map((x) => x.ns),
+          use.map((x) => (typeof x.tenantId === 'string' && x.tenantId.length > 0 ? x.tenantId : null)),
+          use.map((x) => String(x.expect.version)),
+          use.map((x) => x.expect.updatedAt),
+        ],
+      );
+      return res.rowCount ?? 0;
+    },
+    async kvCountUnstamped(collectionPrefixes) {
+      // ADR 1180 P3 — "starts with a registered prefix" is exactly the
+      // registered case of `kvGroupOf` (a key that starts with `hostext:<n>:`
+      // always has a segment after it), so LIKE ANY matches what a batch stamps.
+      const reg = kvPrefixRegistry(collectionPrefixes);
+      if (reg.prefixes.size === 0) return 0;
+      const patterns = [...reg.prefixes].map((p) => `${p.replace(/[\\%_]/g, '\\$&')}%`);
+      const { rows } = await pool.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM host_ext_kv WHERE ns IS NULL AND k LIKE ANY ($1::text[])`,
+        [patterns],
+      );
+      return rows[0]?.n ?? 0;
+    },
+    async kvListWithoutJsonCopy({ after, limit, maxBytes }) {
+      // ADR 1180 P7 — the P3 page shape and order, over NULL `v_json`.
+      // KVJ-1 — with `maxBytes`, a value over the cap is never read: CAD mesh
+      // rows reach 4 MB, so a 200-row page could pull ~800 MB and an OOM would
+      // resume at the same cursor on every boot. `octet_length` of a TOASTed
+      // value reads its size from the TOAST pointer, not the value.
+      const { rows } = await pool.query<{ k: string; v: string; version: string; updated_at: string; ns: string | null }>(
+        `SELECT k, v, version, updated_at, ns FROM host_ext_kv
+          WHERE v_json IS NULL AND k ~>~ $1 AND ($3::bigint IS NULL OR octet_length(v) <= $3::bigint)
+          ORDER BY k USING ~<~ LIMIT $2`,
+        [after ?? '', Math.max(0, Math.floor(limit)), maxBytes === undefined ? null : Math.max(0, Math.floor(maxBytes))],
+      );
+      return rows.map((r) => ({ key: r.k, value: r.v, version: Number(r.version), updatedAt: r.updated_at, ns: r.ns }));
+    },
+    async kvCountJsonCopyTooLarge({ after, upTo, maxBytes }) {
+      // KVJ-1 — the rows the capped page above left out, in that page's range.
+      const { rows } = await pool.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM host_ext_kv
+          WHERE v_json IS NULL AND octet_length(v) > $1::bigint AND k ~>~ $2
+            AND ($3::text IS NULL OR k ~<=~ $3::text)`,
+        [Math.max(0, Math.floor(maxBytes)), after ?? '', upTo ?? null],
+      );
+      return rows[0]?.n ?? 0;
+    },
+    async kvFillJsonCopyBatch(keys) {
+      // ADR 1180 P7 — a copy is not a write: only `v_json` changes. The cast
+      // reads the row's own `v` in this statement (under the row lock, re-read
+      // if a concurrent write lands first), so the copy is always of the value
+      // the row holds now, whatever the job read. One statement per batch; if
+      // Postgres refuses one value's cast the whole statement wrote nothing, so
+      // the batch is retried one row at a time and the refused row is skipped
+      // (it stays NULL). The size cap is checked on the row's CURRENT `v` here
+      // too (`octet_length` counts UTF-8 bytes, as the writers do), so a
+      // concurrent rewrite to an oversized value is never copied.
+      if (keys.length === 0) return 0;
+      const maxBytes = kvJsonCopyMaxBytes();
+      const fill = async (batch: readonly string[]): Promise<number> => (await pool.query(
+        `UPDATE host_ext_kv SET v_json = v::jsonb
+          WHERE k = ANY($1::text[]) AND v_json IS NULL AND octet_length(v) <= $2`,
+        [batch, maxBytes],
+      )).rowCount ?? 0;
+      try {
+        return await fill(keys);
+      } catch (err) {
+        if (!isJsonbRefusal(err)) throw err;
+      }
+      let n = 0;
+      for (const one of keys) {
+        try { n += await fill([one]); } catch (err) { if (!isJsonbRefusal(err)) throw err; }
+      }
+      return n;
+    },
+    async kvCountWithoutJsonCopy() {
+      // Rows over the size cap never get a copy, so they are not counted (a
+      // count they kept up would cost every pass a re-check).
+      // KVJ-6 — `octet_length` first (cheap: the TOAST pointer), and the rows
+      // the writers' own rule refuses for good (a `\u0000` or surrogate escape,
+      // `kvJsonCopy.ts`) are left out, so `remaining()` can reach 0. A value
+      // that starts like JSON but does not parse still counts: SQL cannot tell
+      // without the cast this count must not run.
+      const { rows } = await pool.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM host_ext_kv
+          WHERE v_json IS NULL AND octet_length(v) <= $1 AND (v LIKE '{%' OR v LIKE '[%')
+            AND v !~ $2`,
+        [kvJsonCopyMaxBytes(), KV_JSON_COPY_REFUSED_ESCAPE_SQL],
+      );
+      return rows[0]?.n ?? 0;
+    },
+    async kvCountOlderThan(keyPrefix, beforeIso) {
+      const escaped = keyPrefix.replace(/[\\%_]/g, '\\$&');
+      const { rows } = await pool.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM host_ext_kv WHERE k LIKE $1 ESCAPE '\\' AND updated_at < $2`,
+        [`${escaped}%`, beforeIso],
+      );
+      return rows[0]?.n ?? 0;
+    },
     async kvCount(keyPrefix) {
       const escaped = keyPrefix.replace(/[\\%_]/g, '\\$&');
       const { rows } = await pool.query<{ n: number }>(
@@ -3668,43 +4629,183 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       );
       return rows[0]?.n ?? 0;
     },
-    async kvListContaining(keyPrefix, needle) {
+    async kvListContaining(keyPrefix, needle, limit) {
       const esc = (s: string): string => s.replace(/[\\%_]/g, '\\$&');
+      const bounded = limit !== undefined && Number.isInteger(limit) && limit > 0;
       const { rows } = await pool.query<{ k: string; v: string }>(
-        `SELECT k, v FROM host_ext_kv WHERE k LIKE $1 ESCAPE '\\' AND v LIKE $2 ESCAPE '\\' ORDER BY k`,
-        [`${esc(keyPrefix)}%`, `%${esc(needle)}%`],
+        // DEL-4 — `USING ~<~`: the order the `text_pattern_ops` index walks, so a
+        // LIMITed read stops in the index (the same byte order as kvListPage).
+        `SELECT k, v FROM host_ext_kv WHERE k LIKE $1 ESCAPE '\\' AND v LIKE $2 ESCAPE '\\' ORDER BY k USING ~<~${bounded ? ' LIMIT $3' : ''}`,
+        bounded ? [`${esc(keyPrefix)}%`, `%${esc(needle)}%`, limit] : [`${esc(keyPrefix)}%`, `%${esc(needle)}%`],
       );
       return rows.map((r) => ({ key: r.k, value: r.v }));
+    },
+    async kvScanContaining(keyPrefix, needle, { limit, scanCap, timeoutMs, tenantId, excludePrefixes }) {
+      // ADR 1191 review H3 — the key RANGE is cut at `scanCap` first: an
+      // ordered range scan of `host_ext_kv_k_pattern` (`USING ~<~`, as
+      // kvListPage) that stops at the cap; only that slice is filtered by
+      // `needle`. Both statements run in one short transaction under
+      // `SET LOCAL statement_timeout` when `timeoutMs` is given, so a probe can
+      // never outlive the caller's remaining wall budget.
+      const esc = (s: string): string => s.replace(/[\\%_]/g, '\\$&');
+      const cap = Math.max(0, Math.floor(scanCap));
+      const lim = Math.max(0, Math.floor(limit));
+      const like = `${esc(keyPrefix)}%`;
+      // DEL-9 / TDW-5 — the tenant stamp and the child ranges narrow the RANGE
+      // itself (before the cap), as extra parameters after the fixed four.
+      const extra: unknown[] = [];
+      let narrow = '';
+      if (tenantId !== undefined) { extra.push(tenantId); narrow += ` AND (tenant_id = $${4 + extra.length} OR tenant_id IS NULL)`; }
+      if (excludePrefixes && excludePrefixes.length > 0) {
+        extra.push(excludePrefixes.map((p) => `${esc(p)}%`));
+        narrow += ` AND NOT (k LIKE ANY($${4 + extra.length}::text[]))`;
+      }
+      // The count statement binds `like`, cap+1, then the same extras at $3…;
+      // renumber the extras' placeholders for it.
+      const narrowCount = narrow.replace(/\$(\d+)/g, (_m, n: string) => `$${Number(n) - 2}`);
+      const client = await pool.connect();
+      try {
+        // TXC-4 — through beginTenantTx like every other adapter transaction,
+        // so the scan carries the caller's scope (a named host job).
+        await beginTenantTx(client, 'kvScanContaining');
+        if (timeoutMs !== undefined && Number.isFinite(timeoutMs)) {
+          // SET takes no bind parameter; the value is a clamped integer.
+          await client.query(`SET LOCAL statement_timeout = ${Math.max(1, Math.floor(timeoutMs))}`);
+        }
+        const { rows } = await client.query<{ k: string; v: string }>(
+          `SELECT k, v FROM (SELECT k, v FROM host_ext_kv WHERE k LIKE $1 ESCAPE '\\'${narrow} ORDER BY k USING ~<~ LIMIT $2) s
+            WHERE v LIKE $3 ESCAPE '\\' ORDER BY k USING ~<~ LIMIT $4`,
+          [like, cap, `%${esc(needle)}%`, lim, ...extra],
+        );
+        const counted = await client.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM (SELECT 1 FROM host_ext_kv WHERE k LIKE $1 ESCAPE '\\'${narrowCount} ORDER BY k USING ~<~ LIMIT $2) s`,
+          [like, cap + 1, ...extra],
+        );
+        await client.query('COMMIT');
+        return { rows: rows.map((r) => ({ key: r.k, value: r.v })), scanned: counted.rows[0]?.n ?? 0 };
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw err;
+      } finally {
+        client.release();
+      }
     },
     async kvDelete(key) {
       const { rowCount } = await pool.query(`DELETE FROM host_ext_kv WHERE k = $1`, [key]);
       return (rowCount ?? 0) > 0;
     },
-    async kvCompareAndDelete(key, expected) {
-      const { rowCount } = await pool.query('DELETE FROM host_ext_kv WHERE k = $1 AND v = $2', [key, expected]);
+    async kvCompareAndDelete(key, expected, expectedVersion) {
+      // ADR 1180 P5 — a version, when given, is checked IN ADDITION to the text.
+      const { rowCount } = expectedVersion === undefined
+        ? await pool.query('DELETE FROM host_ext_kv WHERE k = $1 AND v = $2', [key, expected])
+        : await pool.query('DELETE FROM host_ext_kv WHERE k = $1 AND v = $2 AND version = $3', [key, expected, expectedVersion]);
       return (rowCount ?? 0) > 0;
     },
-    async kvCompareAndSwap(key, expected, next) {
+    async kvCompareAndSwap(key, expected, next, meta, expectedVersion) {
       const ts = new Date().toISOString();
+      const [ns, tenantId, expiresAt] = kvMetaParams(meta);
       if (expected === null) {
         // Swap only if absent: INSERT … ON CONFLICT DO NOTHING is atomic.
-        const ins = await pool.query<{ v: string }>(
-          `INSERT INTO host_ext_kv (k, v, updated_at) VALUES ($1, $2, $3)
+        const ins = await withKvJsonCopy(next, (copy) => pool.query<{ v: string }>(
+          `INSERT INTO host_ext_kv (k, v, updated_at, ns, tenant_id, expires_at, version, v_json)
+           VALUES ($1, $2, $3, $4, $5, $6, 1, ${KV_JSON_COPY_OF_2})
            ON CONFLICT (k) DO NOTHING RETURNING v`,
-          [key, next, ts],
-        );
+          [key, next, ts, ns, tenantId, expiresAt, copy],
+        ));
         if ((ins.rowCount ?? 0) > 0) return { swapped: true, actual: next };
         const cur = await pool.query<{ v: string }>(`SELECT v FROM host_ext_kv WHERE k = $1`, [key]);
         return { swapped: false, actual: cur.rows[0]?.v ?? null };
       }
-      // Swap only if the current value matches: a single guarded UPDATE.
-      const upd = await pool.query<{ v: string }>(
-        `UPDATE host_ext_kv SET v = $3, updated_at = $4 WHERE k = $1 AND v = $2 RETURNING v`,
-        [key, expected, next, ts],
-      );
+      // Swap only if the current value matches: a single guarded UPDATE that
+      // bumps `version` (ADR 1180 P2). ADR 1180 P5: with `expectedVersion` the
+      // guard is text AND version; without it, text only, exactly as before.
+      // ADR 1180 P7: `v_json` is the copy of `next` ($3), flagged by $8.
+      const setClause = `UPDATE host_ext_kv SET v = $3, updated_at = $4,
+           ns = COALESCE($5::text, ns), tenant_id = COALESCE($6::text, tenant_id),
+           expires_at = COALESCE($7::text, expires_at), version = version + 1,
+           v_json = ${kvJsonCopyExpr(3, 8)}`;
+      const upd = await withKvJsonCopy(next, (copy) => expectedVersion === undefined
+        ? pool.query<{ v: string }>(
+          `${setClause} WHERE k = $1 AND v = $2 RETURNING v`,
+          [key, expected, next, ts, ns, tenantId, expiresAt, copy],
+        )
+        : pool.query<{ v: string }>(
+          `${setClause} WHERE k = $1 AND v = $2 AND version = $9 RETURNING v`,
+          [key, expected, next, ts, ns, tenantId, expiresAt, copy, expectedVersion],
+        ));
       if ((upd.rowCount ?? 0) > 0) return { swapped: true, actual: next };
       const cur = await pool.query<{ v: string }>(`SELECT v FROM host_ext_kv WHERE k = $1`, [key]);
       return { swapped: false, actual: cur.rows[0]?.v ?? null };
+    },
+
+    // ── ADR 1203 — typed tables (the `tables` port) ──
+    // SQL comes from the shared planner (`storage/typedTable.ts`), the same one
+    // the SQLite adapter runs. Each write is one statement inside an ADR 1189
+    // tenant-stamped transaction (`beginTenantTx` → `resolveTxScope`, D5).
+    // `version` is the table's sequence (D6): a lost insert or swap writes no
+    // row, and a gap in the sequence is harmless.
+    async tableGet(def, tenantId, id) {
+      const g = planGet('postgres', def, tenantId, id);
+      const { rows } = await pool.query<Record<string, unknown>>(g.sql, g.params);
+      return rows[0] ? decodeRecord('postgres', def, rows[0]) : null;
+    },
+    async tableInsert(def, row) {
+      const w = planInsert('postgres', def, row, new Date().toISOString());
+      const raw = await typedTableWrite(pool, 'tableInsert', row.tenantId, w);
+      return raw ? decodeRecord('postgres', def, raw) : null;
+    },
+    async tablePut(def, row, opts) {
+      const now = new Date().toISOString();
+      const w = opts?.expectedVersion === undefined
+        ? planUpsert('postgres', def, row, now)
+        : planSwap('postgres', def, row, opts.expectedVersion, now);
+      const raw = await typedTableWrite(pool, 'tablePut', row.tenantId, w);
+      return raw ? decodeRecord('postgres', def, raw) : null;
+    },
+    async tableDelete(def, tenantId, id, opts) {
+      const d = planDelete('postgres', def, tenantId, id, opts?.expectedVersion);
+      const client = await pool.connect();
+      try {
+        await beginTenantTx(client, 'tableDelete', { tenantId });
+        const r = await client.query(d.sql, d.params);
+        await client.query('COMMIT');
+        return (r.rowCount ?? 0) > 0;
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => { /* connection already broken */ });
+        throw err;
+      } finally {
+        client.release();
+      }
+    },
+    async tableQuery(def, tenantId, query) {
+      const plan = planQuery('postgres', def, tenantId, query);
+      const { rows } = await pool.query<Record<string, unknown>>(plan.sql, plan.params);
+      return pageOf(def, plan, rows);
+    },
+    async tableCount(def, tenantId, filter) {
+      const c = planCount('postgres', def, tenantId, filter);
+      const { rows } = await pool.query<{ n: string | number }>(c.sql, c.params);
+      return Number(rows[0]?.n ?? 0);
+    },
+    async tablePurgeBefore(def, tenantId, cutoff, opts) {
+      const sel = planPurgeSelect('postgres', def, tenantId, cutoff, opts.limit);
+      const client = await pool.connect();
+      try {
+        await beginTenantTx(client, 'tablePurgeBefore', { tenantId });
+        const { rows } = await client.query<{ id: string }>(sel.sql, sel.params);
+        let deleted = 0;
+        if (rows.length > 0) {
+          const d = planDeleteIds('postgres', def, tenantId, rows.map((r) => r.id));
+          deleted = (await client.query(d.sql, d.params)).rowCount ?? 0;
+        }
+        await client.query('COMMIT');
+        return deleted;
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => { /* connection already broken */ });
+        throw err;
+      } finally {
+        client.release();
+      }
     },
 
     async publish(channel, payload) {
@@ -3712,6 +4813,21 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
     },
     async subscribe(channel, handler) {
       return pubsub.subscribe(channel, handler);
+    },
+
+    // ADR 1163 — the app-migration lock. A dedicated connection holds the
+    // session advisory lock for the whole of `fn`; `fn` itself uses the pool.
+    async withMigrationLock(fn, opts) {
+      const lockClient = await pool.connect();
+      try {
+        return await withAdvisoryLock(lockClient, APP_MIGRATION_LOCK_ID, fn, {
+          ...(opts?.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+          onWait: () => log.info('pg_app_migration_waiting', { note: 'another instance holds the app-migration lock' }),
+          onUnavailable: (reason) => log.warn('pg_migration_lock_unavailable', { reason, note: 'this database has no advisory locks; app migrations run unlocked' }),
+        });
+      } finally {
+        lockClient.release();
+      }
     },
 
     // ── app metadata (ADR 0052) ──
@@ -3731,6 +4847,8 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
     async close() {
       pubsub.close();
       poolPressure.stop();
+      stopRlsShadowRetry();
+      await rlsShadowReconcileSettled();
       await pool.end();
     },
   };
@@ -3883,6 +5001,121 @@ function rowToDeliveryLogPg(r: Row): DeliveryLogRecord {
  *  sqlite): every still-open request about it reads `run-deleted`, unread →
  *  read. Runs inside the delete's own transaction, on the ADR 1114 partial
  *  index `(tenant_id, run_id) WHERE interrupt_id IS NOT NULL`. */
+type IdemClaimInput = Parameters<Storage['claimIdempotentResponse']>[0];
+
+/**
+ * ADR 0549 / ADR 1194 I1 — the ledger claim, run on `client` inside the caller's
+ * transaction (which holds the (tenant, key) advisory lock).
+ *
+ * The namespace a new row is NOT inserted under is read first: a row there was
+ * written by the other side of a rolling deploy (I2 writes canonical, I1 and
+ * pre-I1 write legacy) and decides the outcome against ITS digest. Otherwise
+ * one statement decides, so there is no window between "is there a row" and
+ * "what does it say": the INSERT wins or the ON CONFLICT DO NOTHING loses, and
+ * only the loser reads.
+ */
+async function claimIdempotentResponseIn(client: PoolClient, input: IdemClaimInput): Promise<IdempotentClaim> {
+  const claimExpiresAt = new Date(Date.parse(input.createdAt) + input.leaseMs).toISOString();
+  const canonical = { endpoint: input.endpoint, requestDigest: input.requestDigest };
+  const legacy = input.legacy ? { endpoint: input.legacy.endpoint, requestDigest: input.legacy.requestDigest } : undefined;
+  const insertNs = legacy && input.legacy!.insertHere ? legacy : canonical;
+  const otherNs = legacy ? (insertNs === legacy ? canonical : legacy) : undefined;
+  const selectRow = async (endpoint: string) => (await client.query(
+    `SELECT request_digest, state, response_status, response_body, claim_token, claim_expires_at
+       FROM idempotent_response
+      WHERE tenant_id = $1 AND endpoint_id = $2 AND idempotency_key = $3`,
+    [input.tenantId, endpoint, input.key],
+  )).rows;
+  if (otherNs) {
+    const other = await selectRow(otherNs.endpoint);
+    if (other.length > 0) return decideIdempotentRow(client, input, otherNs, other[0]!, claimExpiresAt);
+  }
+  const firstToken = randomUUID();
+  const insert = () => client.query(
+    `INSERT INTO idempotent_response
+       (tenant_id, endpoint_id, idempotency_key, request_digest, state,
+        claim_token, claim_expires_at, created_at, updated_at)
+     VALUES ($1,$2,$3,$4,'pending',$5,$6::timestamptz,$7::timestamptz,$7::timestamptz)
+     ON CONFLICT (tenant_id, endpoint_id, idempotency_key) DO NOTHING
+     RETURNING idempotency_key`,
+    [input.tenantId, insertNs.endpoint, input.key, insertNs.requestDigest, firstToken, claimExpiresAt, input.createdAt],
+  );
+  const ins = await insert();
+  if (ins.rowCount === 1) return { outcome: 'claimed', claimToken: firstToken, claimedAs: insertNs.endpoint };
+  const rows = await selectRow(insertNs.endpoint);
+  // NOT "reachable only when a row exists" — that comment was wrong, and the
+  // `!` it justified was a 500 waiting for a race.
+  //
+  // The INSERT conflicted, so a row existed at THAT instant. Between the
+  // conflict and this SELECT the winner can finish and its `finally` can
+  // release the pending row (`DELETE ... WHERE claim_token = ...`), leaving
+  // this read empty. The advisory lock does not close this: a pre-I1 binary
+  // (ADR 1194) takes no lock. `rows[0]!` then made `r.request_digest` throw a
+  // TypeError, and the caller got a 500 for a request that should simply have
+  // re-claimed. SQLite is immune — its claim is one transaction.
+  //
+  // The row vanishing means nobody owns the key any more, so the honest
+  // answer is to try the claim again. Bounded to ONE retry: a second empty
+  // read means something other than a race is happening, and a loop here
+  // would turn a storage anomaly into a hot spin on the request path.
+  if (rows.length === 0) {
+    const retry = await insert();
+    if (retry.rowCount === 1) return { outcome: 'claimed', claimToken: firstToken, claimedAs: insertNs.endpoint };
+    const again = await selectRow(insertNs.endpoint);
+    if (again.length === 0) {
+      throw new Error(
+        'idempotent_response row vanished twice between conflict and read — the claim keyspace is not behaving as a keyspace',
+      );
+    }
+    rows.push(again[0]);
+  }
+  return decideIdempotentRow(client, input, insertNs, rows[0]!, claimExpiresAt);
+}
+
+/** Decide a claim against a row that exists in namespace `ns`; never inserts. */
+async function decideIdempotentRow(
+  client: PoolClient,
+  input: IdemClaimInput,
+  ns: { endpoint: string; requestDigest: string },
+  r: Record<string, unknown>,
+  claimExpiresAt: string,
+): Promise<IdempotentClaim> {
+  if ((r.request_digest as string) !== ns.requestDigest) return { outcome: 'mismatch' };
+  if ((r.state as string) === 'completed') {
+    return {
+      outcome: 'replay',
+      responseStatus: (r.response_status as number | null) ?? 200,
+      responseBody: (r.response_body as string | null) ?? '',
+    };
+  }
+  // ADR 0549 P1 — pending. An EXPIRED lease means the holder is dead (a
+  // live one cannot outlive a lease derived from the request timeout), so
+  // reclaim. The `claim_token IS NOT DISTINCT FROM` predicate is the
+  // compare-and-set — two callers racing to reclaim the same dead claim
+  // cannot both win, and it tolerates a NULL token on legacy rows.
+  const reclaimToken = randomUUID();
+  const re = await client.query(
+    `UPDATE idempotent_response
+        SET claim_token = $4, claim_expires_at = $5::timestamptz, updated_at = $6::timestamptz
+      WHERE tenant_id = $1 AND endpoint_id = $2 AND idempotency_key = $3
+        AND state = 'pending'
+        AND claim_expires_at < $6::timestamptz
+        AND claim_token IS NOT DISTINCT FROM $7
+      RETURNING idempotency_key`,
+    [
+      input.tenantId, ns.endpoint, input.key,
+      reclaimToken, claimExpiresAt, input.createdAt,
+      (r.claim_token as string | null),
+    ],
+  );
+  // `reclaimed` distinguishes THIS branch from a first claim for ADR 0556
+  // P1's recovery signal — the CAS predicate above is what makes it a fact
+  // rather than an assumption. Must match the SQLite adapter exactly; the
+  // adapter-parity suite is what holds the two together.
+  if (re.rowCount === 1) return { outcome: 'claimed', claimToken: reclaimToken, claimedAs: ns.endpoint, reclaimed: true };
+  return { outcome: 'in-flight' };
+}
+
 async function stampDeletedRunRequests(client: PoolClient, tenantId: string, runId: string, at: string = new Date().toISOString()): Promise<number> {
   const res = await client.query(
     `UPDATE notifications

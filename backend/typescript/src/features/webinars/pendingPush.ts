@@ -14,8 +14,10 @@
  */
 import { randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { registerRetentionPurger, purgeRowsByAge } from '../../host/retentionPurger.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 
 export interface PendingRegistrantPush {
@@ -44,6 +46,9 @@ const pending = new DurableCollection<PendingRegistrantPush>(
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('webinars:pending-push', { // ADR 1169 P2
+  owner: 'webinars', description: 'A webinar registrant the forms sink could not push to the provider, queued for an operator to drain: email, name, event and drain attempts', tenantKey: 'indexed', pii: ['email', 'name', 'key'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no fixed window in code; deleted when drained, and a tenant confidential-pii retention policy, when set, purges rows older than it' }, references: [{ field: 'eventId', target: 'webinars:event', onDelete: 'cascade' }],
+});
 
 const keyOf = (tenantId: string, eventId: string, email: string): string => `${tenantId}:${eventId}:${email.toLowerCase()}`;
 
@@ -98,6 +103,16 @@ export async function deletePendingPush(tenantId: string, eventId: string, email
   await pending.delete(keyOf(tenantId, eventId, email)).catch(() => undefined);
 }
 
+/** ADR 1169 RI-10 — a deleted webinar takes its queued registrant pushes with it
+ *  (raw emails queued for an event that no longer exists). Returns the count. */
+export async function deletePendingPushesForEvent(tenantId: string, orgId: string, eventId: string): Promise<number> {
+  let n = 0;
+  for (const r of await pending.listByPrefix(`${tenantId}:${eventId}:`)) {
+    if (r.tenantId === tenantId && r.orgId === orgId && r.eventId === eventId && (await pending.delete(r.key).catch(() => false))) n++;
+  }
+  return n;
+}
+
 /** Per-event pending counts in one scan (the WEB-1 batch discipline). */
 export async function pendingPushCounts(tenantId: string, orgId: string): Promise<Map<string, number>> {
   const out = new Map<string, number>();
@@ -135,3 +150,28 @@ export async function eraseSubjectPendingPushes(tenantId: string, subjectKey: st
   }
 }
 registerSubjectEraser(eraseSubjectPendingPushes);
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectPendingPushes`, matched
+ * the SAME way (this tenant's rows, the key forms case-folded against `email`):
+ *  - `webinarPendingRegistrations`: each webinar registration of the person still
+ *    waiting to be pushed to the provider: the event, their email and name, when
+ *    it was queued and how many pushes failed. The provider's last error text and
+ *    the page's row handle are left out.
+ * Read only.
+ */
+export async function exportSubjectPendingPushes(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms, raw } = subjectKeyForms(subjectKey);
+  const emails = new Set([...forms, raw].map((f) => f.toLowerCase()));
+  const out = (await pending.listByPrefix(`${tenantId}:`))
+    .filter((r) => r.tenantId === tenantId && emails.has(r.email.toLowerCase()))
+    .sort((a, b) => a.queuedAt.localeCompare(b.queuedAt) || a.key.localeCompare(b.key))
+    .map((r) => ({
+      orgId: r.orgId, eventId: r.eventId, providerEventId: r.providerEventId, email: r.email,
+      ...(r.name !== undefined ? { name: r.name } : {}), queuedAt: r.queuedAt,
+      ...(r.attempts !== undefined ? { attempts: r.attempts } : {}), ...(r.lastAttemptAt ? { lastAttemptAt: r.lastAttemptAt } : {}),
+    }));
+  return out.length ? { webinarPendingRegistrations: out } : {};
+}
+registerSubjectExporter(exportSubjectPendingPushes, { mirrors: ['eraseSubjectPendingPushes'] });

@@ -92,10 +92,11 @@ async function childRuns(parentRunId: string): Promise<RunRecord[]> {
 }
 
 // v2 corpus `$defs`, from the package (RFC 0145 G2), whole document registered so internal $refs resolve.
-const V2 = corpusSchema('v2/run-event-payloads.schema.json') as { $defs: Record<string, object> };
+const V2 = corpusSchema('run-event-payloads.schema.json') as { $defs: Record<string, object> };
 const ajv = new Ajv2020({ strict: false, allErrors: true });
-for (const s of ['v2/ids.schema.json', 'v2/subject.schema.json', 'v2/credential-reference.schema.json', 'v2/suspend-request.schema.json', 'v2/orchestrator-decision.schema.json']) {
-  try { ajv.addSchema(corpusSchema(s) as object); } catch { /* not every major ships every file; a missing $ref fails the compile below loudly */ }
+for (const s of ['ids.schema.json', 'subject.schema.json', 'credential-reference.schema.json', 'suspend-request.schema.json', 'orchestrator-decision.schema.json']) {
+  const doc = corpusSchema(s) as object; // a missing file throws here, loudly
+  try { ajv.addSchema(doc); } catch { /* already registered by $id */ }
 }
 ajv.addSchema(V2, 'v2payloads');
 /**

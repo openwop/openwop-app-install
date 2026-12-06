@@ -33,11 +33,13 @@
  */
 import { randomUUID } from 'node:crypto';
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { OpenwopError } from '../types.js';
 import { cleanString } from './boundedStrings.js';
 import { declarePiiFields } from './dataClassification.js';
 import { appendAudit, listChainTail, AUDIT_KIND_GOVERNANCE_DECISION } from './auditChainService.js';
 import { registerSubjectEraser } from './subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 import { subjectKeyForms } from './subjectErasureRedaction.js';
 import { getRetentionHold } from './retentionHold.js';
 import { createLogger } from '../observability/logger.js';
@@ -108,13 +110,22 @@ export interface CollaboratorGrant {
 declarePiiFields('externalCollaborators.collaborator', ['email', 'displayName', 'company']);
 
 const collaborators = new DurableCollection<ExternalCollaborator>('extcollab:c', (c) => c.collaboratorId, undefined, (c) => c.tenantId);
+declareCollection('extcollab:c', { // ADR 1169 P2
+  owner: 'host', description: 'One outside collaborator (vendor, freelancer or client stakeholder) invited into a client org: email, name, company, status, mode, the bound user and who invited them', tenantKey: 'indexed', pii: ['email', 'displayName', 'company', 'boundUserId', 'createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until erased or its org collaboration is purged' },
+});
 const grants = new DurableCollection<CollaboratorGrant>('extcollab:g', (g) => g.grantId, undefined, (g) => g.tenantId);
+declareCollection('extcollab:g', { // ADR 1169 P2
+  owner: 'host', description: 'One time-boxed grant giving an outside collaborator actions on one resource, with who granted, renewed or revoked it', tenantKey: 'indexed', pii: ['createdBy', 'revokedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept after expiry or revocation as the record of what was shared' }, references: [{ field: 'collaboratorId', target: 'extcollab:c', onDelete: 'cascade' }],
+});
 /** The cross-agency index by bound user: one row per binding, keyed
  *  `<boundUserId>::<collaboratorId>`, so a person's bindings are a bounded prefix
  *  read (erasure now; the vendor's "Shared with me" in P2). It holds ids only, and
  *  the home tenant stores nothing about the agency. */
 interface BoundIndexRow { key: string; boundUserId: string; collaboratorId: string; tenantId: string }
 const boundIndex = new DurableCollection<BoundIndexRow>('extcollab:bound', (r) => r.key, undefined, (r) => r.tenantId);
+declareCollection('extcollab:bound', { // ADR 1169 P2
+  owner: 'host', description: 'The index from a bound user to each outside-collaborator record they hold, across agencies', tenantKey: 'indexed', pii: ['boundUserId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'derived from its collaborator row; deleted with the binding' }, references: [{ field: 'collaboratorId', target: 'extcollab:c', onDelete: 'cascade' }],
+});
 const boundKey = (userId: string, collaboratorId: string): string => `${userId}::${collaboratorId}`;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -1261,3 +1272,66 @@ export async function eraseExternalCollaboratorSubject(tenantId: string, subject
   return { rowsTouched };
 }
 registerSubjectEraser(eraseExternalCollaboratorSubject);
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseExternalCollaboratorSubject`,
+ * for THIS tenant's rows only. The eraser's home-tenant half reaches records
+ * other agencies hold about the person (the cross-agency bound index); an export
+ * asked of one workspace never reads another workspace's rows, so that half is
+ * not exported here. Each agency exports its own records when asked.
+ *  - `externalCollaboratorRecords`: this workspace's collaborator records for
+ *    the person's email (accepted or not): client org, kind, name, company,
+ *    status, mode, their bound user id, when. An inviter who is someone else is
+ *    `other-participant`.
+ *  - `externalCollaboratorGrants`: the grants on those records: resource,
+ *    actions, expiry, status, audience, when. A granter or revoker who is
+ *    someone else is `other-participant`.
+ *  - `externalCollaboratorGrantsActed`: grants the person created or revoked
+ *    for someone else's record: resource, actions, expiry, status, their role.
+ *    The collaborator is `other-participant`.
+ *  - `externalCollaboratorsInvited`: records the person created for someone
+ *    else: client org, kind, status, when. The invitee is `other-participant`.
+ * Rows other features keep about a record (the erase hooks: intake, invite
+ * links) are those features' own and are not read here. Read only.
+ */
+export async function exportExternalCollaboratorSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const forms = new Set(subjectKeyForms(subjectKey).forms);
+  const emails = emailForms(forms);
+  const who = (v: string | undefined): string | undefined => (v === undefined ? undefined : forms.has(v) ? v : 'other-participant');
+  const all = (await collaborators.listForTenantIndexed(tenantId)).filter((c) => c.tenantId === tenantId)
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.collaboratorId.localeCompare(b.collaboratorId));
+  const mine = all.filter((c) => emails.has(c.email));
+  const mineIds = new Set(mine.map((c) => c.collaboratorId));
+  const allGrants = (await grants.listForTenantIndexed(tenantId)).filter((g) => g.tenantId === tenantId)
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.grantId.localeCompare(b.grantId));
+  const grantView = (g: CollaboratorGrant): Record<string, unknown> => ({
+    grantId: g.grantId, orgId: g.orgId, resource: g.resource, actions: g.actions, expiresAt: g.expiresAt, status: g.status,
+    ...(g.audience !== undefined ? { audience: g.audience } : {}), createdAt: g.createdAt,
+    ...(g.renewedAt ? { renewedAt: g.renewedAt } : {}), ...(g.revokedAt ? { revokedAt: g.revokedAt } : {}),
+  });
+  const records = mine.map((c) => ({
+    collaboratorId: c.collaboratorId, orgId: c.orgId, kind: c.kind, email: c.email, displayName: c.displayName,
+    ...(c.company ? { company: c.company } : {}), status: c.status, mode: c.mode,
+    ...(c.boundUserId ? { boundUserId: c.boundUserId } : {}), createdBy: who(c.createdBy), createdAt: c.createdAt, updatedAt: c.updatedAt,
+  }));
+  const onRecords = allGrants.filter((g) => mineIds.has(g.collaboratorId)).map((g) => ({
+    ...grantView(g), collaboratorId: g.collaboratorId, createdBy: who(g.createdBy), ...(g.revokedBy !== undefined ? { revokedBy: who(g.revokedBy) } : {}),
+  }));
+  const acted = allGrants.filter((g) => !mineIds.has(g.collaboratorId) && (forms.has(g.createdBy) || (g.revokedBy !== undefined && forms.has(g.revokedBy))))
+    .map((g) => ({
+      ...grantView(g), collaborator: 'other-participant',
+      ...(forms.has(g.createdBy) ? { createdBy: g.createdBy } : {}),
+      ...(g.revokedBy !== undefined && forms.has(g.revokedBy) ? { revokedBy: g.revokedBy } : {}),
+    }));
+  const invited = all.filter((c) => !mineIds.has(c.collaboratorId) && forms.has(c.createdBy)).map((c) => ({
+    orgId: c.orgId, kind: c.kind, status: c.status, collaborator: 'other-participant', createdBy: c.createdBy, createdAt: c.createdAt,
+  }));
+  return {
+    ...(records.length ? { externalCollaboratorRecords: records } : {}),
+    ...(onRecords.length ? { externalCollaboratorGrants: onRecords } : {}),
+    ...(acted.length ? { externalCollaboratorGrantsActed: acted } : {}),
+    ...(invited.length ? { externalCollaboratorsInvited: invited } : {}),
+  };
+}
+registerSubjectExporter(exportExternalCollaboratorSubject, { mirrors: ['eraseExternalCollaboratorSubject'] });

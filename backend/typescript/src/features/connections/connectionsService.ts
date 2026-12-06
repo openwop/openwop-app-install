@@ -16,6 +16,7 @@
 import { randomUUID } from 'node:crypto';
 import { OpenwopError } from '../../types.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { registerTenantIndexAdoption } from '../../host/tenantIndexAdoption.js';
 import { setSecret, resolveSecret, removeSecret } from '../../byok/secretResolver.js';
 import { registerCredentialRefConsumer } from '../../host/credentialRefRegistry.js';
@@ -26,7 +27,7 @@ import { delegationOf, isDelegatedSubject } from '../../host/delegatedSubject.js
 import { isProviderAllowed } from '../../host/governanceService.js';
 import { getProvider, type CredentialKind } from './providerRegistry.js';
 import { invalidateMcpCacheForPrincipal, invalidateMcpCacheForTenant } from '../../host/mcpClientCache.js';
-import { refreshAccessToken, deletePendingAuthFor, type OAuthTokenMaterial } from './oauthFlow.js';
+import { refreshAccessToken, deletePendingAuthFor, isTransientTokenError, type OAuthTokenMaterial, type RefreshFailureReason } from './oauthFlow.js';
 import { mintServiceAccountToken, evictServiceAccountToken } from './serviceAccountJwt.js';
 import { getUser, getUserByPrincipal } from '../users/usersService.js';
 import { OWNED_REF_PREFIXES } from '../../byok/refNamespaces.js';
@@ -69,9 +70,47 @@ export interface Connection {
    *  provider's `apiHosts` when set (`setConnectionDataSource`) AND again on every
    *  call. Absent ⇒ the connection is not a data source. Kept across a re-consent. */
   dataSource?: { baseUrl: string; updatedAt: string };
+  /** ADR 1214 D2 — the last refresh failed transiently (the provider was unreachable),
+   *  so the row stayed `active`. `attempts` counts consecutive transient failures;
+   *  `nextAttemptAt` is when the next refresh may call the provider (D3's backoff).
+   *  Cleared by the next successful refresh. Never holds a provider body or a token. */
+  lastRefreshFailure?: RefreshFailure;
+}
+
+/** ADR 1214 D2 — see `Connection.lastRefreshFailure`. */
+export interface RefreshFailure {
+  at: string;
+  attempts: number;
+  reason: RefreshFailureReason;
+  nextAttemptAt: string;
+}
+
+/** ADR 1214 D6 — `off` restores the pre-1214 behaviour: every refresh failure means
+ *  `needs-reconsent`, with no backoff. Read per call, so `update-env.sh` flips it. */
+function transientRefreshRetryEnabled(): boolean {
+  return process.env.OPENWOP_OAUTH_REFRESH_RETRY !== 'off';
+}
+
+/** ADR 1214 D3 — capped exponential backoff with jitter: a random delay in
+ *  `[base/2, base]`, `base = min(60 s × 2^(attempts−1), 30 min)`. */
+const REFRESH_BACKOFF_BASE_MS = 60_000;
+const REFRESH_BACKOFF_CAP_MS = 30 * 60_000;
+export function refreshBackoffMs(attempts: number, random: () => number = Math.random): number {
+  const base = Math.min(REFRESH_BACKOFF_BASE_MS * 2 ** Math.max(0, attempts - 1), REFRESH_BACKOFF_CAP_MS);
+  return Math.round(base / 2 + random() * (base / 2));
+}
+
+/** ADR 1214 D3 — may a refresh of this row call the provider now? False while a
+ *  transient failure's backoff is running. */
+function refreshAllowedNow(c: Pick<Connection, 'lastRefreshFailure'>, nowMs: number = Date.now()): boolean {
+  const next = c.lastRefreshFailure?.nextAttemptAt;
+  return !transientRefreshRetryEnabled() || next === undefined || new Date(next).getTime() <= nowMs;
 }
 
 const store = new DurableCollection<Connection>('connections:connection', (c) => c.connectionId, undefined, (c) => c.tenantId);
+declareCollection('connections:connection', { // ADR 1169 P2
+  owner: 'connections', description: 'A credential connection of a tenant: provider, kind, label, scopes, status, the consenting user or the org, the provider account it was granted by, expiry, generation and data-source base URL; the secret itself is held in the secret store', tenantKey: 'indexed', pii: ['userId', 'displayName', 'externalSubject'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the connection is revoked or deleted' },
+});
 // ADR 0866 — the tenant index is trusted only once the hourly reconcile has verified
 // it, so a row written by a pre-index revision during a deploy is never invisible.
 registerTenantIndexAdoption('connections:connection', store);
@@ -107,6 +146,9 @@ interface SecretTombstone {
 const TOMBSTONE_LIVE_ROW_GRACE_MS = 60 * 60_000;
 // tenantOf: tenant teardown reaches a tombstone the way it reaches the tenant's secrets.
 const tombstones = new DurableCollection<SecretTombstone>('connections:secret-tombstone', (t) => t.connectionId, undefined, (t) => t.tenantId);
+declareCollection('connections:secret-tombstone', { // ADR 1169 P2
+  owner: 'connections', description: 'A marker for a connection secret whose removal has not yet succeeded, with the owning user', tenantKey: 'indexed', pii: ['userId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no fixed window; deleted once the secret removal succeeds, or an hour after write when its connection still exists' },
+});
 
 /** In-flight token refreshes, keyed by connectionId, so concurrent resolves of
  *  the same expired token share ONE refresh instead of each minting (and the
@@ -420,7 +462,7 @@ function invalidateMcpForConnection(connection: Connection): void {
  *  `needs-reconsent` instead of re-failing on every tick. */
 async function patchConnection(
   connectionId: string,
-  patch: Partial<Pick<Connection, 'status' | 'expiresAt'>>,
+  patch: Partial<Pick<Connection, 'status' | 'expiresAt' | 'lastRefreshFailure'>>,
   /** ADR 0780 D3.2 — the generation the caller's decision was made against; a
    *  row that has been re-consented since is left alone. */
   generation?: string,
@@ -850,12 +892,16 @@ export async function resolveConnectionCredential(input: ResolveCredentialInput 
  *  - `insufficient_scope`  one resolves with fewer scopes;
  *  - `expired`             the Subject's own connection exists but its refresh
  *                          failed terminally (now, or on an earlier attempt);
+ *  - `unavailable`         the Subject's own connection is `active`, but its token
+ *                          expired and the provider could not be reached to refresh
+ *                          it (ADR 1214 D2). Reconnecting does not fix this;
  *  - `missing`             nothing resolves.
  */
 export type CredentialStatus =
   | { status: 'ok'; connectionId: string }
   | { status: 'insufficient_scope'; connectionId: string }
   | { status: 'expired'; connectionId: string }
+  | { status: 'unavailable'; connectionId: string }
   | { status: 'missing' };
 
 export async function credentialStatusFor(input: {
@@ -883,6 +929,7 @@ export async function credentialStatusFor(input: {
       if (own) break;
     }
     if (own && (own.status === 'needs-reconsent' || own.status === 'expired')) return { status: 'expired', connectionId: own.connectionId };
+    if (own && own.status === 'active' && own.lastRefreshFailure) return { status: 'unavailable', connectionId: own.connectionId };
   }
   return { status: 'missing' };
 }
@@ -1037,6 +1084,10 @@ async function liveSecretFor(input: Connection, tenantId: string): Promise<strin
     return null;
   }
 
+  // ADR 1214 D3 — while a transient failure's backoff runs, nobody calls the
+  // provider: not a run step, not the daemon. One retry layer, paced by the backoff.
+  if (!refreshAllowedNow(connection)) return stillValidToken(material);
+
   // Single-flight: concurrent resolves of the same expired connection coalesce
   // onto one refresh (FEAT-3). The warm-refresh daemon pre-empts most expiries,
   // but a burst of parallel node executions can still race here.
@@ -1047,13 +1098,20 @@ async function liveSecretFor(input: Connection, tenantId: string): Promise<strin
   const generation = connection.generation;
   const promise = (async (): Promise<string | null> => {
     try {
-      return await refreshAndWriteBack(connection, tenantId, refreshToken, material.scopes, generation);
+      return await refreshAndWriteBack(connection, tenantId, refreshToken, material.scopes, generation, material);
     } finally {
       inFlightRefresh.delete(connection.connectionId);
     }
   })();
   inFlightRefresh.set(connection.connectionId, promise);
   return promise;
+}
+
+/** ADR 1214 D2 — the stored access token if it has not actually expired yet (the
+ *  refresh runs `TOKEN_REFRESH_SKEW_MS` early), else null. */
+function stillValidToken(material: Pick<OAuthTokenMaterial, 'accessToken' | 'expiresAt'>): string | null {
+  if (!material.expiresAt) return null;
+  return new Date(material.expiresAt).getTime() > Date.now() ? material.accessToken : null;
 }
 
 function safeJson(raw: string): unknown {
@@ -1067,11 +1125,30 @@ async function refreshAndWriteBack(
   refreshToken: string,
   scopes: string[],
   generation: string | undefined,
+  material: Pick<OAuthTokenMaterial, 'accessToken' | 'expiresAt'>,
 ): Promise<string | null> {
   let refreshed: OAuthTokenMaterial;
   try {
     refreshed = await refreshAccessToken({ provider: connection.provider, refreshToken, scopes });
   } catch (err) {
+    // ADR 1214 D2 — a provider that could not be reached has not revoked anything.
+    // Keep the row `active`, record the failure and back off (D3); hand back the
+    // stored token while it still works. Asking the person to reconnect would send
+    // them into the same outage.
+    if (transientRefreshRetryEnabled() && isTransientTokenError(err)) {
+      const attempts = (connection.lastRefreshFailure?.attempts ?? 0) + 1;
+      const at = Date.now();
+      log.warn('oauth_refresh_transient_failure', { connectionId: connection.connectionId, provider: connection.provider, reason: err.reason, attempts });
+      await patchConnection(connection.connectionId, {
+        lastRefreshFailure: { at: new Date(at).toISOString(), attempts, reason: err.reason, nextAttemptAt: new Date(at + refreshBackoffMs(attempts)).toISOString() },
+      }, generation);
+      return stillValidToken(material);
+    }
+    // ADR 1214 D5 — a refusal right after a transient failure may be a rotated
+    // refresh token whose response was lost. Logged apart from a real revocation.
+    if (connection.lastRefreshFailure && typeof err === 'object' && err !== null && (err as { oauthError?: unknown }).oauthError === 'invalid_grant') {
+      log.warn('oauth_refresh_invalid_grant_after_transient', { connectionId: connection.connectionId, provider: connection.provider, priorAttempts: connection.lastRefreshFailure.attempts });
+    }
     log.warn('oauth refresh failed — flipping to needs-reconsent', {
       connectionId: connection.connectionId,
       provider: connection.provider,
@@ -1103,7 +1180,12 @@ async function refreshAndWriteBack(
     await removeSecret(secretRef(connection.connectionId), { tenantId });
     return null;
   }
-  await patchConnection(connection.connectionId, { status: 'active', ...(refreshed.expiresAt ? { expiresAt: refreshed.expiresAt } : {}) }, generation);
+  await patchConnection(connection.connectionId, {
+    status: 'active',
+    ...(refreshed.expiresAt ? { expiresAt: refreshed.expiresAt } : {}),
+    // ADR 1214 D2 — a successful refresh ends the transient-failure episode.
+    ...(connection.lastRefreshFailure ? { lastRefreshFailure: undefined } : {}),
+  }, generation);
   return refreshed.accessToken;
 }
 
@@ -1117,19 +1199,24 @@ export async function warmRefreshConnection(connection: Connection): Promise<Con
   if (connection.kind !== 'oauth2' || connection.status === 'revoked') return connection.status;
   // liveSecretFor performs the refresh + status patch as a side effect.
   const live = await liveSecretFor(connection, connection.tenantId);
-  if (live === null) return 'needs-reconsent';
-  return 'active';
+  // ADR 1214 D2 — a transient failure leaves the row `active` with a null token,
+  // so the row, not the token, says what happened.
+  const after = await store.get(connection.connectionId);
+  if (after) return after.status;
+  return live === null ? 'needs-reconsent' : 'active';
 }
 
 /** Every oauth2 connection whose access token expires within `withinMs` (and is
- *  still active) — the daemon's due-list. */
+ *  still active) — the daemon's due-list. A row whose transient-failure backoff is
+ *  still running is not due yet (ADR 1214 D3). */
 export async function listExpiringOAuthConnections(withinMs: number, now: number = Date.now()): Promise<Connection[]> {
   return (await store.list()).filter(
     (c) =>
       c.kind === 'oauth2' &&
       c.status === 'active' &&
       typeof c.expiresAt === 'string' &&
-      new Date(c.expiresAt).getTime() - withinMs <= now,
+      new Date(c.expiresAt).getTime() - withinMs <= now &&
+      refreshAllowedNow(c, now),
   );
 }
 

@@ -147,6 +147,9 @@ eval: it ships only if hybrid beats dense on recall@5 and MRR on the fixture cor
 local-hash and a provider embedder. `hybrid+rerank` stays opt-in until a provider reranker is
 configured; the local lexical reranker can hurt a semantic dense channel, and the eval decides.
 
+> **UPDATED 2026-12-03 (ADR 1225 D3):** the P0 eval gains recall@10, 200 queries and a
+> committed floor beside the equality pin.
+
 **D6 — Structure-preserving parsing in-process first; Document AI as an opt-in operator parser.**
 - In-process (P2): DOCX via `mammoth.convertToHtml` with the heading stack, tables as markdown and
   lists (MyndHyve's `docxParser` shape); PDF via `unpdf` **per page** so `pageNumber` is real;

@@ -5,7 +5,7 @@ import Ajv2020 from 'ajv/dist/2020.js';
 
 import { createApp } from '../src/index.js';
 import { createRosterEntry } from '../src/host/rosterService.js';
-import { corpusSchema } from './support/corpusSchema.js';
+import { corpusSchemaId, registerCorpusSchemas } from './support/corpusSchema.js';
 
 /**
  * RFC 0086 (Accepted) / `agent-roster.md` §B — a host advertising
@@ -68,8 +68,8 @@ describe('GET /agents/roster — the normative roster read (RFC 0086 §B)', () =
 
   it('validates against the corpus agent-roster-response schema (closed-world entries)', async () => {
     const ajv = new Ajv2020({ strict: false, allErrors: true });
-    ajv.addSchema(corpusSchema('agent-roster-entry.schema.json'));
-    const validate = ajv.compile(corpusSchema('agent-roster-response.schema.json'));
+    registerCorpusSchemas(ajv);
+    const validate = ajv.getSchema(corpusSchemaId('agent-roster-response.schema.json'))!;
     const { body } = await roster(KEY_A);
     if (!validate(body)) throw new Error(`violated agent-roster-response.schema.json: ${ajv.errorsText(validate.errors)}`);
     expect(body.total).toBe(body.roster?.length);

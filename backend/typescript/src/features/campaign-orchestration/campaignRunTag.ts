@@ -21,6 +21,7 @@
  */
 
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { registerRunInsertedHook } from '../../host/runInsert.js';
 import { registerRunStartContributor } from '../../host/runStartContext.js';
 import { registerInheritedRunMetadataKey } from '../../host/inheritedRunMetadata.js';
@@ -46,6 +47,9 @@ const runIndex = new DurableCollection<CampaignRunIndexRow>(
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('campaign-orchestration:run-index', { // ADR 1169 P2
+  owner: 'campaign-orchestration', description: 'The index of one run of a campaign: org, run and workflow ids, start time, role, fork and parent run', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept until the campaign is deleted' }, references: [{ field: 'campaignId', target: 'campaign-orchestration:campaign', onDelete: 'cascade' }],
+});
 
 /** Compose the run tag for a campaign. The ONE writer of the block. */
 export function stampCampaignRun(campaign: MarketingCampaign, opts: { role: CampaignRunRole; agentId?: string }): CampaignRunTag {

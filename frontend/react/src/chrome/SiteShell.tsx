@@ -25,8 +25,8 @@
  * `check-orphan-classes` / `check-css-tokens` would be carrying two owners of
  * one visual contract. The only addition is the nav strip.
  */
-import { lazy, Suspense, useEffect, useId, useRef, useState, type ReactNode } from 'react';
-import { Link, NavLink, useLocation } from 'react-router-dom';
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { NavLink, useLocation } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { ConfirmRoot } from '../ui/confirm.js';
 import { ReauthRoot } from '../auth/ReauthRoot.js';
@@ -34,11 +34,7 @@ import { Toaster } from '../ui/toast.js';
 import { GlobalLiveRegion } from '../ui/announce.js';
 import { ErrorBoundary } from '../ui/ErrorBoundary.js';
 import { useBrand } from '../brand/BrandProvider.js';
-import { brand as buildBrand } from '../brand/brand.js';
-import { BrandLockup } from '../brand/BrandLockup.js';
-import { SignInButton } from '../auth/SignInButton.js';
-import { ThemeToggle } from '../ui/ThemeToggle.js';
-import { LanguageSwitcher } from '../i18n/LanguageSwitcher.js';
+import { SiteFooter, SiteHeader } from './PublicShell.js';
 import { useResolvedNav } from './navConfig/NavConfigProvider.js';
 import { Button } from '../ui/Button.js';
 import { navLabel } from './navText.js';
@@ -208,7 +204,6 @@ function SiteNav(): JSX.Element | null {
                 );
               })}
             </nav>
-            <div className="site-mobile-nav__locale"><LanguageSwitcher /></div>
           </div>
         ) : null}
       </div>
@@ -216,44 +211,31 @@ function SiteNav(): JSX.Element | null {
   );
 }
 
-// VITE_BRAND_SITE_PUBLIC_MENU (ADR 0641 note, 2026-11-24): the public site's
-// grouped menu in this header. LAZY, because SiteShell is in the entry chunk and
-// a static import of PublicShell's menu added ~3 kB gzip there (DeckTalk's trial
-// went 646 B over check-bundle-budget). With the key off, the chunk is never
-// requested and no public-nav read is made.
-const PublicSiteMenu = lazy(() => import('./PublicShell.js').then((m) => ({ default: m.PublicSiteMenu })));
-
-export function SiteShell({ children, publicMenu = buildBrand.sitePublicMenu }: {
+/**
+ * ADR 1213 D1 + D3 — the site tier renders the SAME header and footer as the
+ * public shell (`SiteHeader`, `SiteFooter`), so the site has one header: the
+ * grouped menu with theme and language in its closing row, the site CTA and
+ * sign-in. The only difference is the primary-nav slot, which carries this
+ * tier's product strip. (This retired `VITE_BRAND_SITE_PUBLIC_MENU`, which added
+ * the menu here as a third header variant without its utilities row.)
+ */
+export function SiteShell({ children, fill = false }: {
   children: ReactNode;
-  /** Defaults to the build's `VITE_BRAND_SITE_PUBLIC_MENU`; tests pass it. */
-  publicMenu?: boolean;
+  /** ADR 1213 D4 — the route fills the viewport under the header (a `site`
+   *  route declared `chrome: 'chat'`): no page scroll and no footer. */
+  fill?: boolean;
 }): JSX.Element {
   const { t } = useTranslation('chrome');
-  const brand = useBrand();
   const location = useLocation();
+  // With no site-tier destinations the strip renders nothing; the header then
+  // keeps the CMS primary links, exactly as on the public pages.
+  const { site } = useResolvedNav();
+  const hasStrip = site.some((g) => g.items.length > 0);
   return (
-    <div className="public-shell site-shell">
+    <div className={fill ? 'public-shell site-shell site-shell--fill' : 'public-shell site-shell'}>
       <a className="skip-link" href="#site-main">{t('common:skipToContent')}</a>
       <header className="public-shell-header">
-        <Link to="/" className="public-shell-brand" aria-label={brand.productName}>
-          <BrandLockup
-            brand={brand}
-            lockupClassName="public-shell-lockup"
-            markClassName="public-shell-logo"
-            productClassName="app-gate-product"
-          />
-        </Link>
-        <SiteNav />
-        <div className="public-shell-actions">
-          {publicMenu ? <Suspense fallback={null}><PublicSiteMenu /></Suspense> : null}
-          <ThemeToggle />
-          <div className="site-header-language"><LanguageSwitcher /></div>
-          {/* Session-bearing under BOTH postures. On `auth: 'optional'` an
-              anonymous visitor sees the sign-in affordance (the funnel's whole
-              point); a signed-in one sees their account chrome. SignInButton
-              already branches on session state, so no posture plumbing here. */}
-          <SignInButton />
-        </div>
+        <SiteHeader {...(hasStrip ? { nav: <SiteNav /> } : {})} />
       </header>
       <main id="site-main" className="public-shell-main" tabIndex={-1}>
         {/* Reset on navigation: a thrown route must not strand the shell. */}
@@ -261,6 +243,7 @@ export function SiteShell({ children, publicMenu = buildBrand.sitePublicMenu }: 
           {children}
         </ErrorBoundary>
       </main>
+      {fill ? null : <SiteFooter />}
       <GlobalLiveRegion />
       <Toaster />
       <ConfirmRoot />

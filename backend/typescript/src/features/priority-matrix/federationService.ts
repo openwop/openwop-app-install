@@ -21,6 +21,7 @@
 import { randomUUID } from 'node:crypto';
 import { fetch as undiciFetch } from 'undici';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { cleanString, cleanBearerToken } from '../../host/boundedStrings.js';
 import { assertEgressSchemeAllowed, assertEgressUrlAllowed, EgressUrlRejectedError, webhookEgressDispatcher } from '../../host/webhookEgressGuard.js';
@@ -55,6 +56,9 @@ export interface PeerStatus {
 }
 
 const peers = new DurableCollection<FederatedPeer>('priority-matrix:peer', (p) => `${p.tenantId}::${p.id}`);
+declareCollection('priority-matrix:peer', { // ADR 1169 P2
+  owner: 'priority-matrix', description: 'A federated peer app of a workspace: label, base URL and the creating user; its credential is held in the secret store', tenantKey: 'id-prefix', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user removes the peer' },
+});
 const PEER_CAP = 25;
 const PEER_FETCH_TIMEOUT_MS = 6_000;
 const PEER_MAX_BYTES = 1_000_000;

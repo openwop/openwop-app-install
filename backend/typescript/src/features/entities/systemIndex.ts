@@ -31,6 +31,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { DurableCollection, hostExtStorage } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { createLogger } from '../../observability/logger.js';
 import type { EntityRecord } from './entitiesService.js';
 
@@ -94,10 +95,25 @@ interface BuiltRow { k: string; tenantId: string; type: string; builtAt: string;
 // index row is never an org's own data (the org-delete guard does not count it).
 const INDEX_SHAPE = { tenantKeyed: true, derived: true } as const;
 const markers = new DurableCollection<MarkerRow>('entity:sysidx', (r) => r.k, undefined, undefined, undefined, undefined, INDEX_SHAPE);
+declareCollection('entity:sysidx', { // ADR 1169 P2
+  owner: 'entities', description: 'One declared-index marker of a system or store row, with query dimensions in the key and a small projection; kanban markers carry the assignee user id', tenantKey: 'id-prefix', pii: ['k', 'p'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'derived from its row; rewritten or deleted with it' },
+});
 const manifests = new DurableCollection<ManifestRow>('entity:sysidx-manifest', (r) => r.k, undefined, undefined, undefined, undefined, INDEX_SHAPE);
+declareCollection('entity:sysidx-manifest', { // ADR 1169 P2
+  owner: 'entities', description: 'The list of index marker keys one row currently has, with its projection hash and counted weight', tenantKey: 'id-prefix', pii: ['keys'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'derived from its row; rewritten or deleted with it' },
+});
 const pending = new DurableCollection<PendRow>('entity:sysidx-pend', (r) => r.k, undefined, undefined, undefined, undefined, INDEX_SHAPE);
+declareCollection('entity:sysidx-pend', { // ADR 1169 P2
+  owner: 'entities', description: 'A per-row index intent with its lease, marked around a system write until its markers are in step', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'deleted when its index pass completes; a crash leaves it for the hourly repair' },
+});
 const counters = new DurableCollection<CountRow>('entity:sysidx-count', (r) => r.k, undefined, undefined, undefined, undefined, INDEX_SHAPE);
+declareCollection('entity:sysidx-count', { // ADR 1169 P2
+  owner: 'entities', description: 'The row count and optional weight sum of one system type per tenant and org', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per type and org, deleted when the count reaches zero' },
+});
 const built = new DurableCollection<BuiltRow>('entity:sysidx-built', (r) => r.k, undefined, undefined, undefined, undefined, INDEX_SHAPE);
+declareCollection('entity:sysidx-built', { // ADR 1169 P2
+  owner: 'entities', description: 'A marker that one tenant index of a system type is built, with its version', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'deleted when the index drifts or changes version, then rewritten by the rebuild' },
+});
 
 const LEASE_MS = 30_000;
 const SYNC_PASSES = 8;
@@ -559,6 +575,9 @@ export const INLINE_BUILD_MAX = 500;
 /** Tenants waiting for a background build (`drainSystemIndexBuilds`). */
 interface BuildRow { k: string; tenantId: string; type: string; at: string }
 const buildQueue = new DurableCollection<BuildRow>('entity:sysidx-build', (r) => r.k, undefined, undefined, undefined, undefined, INDEX_SHAPE);
+declareCollection('entity:sysidx-build', { // ADR 1169 P2
+  owner: 'entities', description: 'A queued background build of one tenant index of a system type', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'deleted when the build queue drains it' },
+});
 /** In-process single flight: concurrent callers for one tenant share one build. */
 const inflight = new Map<string, Promise<void>>();
 /** Tenants (per type) this process has verified as built, per storage: a process that

@@ -12,7 +12,7 @@
  */
 import { registerFeatureAgentTool } from '../../host/agentToolProvider.js';
 import { listOrgs, resolveEffectiveAccess } from '../../host/accessControlService.js';
-import { listAssetsPage } from './mediaService.js';
+import { assetReadFilter, filterReadableAssets, listAssetsPage } from './mediaService.js';
 
 export const MEDIA_LIST_TOOL_ID = 'openwop:media.list';
 
@@ -75,7 +75,9 @@ export function registerMediaAgentTools(): void {
       // `total` is the slice's size when no q/tag filter is set (from the counter);
       // a filtered read reports `more` instead of counting every match.
       const page = await listAssetsPage(scope.tenantId, orgId, { ...filter, limit });
-      const assets = page.assets;
+      // ADR 1211 D5.1 — a private project's assets are dropped for a person outside it
+      // (the serve route's own rule, so the tool never names what the URL refuses).
+      const assets = await filterReadableAssets(page.assets, assetReadFilter(scope.tenantId, actingUserId));
       return {
         content: JSON.stringify({
           orgId,

@@ -9,8 +9,10 @@
 
 import { randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { registerRetentionPurger, purgeRowsByAge } from '../../host/retentionPurger.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
@@ -86,6 +88,9 @@ const MAX_STR = 1024;
 const MAX_PROPS_CHARS = 4096;
 // GOV-1: `tenantOf` arms the tenant secondary index (bounded retention-purge scan).
 const events = new DurableCollection<AnalyticsEvent>('analytics:event', (e) => e.eventId, undefined, (e) => e.tenantId);
+declareCollection('analytics:event', { // ADR 1169 P2
+  owner: 'analytics', description: 'One analytics beacon event of an org: type, path, referrer, session key, UTM and click ids, email click token, experiment stamp, daily visitor hash and props', tenantKey: 'indexed', pii: ['sessionKey', 'visitorHash', 'clickIds', 'owx', 'path', 'referrer', 'props'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges events older than it' },
+});
 
 /**
  * ANL-3 (ADR 0077 P1) — the analytics row's PII fields, declared to the
@@ -614,6 +619,21 @@ export interface SubjectEventErasure {
   hashesReached: number;
 }
 
+/** The rows `deleteSubjectEvents` deletes and `exportSubjectAnalytics` returns:
+ *  this tenant's events whose `sessionKey` or `visitorHash` equals the key, plus
+ *  every event sharing a `visitorHash` one of those carries. ONE matcher, so the
+ *  export cannot drift from the erasure. */
+async function subjectEventTargets(tenantId: string, subjectKey: string): Promise<{ targets: Map<string, AnalyticsEvent>; hashes: Set<string> }> {
+  const all = (await events.listForTenantIndexed(tenantId)).filter((e) => e.tenantId === tenantId);
+  const direct = all.filter((e) => e.sessionKey === subjectKey || e.visitorHash === subjectKey);
+  const hashes = new Set<string>();
+  for (const e of direct) if (e.visitorHash) hashes.add(e.visitorHash);
+  const targets = new Map<string, AnalyticsEvent>();
+  for (const e of direct) targets.set(e.eventId, e);
+  for (const e of all) if (e.visitorHash && hashes.has(e.visitorHash)) targets.set(e.eventId, e);
+  return { targets, hashes };
+}
+
 /**
  * GDPR data-subject erasure over the event store.
  *
@@ -663,13 +683,7 @@ export interface SubjectEventErasure {
 export async function deleteSubjectEvents(tenantId: string, subjectKey: string): Promise<SubjectEventErasure> {
   const empty: SubjectEventErasure = { removed: 0, failed: 0, hashesReached: 0 };
   if (!tenantId || !subjectKey) return empty;
-  const all = (await events.listForTenantIndexed(tenantId)).filter((e) => e.tenantId === tenantId);
-  const direct = all.filter((e) => e.sessionKey === subjectKey || e.visitorHash === subjectKey);
-  const hashes = new Set<string>();
-  for (const e of direct) if (e.visitorHash) hashes.add(e.visitorHash);
-  const targets = new Map<string, AnalyticsEvent>();
-  for (const e of direct) targets.set(e.eventId, e);
-  for (const e of all) if (e.visitorHash && hashes.has(e.visitorHash)) targets.set(e.eventId, e);
+  const { targets, hashes } = await subjectEventTargets(tenantId, subjectKey);
   let removed = 0;
   let failed = 0;
   for (const e of targets.values()) {
@@ -704,6 +718,28 @@ async function eraseSubjectAnalytics(tenantId: string, subjectKey: string): Prom
 }
 registerSubjectEraser(eraseSubjectAnalytics);
 
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectAnalytics`, matched by
+ * the SAME `subjectEventTargets` the eraser deletes through:
+ *  - `analyticsEvents`: each behavioural event recorded for the person in this
+ *    tenant: type, page path, name, time, session key, referrer, UTM and ad click
+ *    ids, the experiment variant they were shown, and the event props.
+ * Left out: the daily visitor hash (a derived identifier) and the `owx`
+ * email-click token (a server-side credential for the click lane). Read only.
+ */
+export async function exportSubjectAnalytics(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const out = [...(await subjectEventTargets(tenantId, subjectKey)).targets.values()]
+    .sort((a, b) => a.ts.localeCompare(b.ts) || a.eventId.localeCompare(b.eventId))
+    .map((e) => ({
+      ...toEventView(e),
+      ...(e.clickIds !== undefined ? { clickIds: e.clickIds } : {}),
+      ...(e.experiment !== undefined ? { experiment: { id: e.experiment.id, variant: e.experiment.variant } } : {}),
+    }));
+  return out.length ? { analyticsEvents: out } : {};
+}
+registerSubjectExporter(exportSubjectAnalytics, { mirrors: ['eraseSubjectAnalytics'] });
+
 // ADR 0077 P3 — time-based retention. Analytics events are session/behavior data
 // (confidential-pii). Delete this tenant's events older than the cutoff. No-op on a
 // falsy tenant (fail-closed — never a cross-tenant/global purge).
@@ -728,6 +764,9 @@ registerRetentionPurger({
 const watermarks = new DurableCollection<{ tenantId: string; purgedBefore: string }>(
   'analytics:retention-watermark', (w) => w.tenantId, undefined, (w) => w.tenantId,
 );
+declareCollection('analytics:retention-watermark', { // ADR 1169 P2
+  owner: 'analytics', description: 'Per tenant, the newest retention cutoff that deleted analytics events, so experiment results know some are gone', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per tenant, advanced in place and never deleted' },
+});
 
 async function advanceRetentionWatermark(tenantId: string, cutoffIso: string): Promise<void> {
   const cur = await watermarks.get(tenantId);

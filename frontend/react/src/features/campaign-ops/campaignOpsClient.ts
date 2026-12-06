@@ -15,7 +15,8 @@ import { authedHeaders, config, fetchOpts } from '../../client/config.js';
 export type ClientStatus = 'active' | 'paused' | 'archived';
 export type ClientMode = 'preview' | 'live';
 /** ADR 0924 D4 — who approves this client's changes. */
-export type ApprovalPolicyMode = 'agency' | 'client';
+/** ADR 0924 D4 / P2b — `client_and_agency`: one approve from each party, either order. */
+export type ApprovalPolicyMode = 'agency' | 'client' | 'client_and_agency';
 
 /** ADR 0924 D5 — a person at the client who approves through a private link. */
 export interface ClientApprover {
@@ -73,7 +74,9 @@ export interface ChangeSet {
   /** Sent back verbatim in the approve body; never displayed. */
   hash: string;
   status: ChangeSetStatus;
-  staleReason?: 'request_changed' | 'asset_changed';
+  staleReason?: 'request_changed' | 'asset_changed' | 'policy_changed';
+  /** ADR 0924 P2b (Q2) — the client rejected by asking for changes. */
+  rejectedAs?: 'changes_requested';
   createdAt: string;
 }
 export interface DiffField { field: string; before: unknown; after: unknown }
@@ -191,8 +194,10 @@ export async function requestApproval(orgId: string, changeSetId: string): Promi
 export async function listJobs(orgId: string): Promise<Job[]> {
   return (await get<{ jobs: Job[] }>(`/clients/${enc(orgId)}/jobs`)).jobs;
 }
-export async function approveChangeSet(approvalId: string, expectedChangeSetHash: string): Promise<void> {
-  await send('POST', `${approvalsBase}/${enc(approvalId)}/claim`, { expectedChangeSetHash });
+/** `pending` (ADR 0924 P2b): the vote counted, and the other party still has to approve. */
+export async function approveChangeSet(approvalId: string, expectedChangeSetHash: string): Promise<'approved' | 'pending'> {
+  const out = await send<{ status?: string }>('POST', `${approvalsBase}/${enc(approvalId)}/claim`, { expectedChangeSetHash });
+  return out?.status === 'pending' ? 'pending' : 'approved';
 }
 export async function rejectChangeSet(approvalId: string, note?: string): Promise<void> {
   await send('POST', `${approvalsBase}/${enc(approvalId)}/reject`, note ? { note } : {});

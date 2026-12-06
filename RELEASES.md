@@ -46,7 +46,34 @@ upgrade is neither: list it in `breakingConfig`.
 > field; v0.2.0 now carries `rollingSafe: false`. The released v0.2.0 artifact
 > itself is unchanged.
 
+## Upgrade window (ADR 1201 D8)
+
+- **Every published release upgrades** to the current one, back to v0.1.0.
+  There is no install telemetry, so no old release is assumed to be unused.
+- **From 1.0:** any release published in the last **12 months** upgrades
+  directly. An older install goes through a named **upgrade stop**, a release
+  marked `requiredStop` whose reason says it is that year's upgrade stop. One is
+  named at least once every 12 months.
+- **What is tested:** `node scripts/upgrade-plan.mjs --fixture-set` lists the
+  releases upgrade fixtures start from: the oldest, every release that changed
+  how migrations run (`rollingSafe: false`, `requiredStop`, or
+  `migrationRunnerChange`), and the three newest. DEPLOY.md § Upgrading has the
+  fixture plan.
+- **`migrationRunnerChange`** (optional, a one-line reason): set it on a release
+  that changes HOW migrations run (the runner, its lock, its version stamps),
+  not only what they do. The first release with the ADR 1163 migration lock
+  needs it.
+
 ## Version log
+
+### v0.24.0 — 2026-12-05
+
+- **Required stop:** no. **Rolling-safe:** yes. **Migration runner changed** (ADR 1163: cross-instance lock, per-step stamps), so this release is in the upgrade fixture set.
+- **Schema:** sqlite 54 → 61 / postgres 52 → 59 (expand-only) · **App migrations:** 27 (unchanged).
+- **Background conversions:** `audit-tenant-column`, `run-children-tenant-column`, `parent-tenant-columns`, `kv-namespace-stamp`, `kv-json-copy`, `secret-envelope`.
+- **Added:** the Data A+ plan (recovery tiers, Data Health, Download my data, data catalog, DSAR log; ADRs 1163–1203), collaborator chat attachments (ADR 1197), Meta sign-in and Facebook Page posting (ADR 1204, ADR 0953), asset owner scope (ADR 1211, off by default).
+- **Operator action:** declare `OPENWOP_RECOVERY_TIER` (ADR 1201).
+- **Breaking:** no route, env var or config key removed or renamed. In-process adopters pass `owner` to `storeMediaAsset` / `mediaStorage.put` (ADR 1211 P0); AWS/Azure/Render pack changes apply on re-apply. See [CHANGELOG](./CHANGELOG.md#0240--2026-12-05).
 
 ### v0.23.0 — 2026-11-27
 
@@ -55,6 +82,12 @@ upgrade is neither: list it in `breakingConfig`.
 - **Added:** the client portal page and the portal section seam (ADR 1099 P4 + D10, #6294), behind `projects.client-portal` (default off); the adopter guide and erasure witness (P5, #6317); verified emailed approval links (ADR 0924 P2c); the approved held call runs on the next turn (ADR 1156 P2).
 - **Security:** a caller can no longer choose a run's AI key through `metadata.aiDefault` (#6309).
 - **Breaking:** none. No route, env var or config key is removed or renamed.
+  > **CORRECTED 2026-11-29:** two env vars were removed (#6256, RFC 0266):
+  > `OPENWOP_REGISTRY_TREE` and `OPENWOP_REGISTRY_LEGACY_V1_PATHS`. The installer reads
+  > only a registry's v2 tree, and a registry without one is refused at boot
+  > (`registry_v2_tree_missing`). v1-signed chain packs are refused
+  > (`workflow_chain_pack_signing_v1`). Default pins: `core.openwop.ai@1.5.2`,
+  > `core.openwop.http@2.1.3`.
 - **Config:** none required. Optional `VITE_BRAND_SITE_PUBLIC_MENU`.
 - [CHANGELOG §0.23.0](./CHANGELOG.md#0230--2026-11-27)
 

@@ -15,6 +15,7 @@
  *   crash-resume of the same node returns the recorded decision instead of
  *   turning the rotation again.
  */
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { createHash } from 'node:crypto';
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
 import { resolveEffectiveAccess } from '../../../host/accessControlService.js';
@@ -57,6 +58,9 @@ interface RoutingPointer { tenantId: string; orgId: string; poolId: string; next
 const pointers = new DurableCollection<RoutingPointer>(
   'crm:lead-rr', (p) => `${p.tenantId}::${p.orgId}::${p.poolId}`, undefined, (p) => p.tenantId,
 );
+declareCollection('crm:lead-rr', { // ADR 1169 P2
+  owner: 'crm', description: 'A routing pointer for one pool (rule round-robin or an owner capacity pool) with its pending reservations', tenantKey: 'indexed', pii: ['poolId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'routing state; an erasure deletes the owner capacity pools' },
+});
 // CHAN-F19 #7 (ADR 0464 §9) — an owner's capacity pool id is a tenant-salted hash
 // of their member subject, a lookup key that re-identifies them. Declared so the
 // census governs the store; NOT masked by field name (a rule-pool `poolId` is a
@@ -80,6 +84,21 @@ export async function eraseLeadRoutingOwnerSubject(tenantId: string, subjectKey:
     if (await pointers.delete(`${row.tenantId}::${row.orgId}::${row.poolId}`)) deleted++;
   }
   return deleted;
+}
+
+/** ADR 1170 P2 — the read half of `eraseLeadRoutingOwnerSubject`, matched the
+ * SAME way (the capacity pool id derived from each form): per client, how many
+ * pending lead reservations count against this person's capacity. The
+ * reservations hold other contacts' hashes and are counted, never listed.
+ * Read only. */
+export async function leadRoutingOwnerPoolsFor(tenantId: string, subjectKey: string): Promise<Array<{ orgId: string; pendingReservations: number }>> {
+  if (!tenantId || !subjectKey) return [];
+  const forms = [...new Set([...subjectKeyForms(subjectKey).forms].flatMap(tombstoneKeyForms))];
+  const poolIds = new Set(forms.map((form) => `capacity:${tombstoneId(tenantId, form)}`));
+  return (await pointers.listByPrefix(`${tenantId}::`))
+    .filter((row) => row.tenantId === tenantId && poolIds.has(row.poolId))
+    .sort((a, b) => a.orgId.localeCompare(b.orgId))
+    .map((row) => ({ orgId: row.orgId, pendingReservations: row.reservations?.length ?? 0 }));
 }
 
 /** All strategies reserve their pending ownership in the existing routing

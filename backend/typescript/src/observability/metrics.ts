@@ -218,8 +218,9 @@ export const METRIC_CATALOG: readonly MetricSpec[] = [
     name: 'openwop.idempotency.claim',
     description: 'Idempotency-Key claims against the ADR 0549 ledger, by endpoint and outcome.',
     kind: 'counter',
-    // `endpoint` is the `IdempotentEndpoint` union — a compile-time-closed set of
-    // route literals (three), NOT a resolved path. The key and the request digest are
+    // `endpoint` is the ledger namespace a new row is inserted under
+    // (`ledgerInsertNamespace`, ADR 1194 I1: the persisted `/v1` spelling for the
+    // two renamed endpoints until I2) — a compile-time-closed set, NOT a resolved path. The key and the request digest are
     // caller-supplied and carry customer identifiers (ADR 0549 P2 log hygiene);
     // the tenant id is unbounded. None of the three is a label here, and
     // `idempotencyKey` is in FORBIDDEN_LABELS so the guard refuses it too.

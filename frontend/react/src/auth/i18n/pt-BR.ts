@@ -80,6 +80,14 @@ export const messages = {
   team: 'Equipe',
   signOut: 'Sair',
   deleteAccount: 'Excluir conta',
+  // ADR 1170 — self-serve data export
+  downloadMyData: 'Baixar meus dados',
+  downloadMyDataPreparing: 'Preparando seus dados…',
+  downloadMyDataDone: 'Seus dados foram baixados.',
+  downloadMyDataPartial: 'Seus dados foram baixados, mas algumas partes não puderam ser lidas. Tente novamente mais tarde para obter uma cópia completa.',
+  downloadMyDataThrottled_one: 'Você baixou seus dados há pouco. Tente novamente em {{count}} segundo.',
+  downloadMyDataThrottled_other: 'Você baixou seus dados há pouco. Tente novamente em {{count}} segundos.',
+  downloadMyDataFailed: 'Não foi possível baixar seus dados. Tente novamente.',
 
   // SignInButton — delete confirmation
   confirmAccountDeletion: 'Confirmar exclusão da conta',

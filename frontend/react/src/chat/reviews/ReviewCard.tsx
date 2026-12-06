@@ -24,6 +24,7 @@ import { useTranslation } from 'react-i18next';
 import { gateActionLabel, gateRejectConfirm, useGateWordingNamespaces } from './gateWording.js';
 import { ReviewRequestError, type ReviewRequest, type ReviewAction } from './reviewClient.js';
 import { AssetPreviewModal } from './AssetPreviewModal.js';
+import { GateEvidence } from './GateEvidence.js';
 import { ReviewHandoff } from './ReviewHandoff.js';
 import { CardHost } from '../registry/CardHost.js';
 import { featureReviewCardSections } from '../../features/featureExtensions.js';
@@ -132,6 +133,14 @@ export function ReviewCard({ review, onDecide, onOpenArtifact, compact }: Props)
   // `false`: no buttons (they would 403); absent: unchanged behaviour.
   const mayDecide = review.canDecide !== false;
   const hasAssets = !!review.assets && review.assets.length > 0;
+  // ADR 1154 correction (2026-12-04) — a gate review whose only evidence is
+  // its pinned gate-preview artifact (the campaign kernel and channel gates)
+  // carried an asset with an artifactId and no content, so Preview opened a
+  // modal reading "Linked artifact: <id>": approve blind. The inbox card
+  // fetched and showed the same artifact through `GateEvidence`. Render that
+  // one component here too, never a second copy (ADR 0600 §2).
+  const artifactOnlyEvidence = !!review.artifactId && !!review.revisionId
+    && (review.assets ?? []).every((a) => !a.content && !a.url);
   // grade-ux U2 — without the live view the approve-what-you-see pin cannot be
   // sent; never offer a silent unpinned Approve. The composed section explains
   // and points at the builder (whose save-then-approve self-heals the view).
@@ -276,9 +285,13 @@ export function ReviewCard({ review, onDecide, onOpenArtifact, compact }: Props)
         </blockquote>
       ) : null}
 
-      {hasAssets || (review.artifactId && onOpenArtifact) ? (
+      {artifactOnlyEvidence ? (
+        <GateEvidence data={{ artifactId: review.artifactId, revisionId: review.revisionId }} title={review.summary ?? review.kind} />
+      ) : null}
+
+      {(hasAssets && !artifactOnlyEvidence) || (review.artifactId && onOpenArtifact) ? (
         <div className="review-card__evidence">
-          {hasAssets ? (
+          {hasAssets && !artifactOnlyEvidence ? (
             <Button
               variant="secondary" size="sm" className="u-flex u-items-center u-gap-2"
               onClick={() => setPreviewOpen(true)}
@@ -311,6 +324,14 @@ export function ReviewCard({ review, onDecide, onOpenArtifact, compact }: Props)
         <div className="review-card__quorum">
           <span className="chip chip--accent">{t('reviewQuorumApproved', { approvals: review.policy.approvals, required: review.policy.requiredApprovals })}</span>
           {review.policy.rejections > 0 ? <span className="chip chip--danger">{t('reviewQuorumRejected', { count: review.policy.rejections })}</span> : null}
+          {/* ADR 0924 P2b (review L2) — a two-party gate says which party is still to approve. */}
+          {review.policy.parties?.map((p) => (
+            <span key={p.party} className={`chip ${p.approvals >= p.min ? 'chip--success' : 'chip--muted'}`}>
+              {p.party === 'agency'
+                ? (p.approvals >= p.min ? t('reviewQuorumPartyAgencyApproved') : t('reviewQuorumPartyAgencyWaiting'))
+                : (p.approvals >= p.min ? t('reviewQuorumPartyClientApproved') : t('reviewQuorumPartyClientWaiting'))}
+            </span>
+          ))}
           <span className="review-card__quorum-meter" aria-hidden="true">
             <span className="review-card__quorum-fill" style={{ inlineSize: `${Math.min(100, Math.round((review.policy.approvals / Math.max(1, review.policy.requiredApprovals)) * 100))}%` }} />
           </span>
@@ -453,7 +474,7 @@ export function ReviewCard({ review, onDecide, onOpenArtifact, compact }: Props)
         </>
       ) : null}
 
-      {hasAssets ? (
+      {hasAssets && !artifactOnlyEvidence ? (
         <AssetPreviewModal
           open={previewOpen}
           assets={review.assets ?? []}

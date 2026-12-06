@@ -25,8 +25,10 @@
  * to" are different facts about someone's job search.
  */
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { declarePiiFields } from '../../../host/dataClassification.js';
 import { registerSubjectEraser } from '../../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../../host/subjectExport.js';
 import { subjectKeyForms } from '../../../host/subjectErasureRedaction.js';
 import { applyToListing, type PipelineInput, type PipelineOutcome, type PreparedSubmission } from './pipeline.js';
 import { applyGrants } from '../../../host/applyGrant.js';
@@ -64,6 +66,9 @@ export const parkedQuestions = new DurableCollection<ParkedQuestion>(
   undefined,
   (p) => p.tenantId,
 );
+declareCollection('job-search:parked-question', { // ADR 1169 P2
+  owner: 'job-search', description: 'One application question the agent could not answer for a person, with the listings waiting on it', tenantKey: 'indexed', pii: ['subjectId', 'questionText', 'blockedListings'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'deleted when the person answers the question or is erased' },
+});
 
 // The question TEXT can carry an employer's phrasing about the applicant; the
 // blocked listings are a record of what they applied to.
@@ -79,6 +84,25 @@ export async function eraseSubjectParked(tenantId: string, subjectKey: string): 
   }
 }
 registerSubjectEraser(eraseSubjectParked);
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectParked`, matched the
+ * SAME way (this tenant's prefix, `subjectId` in `subjectKeyForms`).
+ *  - `jobSearchParkedQuestions`: each question waiting for the person's answer:
+ *    key, text, why it was parked, the listings it blocks, times. Read only.
+ */
+export async function exportSubjectParked(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const out = (await parkedQuestions.listByPrefix(`${tenantId}:`))
+    .filter((p) => p.tenantId === tenantId && forms.has(p.subjectId))
+    .map((p) => ({
+      subjectId: p.subjectId, questionKey: p.questionKey, questionText: p.questionText, reason: p.reason,
+      blockedListings: p.blockedListings, firstSeenAt: p.firstSeenAt, updatedAt: p.updatedAt,
+    }));
+  return out.length ? { jobSearchParkedQuestions: out } : {};
+}
+registerSubjectExporter(exportSubjectParked, { mirrors: ['eraseSubjectParked'] });
 
 /** Record (or extend) a parked question. Idempotent per question. */
 export async function park(

@@ -28,9 +28,11 @@
  */
 import { randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { cleanString } from '../../host/boundedStrings.js';
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
+import type { SubjectExportSections } from '../../host/subjectExport.js';
 import { getProducts, listOrders, quantizeMoney, CURRENCIES, ORDER_IDEM_STALE_MS, type Order, type Product } from '../commerce/commerceService.js';
 import type { OrderDiscountContext, OrderDiscountResult, AppliedPromotion } from '../commerce/promotionSeam.js';
 import { resolveSegmentMembers } from '../crm/segmentsService.js';
@@ -107,6 +109,25 @@ export async function erasePromotionSubject(tenantId: string, subjectKey: string
   }
 }
 
+/**
+ * ADR 1170 P2 — the access-export mirror of `erasePromotions`, matched the SAME
+ * way (this tenant's promotions, the key forms case-folded against `createdBy`):
+ *  - `promotionsCreated`: each promotion the person created: its id, org, name,
+ *    type, whether it is active and when. The pricing rules are the org's record,
+ *    not the person's data, and are left out.
+ * Read only. Registered beside the eraser in the promotions feature.
+ */
+export async function exportPromotionSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms, raw } = subjectKeyForms(subjectKey);
+  const keys = new Set([...forms, raw].map((f) => f.toLowerCase()));
+  const out = (await promotions.listForTenantIndexed(tenantId))
+    .filter((p) => p.tenantId === tenantId && keys.has(p.createdBy.toLowerCase()))
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.promotionId.localeCompare(b.promotionId))
+    .map((p) => ({ promotionId: p.promotionId, orgId: p.orgId, name: p.name, type: p.type, active: p.active, createdBy: p.createdBy, createdAt: p.createdAt, updatedAt: p.updatedAt }));
+  return out.length ? { promotionsCreated: out } : {};
+}
+
 /** R2 PRO2-P1 — validate rather than relabel (the commerce `currencyOf` lesson). */
 function currencyOrThrow(raw: string): string {
   const c = raw.trim().toUpperCase();
@@ -117,6 +138,10 @@ function currencyOrThrow(raw: string): string {
 }
 
 const promotions = new DurableCollection<Promotion>('promotions:promo', (p) => p.promotionId, undefined, (p) => p.tenantId);
+declareCollection('promotions:promo', { // ADR 1169 P2
+  owner: 'promotions', description: 'A rule-based promotion of an org: type, reward, product scope, thresholds, budget, currency, CRM segment target, schedule, priority and the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the org pricing record; deleted only by the merchant or the demo seed' },
+  references: [{ field: 'scope.productIds', target: 'commerce:product', onDelete: 'unlink' }, { field: 'segmentId', target: 'crm:segment', onDelete: 'keep' }],
+});
 
 // ── CRUD ──────────────────────────────────────────────────────────────────────
 export async function listPromotions(tenantId: string, orgId: string): Promise<Promotion[]> {
@@ -440,6 +465,10 @@ interface BudgetHold { holdId: string; amount: number; quantity: number; expires
  *  (grade MCHA-4: hold → commit → expiry prune could otherwise re-match a stale read). */
 interface BudgetLedger { promotionId: string; tenantId: string; orgId: string; version?: number; holds: BudgetHold[] }
 const ledgers = new DurableCollection<BudgetLedger>('promotions:budget-hold', (l) => l.promotionId, undefined, (l) => l.tenantId);
+declareCollection('promotions:budget-hold', { // ADR 1169 P2
+  owner: 'promotions', description: 'The budget ledger of one budgeted promotion: its live checkout holds (amount, quantity, expiry, committed order id) and a version counter', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per budgeted promotion, deleted with it; each hold inside expires after the order idempotency window' },
+  references: [{ field: 'promotionId', target: 'promotions:promo', onDelete: 'cascade' }, { field: 'holds.orderId', target: 'commerce:order', onDelete: 'keep' }],
+});
 
 const isBudgeted = (p: Promotion): boolean => p.budget?.maxDiscount !== undefined || p.budget?.maxQuantity !== undefined;
 const liveHolds = (row: BudgetLedger | null, nowMs: number): BudgetHold[] =>

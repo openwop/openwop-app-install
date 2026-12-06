@@ -25,6 +25,7 @@
 
 import { getRosterEntry } from './rosterService.js';
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 
 export interface OrgRole {
   roleId: string;
@@ -65,6 +66,9 @@ export interface OrgChartValidationError {
 
 // One chart per tenant — the tenantId IS the entity id.
 const charts = new DurableCollection<OrgChart>('orgchart', (c) => c.tenantId);
+declareCollection('orgchart', { // ADR 1169 P2
+  owner: 'host', description: 'The org chart of one tenant: departments, roles and the roster members placed in them with their reporting lines', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'tenant configuration, one row per tenant, kept until the chart is deleted' }, references: [{ field: 'members.rosterId', target: 'roster', onDelete: 'keep' }],
+});
 
 function nowIso(): string {
   return new Date().toISOString();

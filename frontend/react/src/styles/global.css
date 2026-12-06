@@ -1736,7 +1736,8 @@ pre {
 .surface-form input, .surface-form select, .surface-form textarea { width: 100%; }
 .surface-form > button { flex: 0 0 auto; }
 /* A field that should stay narrow (a 0–100 score, a short code). */
-.surface-form > label.is-narrow { flex: 0 1 8rem; }
+.surface-form > label.is-narrow,
+.surface-form > .field.is-narrow { flex: 0 1 8rem; }
 
 /* ── .tabs — editorial underlined tab strip ───────────────────────────────
  * The canonical in-page tab control (CRM Contacts/Companies/Deals/Tasks, etc.).
@@ -4357,6 +4358,11 @@ button.handoff-chip--button[aria-expanded="true"] { background: var(--paper-2); 
  * (0,1,0), so without this the menu text flips to near-black on the dark hover
  * box (black-on-black in dark mode). Same pin `.account-menu-trigger` uses. */
 .account-menu-item:hover { background: var(--paper-2); color: var(--ink); }
+/* DMD-1 — an item busy with its own action (Download My Data while it exports)
+ * carries aria-disabled, not `disabled` (focus must stay on it), so it needs its
+ * own look: muted ink, no hover wash, and the progress cursor. */
+.account-menu-item[aria-disabled="true"],
+.account-menu-item[aria-disabled="true"]:hover { background: transparent; color: var(--ink-3); cursor: progress; }
 .account-menu-danger { color: var(--color-danger-text); }
 .account-menu-danger:hover { background: color-mix(in oklab, var(--color-danger) 10%, transparent); color: var(--color-danger-text); }
 /* Language row inside the account menu — align with .account-menu-item metrics
@@ -9679,7 +9685,7 @@ button.teampage-skill-chip:not(:disabled):hover { background: var(--clay-soft); 
 /* ── Public shell (header / footer) ─────────────────────────────────────── */
 .public-shell { min-height: 100vh; background: var(--paper); display: flex; flex-direction: column; }
 .public-shell-header { position: sticky; top: 0; z-index: 20; display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); padding: var(--space-3) var(--space-5); border-bottom: 1px solid var(--rule); background: color-mix(in oklab, var(--paper) 86%, transparent); backdrop-filter: saturate(140%) blur(10px); }
-.public-shell:not(.site-shell) .public-shell-header {
+.public-shell .public-shell-header {
   padding: 0 var(--space-5);
   background: color-mix(in oklab, var(--paper) 94%, transparent);
   box-shadow: 0 8px 28px -28px var(--ink-shadow);
@@ -9731,6 +9737,59 @@ button.teampage-skill-chip:not(:disabled):hover { background: var(--clay-soft); 
 .site-nav-link:focus-visible { outline: 2px solid var(--clay-text); outline-offset: 3px; border-radius: var(--radius); }
 .site-mobile-nav { display: none; }
 
+/* ── ADR 1213 D4 — a full-height site route (`chrome: 'chat'`) ──────────────
+   The shell is exactly the viewport; the header keeps its height, main takes
+   the rest, and the page inside owns its own scroller. No footer renders. */
+.site-shell--fill { height: 100dvh; min-height: 0; box-sizing: border-box; overflow: hidden; }
+.site-shell--fill .public-shell-main { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.site-shell--fill .public-shell-main > * { flex: 1 1 auto; min-height: 0; }
+
+/* ── ADR 1213 D5 — AgentChatPage: list / conversation / rail ────────────────
+   Three columns at 1024px and up; the rail is a drawer below that, and the
+   list too below 860px. Only the message feed scrolls. */
+.agent-chat-page { position: relative; display: grid; grid-template-columns: 272px minmax(0, 1fr); height: 100%; min-height: 0; overflow: hidden; background: var(--paper); }
+.agent-chat-page--with-rail { grid-template-columns: 272px minmax(0, 1fr) 336px; }
+.agent-chat-page--gated { grid-template-columns: minmax(0, 1fr); }
+.agent-chat-page__list { display: flex; flex-direction: column; min-height: 0; border-inline-end: 1px solid var(--rule); background: var(--paper-2); }
+.agent-chat-page__list > :first-child { flex: 1 1 auto; min-height: 0; overflow: auto; }
+.agent-chat-page__list-footer { flex: 0 0 auto; padding: var(--space-3) var(--space-4) var(--space-4); border-top: 1px solid var(--rule); }
+.agent-chat-page__main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.agent-chat-page__bar { flex: 0 0 auto; display: flex; align-items: center; gap: var(--space-3); padding: var(--space-3) var(--space-5); border-bottom: 1px solid var(--rule); }
+.agent-chat-page__header { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: var(--space-3); }
+.agent-chat-page--gated .agent-chat-page__header { flex: 0 0 auto; padding: var(--space-3) var(--space-5); border-bottom: 1px solid var(--rule); }
+.agent-chat-page__heading { flex: 1 1 auto; min-width: 0; }
+.agent-chat-page__eyebrow { margin: 0; font-family: var(--mono); font-size: var(--text-eyebrow); letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-3); }
+.agent-chat-page__title { margin: 0; font-family: var(--serif); font-size: var(--text-title); font-weight: var(--weight-display); line-height: 1.15; overflow-wrap: anywhere; }
+.agent-chat-page__actions { flex: 0 0 auto; display: flex; align-items: center; gap: var(--space-2); }
+.agent-chat-page__notice { flex: 0 0 auto; padding: var(--space-2) var(--space-5); border-bottom: 1px solid var(--rule); }
+.agent-chat-page__conversation { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+.agent-chat-page__conversation > * { flex: 1 1 auto; min-height: 0; }
+.agent-chat-page__rail { min-height: 0; overflow: auto; padding: var(--space-5); border-inline-start: 1px solid var(--rule); background: var(--paper-2); }
+.agent-chat-page__toggle { display: none; flex: 0 0 auto; }
+.agent-chat-page__rail-close { display: none; justify-content: flex-end; }
+/* The list's own close button only means something while it is a drawer. */
+@media (min-width: 860px) {
+  .agent-chat-page__list .leftrail-panel-head > .sesshist-mini-btn:last-child { display: none; }
+}
+@media (max-width: 1023px) {
+  .agent-chat-page--with-rail { grid-template-columns: 272px minmax(0, 1fr); }
+  .agent-chat-page__toggle--details { display: inline-flex; }
+  .agent-chat-page__rail { position: absolute; inset-block: 0; inset-inline-end: 0; z-index: 30; width: min(360px, 92%); box-shadow: -18px 0 44px -24px var(--ink-shadow); transform: translateX(100%); visibility: hidden; transition: transform var(--dur-ui) var(--ease-standard), visibility var(--dur-ui); }
+  .agent-chat-page--drawer-details .agent-chat-page__rail { transform: none; visibility: visible; }
+  .agent-chat-page__rail-close { display: flex; }
+}
+@media (max-width: 859px) {
+  .agent-chat-page, .agent-chat-page--with-rail { grid-template-columns: minmax(0, 1fr); }
+  .agent-chat-page__toggle--list { display: inline-flex; }
+  .agent-chat-page__bar { padding: var(--space-2) var(--space-3); }
+  .agent-chat-page__notice { padding: var(--space-2) var(--space-3); }
+  .agent-chat-page__list { position: absolute; inset-block: 0; inset-inline-start: 0; z-index: 30; width: min(320px, 92%); box-shadow: 18px 0 44px -24px var(--ink-shadow); transform: translateX(-100%); visibility: hidden; transition: transform var(--dur-ui) var(--ease-standard), visibility var(--dur-ui); }
+  .agent-chat-page--drawer-conversations .agent-chat-page__list { transform: none; visibility: visible; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .agent-chat-page__rail, .agent-chat-page__list { transition: none; }
+}
+
 /* The site tier does not inherit the authenticated app shell's main padding.
    Give participant pages one governed reading frame while leaving explicit
    full-bleed public/CMS sections untouched. */
@@ -9741,29 +9800,12 @@ button.teampage-skill-chip:not(:disabled):hover { background: var(--clay-soft); 
 }
 
 @media (max-width: 719px) {
-  .site-shell .public-shell-header {
-    min-height: 56px;
-    gap: var(--space-2);
-    padding: var(--space-2) var(--space-4);
-  }
-  .site-shell .public-shell-brand { min-width: 0; }
-  .site-shell .public-shell-brand .app-gate-product {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    font-size: var(--text-subtitle);
-  }
-  .site-shell .public-shell-actions { flex: 0 0 auto; gap: var(--space-1); }
-  .site-shell .site-header-language { display: none; }
-  .site-shell .theme-toggle button {
-    width: 32px;
-    min-width: 32px;
-    min-height: 32px;
-    padding: 0;
-  }
-  .site-shell .signin-trigger { min-height: 36px; padding-inline: var(--space-3); }
+  /* ADR 1213 D2 — the header itself takes the shared public-shell phone rules;
+     the site tier only swaps its strip for the bottom tab bar. */
   .site-nav--desktop { display: none; }
-  .site-shell .public-shell-main { padding-bottom: calc((2 * var(--space-6)) + var(--space-1) + env(safe-area-inset-bottom)); }
+  /* The fixed tab bar covers the shell's foot: the footer (ADR 1213 D3), now
+     the last thing in the shell, keeps clear of it. */
+  .site-shell { padding-bottom: calc((2 * var(--space-6)) + var(--space-1) + env(safe-area-inset-bottom)); }
   .site-shell .public-shell-main > .page {
     width: min(calc(100% - (2 * var(--space-4))), 72rem);
     padding-block: var(--space-5);
@@ -9865,11 +9907,9 @@ button.teampage-skill-chip:not(:disabled):hover { background: var(--clay-soft); 
   .site-mobile-nav__more-link:hover { background: var(--paper-2); color: var(--clay-text); }
   .site-mobile-nav__more-link:focus-visible { outline: 2px solid var(--clay-text); outline-offset: 2px; }
   .site-mobile-nav__more-link[aria-current='page'] { background: var(--clay-soft); color: var(--clay-text); }
-  .site-mobile-nav__locale { margin-top: var(--space-3); padding-top: var(--space-3); border-top: 1px solid var(--rule); }
 }
 
 @media (max-width: 479px) {
-  .site-shell .public-shell-brand .app-gate-product { display: none; }
   /* Six mobile tabs at 320px are ~52px each; the item padding left the label
      44px and ellipsised "Discover" (45) and "Progress" (46) — measured on
      kicktodo, 2026-11-01. With no inline padding the label has the full cell. */
@@ -10406,11 +10446,11 @@ a.fp-post__share { text-decoration: none; }
 .public-shell-actions { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-2); min-width: 0; }
 .public-shell-page-actions { display: flex; align-items: center; gap: var(--space-1); }
 .public-shell-page-actions:empty { display: none; }
-.public-shell:not(.site-shell) :is(.public-menu__btn, .signin-trigger, .account-menu-trigger, .public-shell-page-actions > a) {
+.public-shell :is(.public-menu__btn, .signin-trigger, .account-menu-trigger, .public-shell-page-actions > a) {
   min-height: 40px;
 }
-.public-shell:not(.site-shell) .public-shell-page-actions > a { justify-content: center; }
-.public-shell:not(.site-shell) .account-menu-popover {
+.public-shell .public-shell-page-actions > a { justify-content: center; }
+.public-shell .account-menu-popover {
   inset-inline-start: auto;
   inset-inline-end: 0;
   top: calc(100% + var(--space-5));
@@ -10521,34 +10561,34 @@ a.fp-post__share { text-decoration: none; }
   .public-shell-demochip { display: none; }
   .public-menu__label { display: none; }
   .public-primary-nav { display: none; }
-  .public-shell:not(.site-shell) .public-shell-header {
+  .public-shell .public-shell-header {
     padding: 0 var(--space-3);
   }
   .public-shell-header__inner {
     min-height: 60px;
     gap: var(--space-2);
   }
-  .public-shell:not(.site-shell) .public-shell-brand {
+  .public-shell .public-shell-brand {
     min-width: 0;
     flex: 1 1 auto;
   }
-  .public-shell:not(.site-shell) .public-shell-brand .app-gate-product {
+  .public-shell .public-shell-brand .app-gate-product {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
     font-size: var(--text-subtitle);
   }
-  .public-shell:not(.site-shell) .public-shell-actions {
+  .public-shell .public-shell-actions {
     flex: 0 0 auto;
     min-width: 0;
     gap: var(--space-1);
   }
-  .public-shell:not(.site-shell) .signin-trigger,
-  .public-shell:not(.site-shell) .public-menu__btn {
+  .public-shell .signin-trigger,
+  .public-shell .public-menu__btn {
     min-height: 44px;
   }
-  .public-shell:not(.site-shell) .public-shell-page-actions > a,
-  .public-shell:not(.site-shell) .account-menu-trigger { min-height: 44px; }
+  .public-shell .public-shell-page-actions > a,
+  .public-shell .account-menu-trigger { min-height: 44px; }
   .public-menu__panel {
     position: fixed;
     inset-inline: var(--space-3);
@@ -10561,17 +10601,17 @@ a.fp-post__share { text-decoration: none; }
 /* Phones: the wordmark never truncates. The account button moves into the menu
    panel, the wordmark stops shrinking, and the call to action may wrap instead. */
 @media (max-width: 479px) {
-  .public-shell:not(.site-shell) .public-shell-signin { display: none; }
-  .public-shell:not(.site-shell) .public-menu__signin { display: flex; }
-  .public-shell:not(.site-shell) .public-shell-brand { flex: 0 0 auto; }
-  .public-shell:not(.site-shell) .public-shell-brand .app-gate-product { overflow: visible; text-overflow: clip; }
-  .public-shell:not(.site-shell) a.btn.public-shell-cta { min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; text-align: center; line-height: 1.15; }
+  .public-shell .public-shell-signin { display: none; }
+  .public-shell .public-menu__signin { display: flex; }
+  .public-shell .public-shell-brand { flex: 0 0 auto; }
+  .public-shell .public-shell-brand .app-gate-product { overflow: visible; text-overflow: clip; }
+  .public-shell a.btn.public-shell-cta { min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; text-align: center; line-height: 1.15; }
   /* A CMS nav CTA (nav.cta) made the header wider than a 360px phone: the actions
      were sized to their content (flex: 0 0 auto above), so the CTA never got the
      narrower box its `white-space: normal` needs to wrap. The actions may shrink
      now, and only the CTA gives way: the menu keeps its 44px target. */
-  .public-shell:not(.site-shell) .public-shell-actions { flex: 0 1 auto; }
-  .public-shell:not(.site-shell) .public-shell-actions > .public-menu { flex: none; }
+  .public-shell .public-shell-actions { flex: 0 1 auto; }
+  .public-shell .public-shell-actions > .public-menu { flex: none; }
 }
 
 @media (min-width: 621px) and (max-width: 860px) {
@@ -10579,8 +10619,8 @@ a.fp-post__share { text-decoration: none; }
 }
 
 @media (max-width: 900px) {
-  .public-shell:not(.site-shell) .account-menu-name { display: none; }
-  .public-shell:not(.site-shell) .account-menu-trigger { padding-inline-end: var(--space-1); }
+  .public-shell .account-menu-name { display: none; }
+  .public-shell .account-menu-trigger { padding-inline-end: var(--space-1); }
 }
 
 
@@ -11813,6 +11853,8 @@ a.fp-post__share { text-decoration: none; }
 }
 .cv-editor__panel-title { margin: 0; font-size: var(--text-eyebrow); font-weight: var(--weight-head); text-transform: uppercase; letter-spacing: 0.04em; color: var(--ink-3); }
 .cv-editor__palette-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-1); }
+/* ADR 1196 D1 — a canvas type's own section, first in the left rail. */
+.cv-editor__rail-section { display: flex; flex-direction: column; gap: var(--space-2); padding-block-end: var(--space-3); border-block-end: 1px solid var(--rule); }
 .cv-editor__palette-item { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); width: 100%; text-align: left; padding: var(--space-1) var(--space-2); font-size: var(--text-sm); color: var(--ink); background: var(--paper); border: 1px solid var(--rule); border-radius: var(--radius-lg); cursor: pointer; }
 /* Pin the background too (slab-trap guard): a bare <button>, so `button:hover`
    would fill it with the clay-strong primary slab instead of the intended

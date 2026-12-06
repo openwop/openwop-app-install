@@ -7,18 +7,21 @@
  * tombstone. Tenant-scoped only: a principal id is not
  * issuer-qualified, so it is never matched in another tenant.
  */
+import { changeSetsCreatedBy, eraseChangeSetCreators } from './changeSetService.js';
+import { eraseJobActors, jobActorRows } from './execution.js';
 import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { subjectKeyForms, ERASED_USER_REF } from '../../host/subjectErasureRedaction.js';
-import { eraseClientCreators } from './clientService.js';
-import { eraseAssetCreators } from './assetService.js';
-import { eraseApproverCreators, purgePortalForOrg } from './portal.js';
-import { eraseClientDecisionWriters } from './approval.js';
-import { eraseAgentBindingEditors } from './agentBindingService.js';
-import { eraseReportActors } from './reports/reportService.js';
-import { dropReportLinksOfCollaborator, eraseReportLinkSenders } from './reports/portalLinks.js';
-import { eraseClientNoteProposalDeciders } from './clientMemory.js';
-import { eraseClientContextSourceEditors } from './clientContext.js';
-import { eraseRequestActors } from './requestService.js';
+import { clientsCreatedBy, eraseClientCreators } from './clientService.js';
+import { assetsCreatedBy, eraseAssetCreators } from './assetService.js';
+import { approvalLinksSentBy, eraseApproverCreators, purgePortalForOrg, dropApprovalLinksOfCollaborator } from './portal.js';
+import { clientDecisionsWrittenAs, eraseClientDecisionWriters, eraseClientDecisionApprover } from './approval.js';
+import { agentBindingsEditedBy, eraseAgentBindingEditors } from './agentBindingService.js';
+import { eraseReportActors, reportActorRows } from './reports/reportService.js';
+import { dropReportLinksOfCollaborator, eraseReportLinkSenders, reportLinksSentBy } from './reports/portalLinks.js';
+import { eraseClientNoteProposalDeciders, noteProposalsDecidedBy } from './clientMemory.js';
+import { contextSourcesEditedBy, eraseClientContextSourceEditors } from './clientContext.js';
+import { eraseRequestActors, requestActorRows } from './requestService.js';
 import { purgeCollaboratorsForOrg, registerCollaboratorEraseHook, registerCollaboratorPurgeHook, type ExternalCollaborator } from '../../host/externalCollaborators.js';
 import { purgeLinksForResource } from '../sharing/sharingService.js';
 import { eraseIntakesOfCollaborator, purgeIntakesForOrg } from './collaboration/intake.js';
@@ -39,8 +42,40 @@ export async function eraseCampaignOpsSubject(tenantId: string, subjectKey: stri
     + (await eraseReportLinkSenders(tenantId, forms, ERASED_USER_REF)) // ADR 0957 P2 — who sent a report link
     + (await eraseClientNoteProposalDeciders(tenantId, forms, ERASED_USER_REF))
     + (await eraseClientContextSourceEditors(tenantId, forms, ERASED_USER_REF))
-    + (await eraseRequestActors(tenantId, forms, ERASED_USER_REF)); // CHAN-F19 #3 — change requests
+    + (await eraseRequestActors(tenantId, forms, ERASED_USER_REF)) // CHAN-F19 #3 — change requests
+    + (await eraseChangeSetCreators(tenantId, forms, ERASED_USER_REF)) // Data A+ — change set authors
+    + (await eraseJobActors(tenantId, forms, ERASED_USER_REF)); // Data A+ — job actors and step resolvers
   return { rowsTouched };
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseCampaignOpsSubject`, through the
+ * read half of each of the twelve helpers the eraser calls (same tenant, same
+ * forms). Each row names what the person did, never another person's id (a client
+ * approver or link recipient is `other-participant`). Left out: link URLs and
+ * grants, a binding's credential ref, idempotency keys, report snapshots, asset
+ * locators and the change-set entries themselves. Read only.
+ */
+export async function exportCampaignOpsSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey || subjectKey === ERASED_USER_REF) return {};
+  const forms = subjectKeyForms(subjectKey).forms;
+  const { definitions, reports } = await reportActorRows(tenantId, forms);
+  const sections: Record<string, readonly unknown[]> = {
+    campaignClientsCreated: await clientsCreatedBy(tenantId, forms),
+    campaignAssetsCreated: await assetsCreatedBy(tenantId, forms),
+    campaignApprovalLinksSent: await approvalLinksSentBy(tenantId, forms),
+    campaignClientDecisionsWrittenAs: await clientDecisionsWrittenAs(tenantId, forms),
+    campaignAgentBindingsEdited: await agentBindingsEditedBy(tenantId, forms),
+    campaignReportDefinitionsCreated: definitions,
+    campaignReportsActedOn: reports,
+    campaignReportLinksSent: await reportLinksSentBy(tenantId, forms),
+    campaignNoteProposalsDecided: await noteProposalsDecidedBy(tenantId, forms),
+    campaignContextSourcesEdited: await contextSourcesEditedBy(tenantId, forms),
+    campaignChangeRequests: await requestActorRows(tenantId, forms),
+    campaignChangeSetsCreated: await changeSetsCreatedBy(tenantId, forms),
+    campaignJobs: await jobActorRows(tenantId, forms),
+  };
+  return Object.fromEntries(Object.entries(sections).filter(([, rows]) => rows.length > 0));
 }
 
 /** ADR 0958 P5 — campaign-ops' rows that name an external collaborator: their
@@ -48,7 +83,9 @@ export async function eraseCampaignOpsSubject(tenantId: string, subjectKey: stri
  *  before the collaborator record is deleted, for both the home-tenant and the
  *  agency (email-keyed) erasure. */
 export async function eraseCollaboratorRows(c: ExternalCollaborator): Promise<number> {
-  const n = await eraseIntakesOfCollaborator(c) + await dropReportLinksOfCollaborator(c); // ADR 0957 P2
+  const n = await eraseIntakesOfCollaborator(c) + await dropReportLinksOfCollaborator(c) // ADR 0957 P2
+    + await dropApprovalLinksOfCollaborator(c) // census wave E — their dead approval links
+    + await eraseClientDecisionApprover(c.tenantId, c.collaboratorId); // census wave E — the decisions they made are kept
   return n + await purgeLinksForResource(c.tenantId, 'collab_invite', c.collaboratorId);
 }
 
@@ -80,6 +117,7 @@ export async function purgeCollaborationForOrg(tenantId: string, orgId: string):
 
 export function registerCampaignOpsErasure(): void {
   registerSubjectEraser(eraseCampaignOpsSubject);
+  registerSubjectExporter(exportCampaignOpsSubject, { mirrors: ['eraseCampaignOpsSubject'] }); // ADR 1170 P2
   registerCollaboratorEraseHook(eraseCollaboratorRows);
   registerCollaboratorPurgeHook(purgeCollaboratorRows);
 }

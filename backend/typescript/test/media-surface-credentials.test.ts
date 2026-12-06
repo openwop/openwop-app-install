@@ -50,7 +50,7 @@ beforeAll(async () => {
   const d = getToggleDefault('media');
   if (d) await saveConfig({ ...d, status: 'on' }, 'test');
 
-  const stored = await mediaStorage.put(TENANT, { contentBase64: png, contentType: 'image/png' });
+  const stored = await mediaStorage.put(TENANT, { owner: { orgId: TENANT }, contentBase64: png, contentType: 'image/png' });
   token = stored.serveToken;
   await createAsset({
     tenantId: TENANT, orgId: ORG, name: 'shared.png', contentType: 'image/png',

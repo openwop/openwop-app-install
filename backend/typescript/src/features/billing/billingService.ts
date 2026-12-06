@@ -19,6 +19,7 @@
 import { isListedSuperadminTenant } from '../../host/superadmin.js';
 import { createHash, createHmac, timingSafeEqual, randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { registerRetentionPurger, purgeRowsByAge } from '../../host/retentionPurger.js';
 import { OpenwopError } from '../../types.js';
 import { fireSubscriptionInvoicePaid } from './subscriptionInvoiceHook.js';
@@ -156,7 +157,13 @@ export interface TokenBalance {
 const CREDITED_SESSIONS_MAX = 100;
 
 const subscriptions = new DurableCollection<Subscription>('billing:subscription', (s) => s.tenantId, undefined, (s) => s.tenantId);
+declareCollection('billing:subscription', { // ADR 1169 P2
+  owner: 'billing', description: 'The plan subscription of a tenant: plan tier, status, Stripe customer, subscription, price, invoice and payment method ids, period and trial dates, seats, ended subscription ids and sync time', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per tenant, kept while the tenant exists; account deletion cancels the Stripe subscriptions and the tenant teardown deletes it' },
+});
 const balances = new DurableCollection<TokenBalance>('billing:token-balance', (b) => b.tenantId, undefined, (b) => b.tenantId);
+declareCollection('billing:token-balance', { // ADR 1169 P2
+  owner: 'billing', description: 'The prepaid AI token balance of a tenant: tokens bought, tokens available and the checkout sessions already credited', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one money ledger row per tenant, kept while the tenant exists' },
+});
 
 /** ADR 0419 — a tenant's purchased feature-bundle grants. ONE row per tenant
  *  (a map of bundleId → grant) so the entitlement read is a single point-get on
@@ -187,6 +194,9 @@ function isGrantEntitled(g: BundleGrant | undefined, nowMs?: number): boolean {
 }
 export interface BundleEntitlements { tenantId: string; bundles: Record<string, BundleGrant>; updatedAt: string }
 const bundleEntitlements = new DurableCollection<BundleEntitlements>('billing:bundle-entitlement', (e) => e.tenantId, undefined, (e) => e.tenantId);
+declareCollection('billing:bundle-entitlement', { // ADR 1169 P2
+  owner: 'billing', description: 'The purchased feature bundles of a tenant: per bundle its status, Stripe subscription id and status, sync time and past-due start', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per tenant, kept while the tenant exists' },
+});
 // Idempotency: a processed Stripe event id is recorded so a webhook RETRY (or the
 // add-then-retire dual-endpoint cutover, R-1.4) never double-applies.
 //
@@ -204,6 +214,9 @@ interface WebhookEvent { eventId: string; processedAt: string; state?: 'claimed'
  *  over. Two 15 s Stripe reads plus CAS retries fit well inside it. */
 const EVENT_CLAIM_LEASE_MS = 120_000;
 const seenEvents = new DurableCollection<WebhookEvent>('billing:webhook-event', (e) => e.eventId);
+declareCollection('billing:webhook-event', { // ADR 1169 P2
+  owner: 'billing', description: 'A Stripe webhook event id with its claim or processed state, the dedup record against redelivery', tenantKey: 'host-global', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'deliberately never purged: a removed marker would let a resent Stripe event apply twice' },
+});
 // ADR 0380 correction: the webhook-event ledger is deliberately EXCLUDED from the
 // kvAgeOut size-hygiene registrations below — the dedup-guarantee analysis above
 // (unbounded manual/replay horizon) overrides the size argument.
@@ -1160,6 +1173,9 @@ type CheckoutRow = CheckoutSession & {
   tokens?: number;
 };
 const checkouts = new DurableCollection<CheckoutRow>('billing:checkout', (s) => s.sessionId);
+declareCollection('billing:checkout', { // ADR 1169 P2
+  owner: 'billing', description: 'A checkout session the host created: Stripe session id and hosted URL, price, mode, kind, token snapshot, funnel flags and fulfilment time', tenantKey: 'field', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 30 },
+});
 function kindOfPrice(priceId: string): CheckoutKind | undefined {
   if (planTierForPrice(priceId)) return 'plan';
   if (tokensForPackPrice(priceId)) return 'token-pack';
@@ -1479,6 +1495,9 @@ async function ensureStripeCustomer(tenantId: string, stripeKey: string): Promis
  *  recreate a terminal, non-entitling `canceled` row). */
 const ERASED_SUBSCRIPTION_TTL_DAYS = 30;
 const erasedSubscriptions = new DurableCollection<{ subscriptionId: string; at: string }>('billing:erased-subscription', (r) => r.subscriptionId);
+declareCollection('billing:erased-subscription', { // ADR 1169 P2
+  owner: 'billing', description: 'A Stripe subscription id that an account deletion ended, so a late webhook cannot recreate billing rows', tenantKey: 'host-global', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 30 },
+});
 registerKvAgeOut({ id: 'billing:erased-subscription', prefix: 'hostext:billing:erased-subscription:', ttlDays: ERASED_SUBSCRIPTION_TTL_DAYS, timestampField: 'at', hostGlobal: true });
 
 /** What {@link cancelTenantStripeSubscriptions} did, by Stripe subscription id. */
@@ -2083,6 +2102,9 @@ export async function setSeats(tenantId: string, seats: number): Promise<Subscri
 // ── billing coupons (deferred P2) ─────────────────────────────────────────────
 export interface BillingCoupon { code: string; type: 'percentage' | 'fixed'; value: number; createdAt: string }
 const billingCoupons = new DurableCollection<BillingCoupon & { tenantId: string }>('billing:coupon', (c) => `${c.tenantId}:${c.code}`);
+declareCollection('billing:coupon', { // ADR 1169 P2
+  owner: 'billing', description: 'A billing coupon of a tenant: code, percentage or fixed type and value', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'no delete path; kept until the tenant is deleted' },
+});
 export async function createBillingCoupon(tenantId: string, code: string, type: 'percentage' | 'fixed', value: number): Promise<BillingCoupon> {
   const c: BillingCoupon = { code: code.trim().toUpperCase(), type, value: Math.max(0, value), createdAt: nowIso() };
   if (!c.code) throw new OpenwopError('validation_error', 'A coupon code is required.', 400, {});
@@ -2099,6 +2121,9 @@ export async function billingCouponDiscount(tenantId: string, code: string, amou
 // ── invoices (deferred P2 — record + markdown; real PDF composes Documents 0053) ──
 export interface Invoice { invoiceId: string; tenantId: string; planTier: PlanTier; amount: number; currency: string; markdown: string; createdAt: string }
 const invoices = new DurableCollection<Invoice>('billing:invoice', (i) => i.invoiceId, undefined, (i) => i.tenantId);
+declareCollection('billing:invoice', { // ADR 1169 P2
+  owner: 'billing', description: 'An invoice record of a tenant: plan tier, amount, currency and the rendered markdown', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'a financial record with no delete path; kept until the tenant is deleted' },
+});
 export async function generateInvoice(tenantId: string, amount: number, currency = 'USD'): Promise<Invoice> {
   const sub = await getSubscription(tenantId);
   const invoiceId = `inv:${randomUUID().replace(/-/g, '')}`;

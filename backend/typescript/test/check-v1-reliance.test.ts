@@ -127,6 +127,21 @@ describe('v1-reliance — own-path gate and KEEP marker (ADR 0812 P4 slice 2b)',
     expect(keptLines(root, [SRC], ['*.ts'])).toHaveLength(1);
   });
 
+  it('leg 9b (ADR 1194 answer 8): a KEEP line spelling /v1 with NO trailing slash is counted too', () => {
+    // The two real shapes the old `/v1/`-only test missed: the OAuth redirect twin
+    // (`'/v1'`) and the A2A inbound path (`/v1${VENDOR_ROOT}`). A word character
+    // after it (`/v10`, `/v1beta`) is a different spelling and does not count.
+    const root = tree({ [`${SRC}/d.ts`]: [
+      `const a = base + '/v1';  // ${KEEP_MARKER}: registered twin`,
+      'const b = `/v1${VENDOR_ROOT}/a2a`;  // ' + KEEP_MARKER + ': inbound spelling',
+      `const c = 'POST:/v1/runs';  // ${KEEP_MARKER}: persisted key`,
+      `const d = '/v10/x';  // ${KEEP_MARKER}: not v1`,
+      `const e = '/v1beta/x';  // ${KEEP_MARKER}: not v1`,
+      `const f = 'no version here';  // ${KEEP_MARKER}: nothing spelled`,
+    ].join('\n') + '\n' });
+    expect(keptLines(root, [SRC], ['*.ts'])).toHaveLength(3);
+  });
+
   it('leg 10: the real entry point FAILS, naming file:line, when an own /v1 path lands in shipped code', () => {
     const root = tree({
       [`${SRC}/features/billing/stripeApi.ts`]: CHOKE_OK,

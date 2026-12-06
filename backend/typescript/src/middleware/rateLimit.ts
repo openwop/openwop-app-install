@@ -17,6 +17,14 @@
  * limiter remains the correct demo/single-instance default; operators needing
  * hard multi-instance limits front the service with one of the above.
  *
+ * ADR 1174 — CORRECTED: the per-process limits now also agree across instances,
+ * still with NO storage call on the request path. Each admitted request is noted
+ * in memory, the busy keys' counts are flushed to the shared fixed-window
+ * counter every 2 s, and a key the whole fleet has exhausted is refused on every
+ * instance until its window ends (`host/sharedWindowSync.ts`). On by default on
+ * Postgres; `OPENWOP_RATELIMIT_SHARED=on|off`. A hard ceiling still needs a
+ * gateway: overshoot is bounded by one flush interval, not zero.
+ *
  * Three buckets, ordered from outermost to innermost:
  *
  *   1. Per-IP sliding windows on EVERY request — TWO of them (ADR 0640):
@@ -78,6 +86,7 @@ import { apiKeysConfigured } from './apiKeyTenants.js';
 import { createLogger } from '../observability/logger.js';
 import { clientIp, isDirectLoopback } from '../host/clientIp.js';
 import { takeShared, adjustShared, _resetSharedRateLimitLocal } from '../host/sharedRateLimit.js';
+import { sharedLimitsEnabled, sharedRefusal, noteSharedHit, __resetSharedWindowSync } from '../host/sharedWindowSync.js';
 import { deployProfile } from '../host/deployPosture.js';
 import { admissionRefusalCounts, recordAdmissionRefusal, _resetAdmissionRefusals } from '../host/admissionRefusals.js';
 
@@ -246,6 +255,18 @@ function pruneWindow(times: number[], windowMs: number, now: number): number[] {
  */
 // Matched on the unversioned path, the only spelling that reaches here (ADR 0812).
 // A missed one is an availability bug: every open stream would burn the per-IP budget into a 429 reconnect loop.
+/**
+ * ADR 1174 — the fleet-wide half of a per-process limit. `refused` returns the
+ * seconds to wait when every instance together has used `scope`/`key`'s budget
+ * this window; `admitted` records a request this instance let through. Both are
+ * in memory: the accounting is flushed to the shared counter off the request
+ * path (`host/sharedWindowSync.ts`). Inert unless shared limits are on.
+ */
+const fleet = {
+  refused(scope: string, key: string): number | null { return sharedLimitsEnabled() ? sharedRefusal(scope, key) : null; },
+  admitted(scope: string, key: string, limit: number): void { if (sharedLimitsEnabled()) noteSharedHit(scope, key, limit); },
+};
+
 const SSE_STREAM_PATHS: readonly RegExp[] = [
   /^\/host\/openwop-app\/notifications\/stream$/,
   /^\/host\/openwop-app\/kanban\/boards\/[^/]+\/events$/,
@@ -349,6 +370,12 @@ export function enforceMcpPrincipalRateLimit(res: import('express').Response, pr
   const limit = loadLimits().mcpPrincipalReqsPerMin;
   if (limit === 0) return false;
   const now = Date.now();
+  const fleetWait = fleet.refused('mw.mcp-principal', principalId);
+  if (fleetWait !== null) {
+    log.warn('mcp principal rate limit hit', { principalId, tier: 'fleet', limit });
+    rejectRateLimited(res, 'mcp_principal_rate', fleetWait);
+    return true;
+  }
   const times = pruneWindow(mcpPrincipalReqTimes.get(principalId) ?? [], 60_000, now);
   if (times.length >= limit) {
     const oldest = times[0]!;
@@ -359,6 +386,7 @@ export function enforceMcpPrincipalRateLimit(res: import('express').Response, pr
   }
   times.push(now);
   mcpPrincipalReqTimes.set(principalId, times);
+  fleet.admitted('mw.mcp-principal', principalId, limit);
   return false;
 }
 
@@ -378,6 +406,12 @@ export function enforceA2aPrincipalRateLimit(res: import('express').Response, te
   if (limit === 0) return false;
   const key = `${tenantId}\u0000${principalId}`;
   const now = Date.now();
+  const fleetWait = fleet.refused('mw.a2a-principal', key);
+  if (fleetWait !== null) {
+    log.warn('a2a principal rate limit hit', { tier: 'fleet', limit });
+    rejectRateLimited(res, 'a2a_principal_rate', fleetWait);
+    return true;
+  }
   const times = pruneWindow(a2aPrincipalReqTimes.get(key) ?? [], 60_000, now);
   if (times.length >= limit) {
     const oldest = times[0]!;
@@ -387,6 +421,7 @@ export function enforceA2aPrincipalRateLimit(res: import('express').Response, te
   }
   times.push(now);
   a2aPrincipalReqTimes.set(key, times);
+  fleet.admitted('mw.a2a-principal', key, limit);
   return false;
 }
 
@@ -416,6 +451,11 @@ export function takeChannelInbound(bucket: string): { ok: true } | { ok: false; 
   const limit = loadLimits().channelInboundPerMin;
   if (limit === 0) return { ok: true };
   const now = Date.now();
+  const fleetWait = fleet.refused('mw.channel-inbound', bucket);
+  if (fleetWait !== null) {
+    log.warn('channel inbound rate limit hit', { bucket, tier: 'fleet', limit });
+    return { ok: false, retryAfterSeconds: fleetWait };
+  }
   const times = pruneWindow(channelInboundTimes.get(bucket) ?? [], 60_000, now);
   if (times.length >= limit) {
     channelInboundTimes.set(bucket, times);
@@ -424,6 +464,7 @@ export function takeChannelInbound(bucket: string): { ok: true } | { ok: false; 
   }
   times.push(now);
   channelInboundTimes.set(bucket, times);
+  fleet.admitted('mw.channel-inbound', bucket, limit);
   return { ok: true };
 }
 
@@ -575,6 +616,13 @@ export function ipRateLimitMiddleware(): RequestHandler {
     if (effectiveLimit === 0) { next(); return; }
     const bucket = keyId ?? clientIp(req);
     const now = Date.now();
+    const fleetScope = keyId ? 'mw.key-write' : isRead ? 'mw.ip-read' : 'mw.ip-write';
+    const fleetWait = fleet.refused(fleetScope, bucket);
+    if (fleetWait !== null) {
+      log.warn('ip rate limit hit', { ...(keyId ? { key: keyId } : { ip: bucket }), tier: 'fleet', limit: effectiveLimit });
+      rejectRateLimited(res, reason, fleetWait);
+      return;
+    }
     const times = pruneWindow(store.get(bucket) ?? [], 60_000, now);
     if (times.length >= effectiveLimit) {
       const oldest = times[0]!;
@@ -585,6 +633,7 @@ export function ipRateLimitMiddleware(): RequestHandler {
     }
     times.push(now);
     store.set(bucket, times);
+    fleet.admitted(fleetScope, bucket, effectiveLimit);
     next();
   };
 }
@@ -612,6 +661,12 @@ export function apiKeyRateLimitMiddleware(): RequestHandler {
     const limit = Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : 600;
     if (limit === 0) { next(); return; }
     const now = Date.now();
+    const fleetWait = fleet.refused('mw.api-key', p.principalId);
+    if (fleetWait !== null) {
+      log.warn('api key rate limit hit', { key: p.principalId, tier: 'fleet', limit });
+      rejectRateLimited(res, 'api_key_rate', fleetWait);
+      return;
+    }
     const times = pruneWindow(apiKeyReqTimes.get(p.principalId) ?? [], 60_000, now);
     if (times.length >= limit) {
       log.warn('api key rate limit hit', { key: p.principalId, recentReqs: times.length, limit });
@@ -621,6 +676,7 @@ export function apiKeyRateLimitMiddleware(): RequestHandler {
     times.push(now);
     if (apiKeyReqTimes.size > 20_000) apiKeyReqTimes.clear();
     apiKeyReqTimes.set(p.principalId, times);
+    fleet.admitted('mw.api-key', p.principalId, limit);
     next();
   };
 }
@@ -783,5 +839,6 @@ export function _resetRateLimitState(): void {
   ingestFailureTimes.clear();
   runWindowEpoch += 1;
   _resetSharedRateLimitLocal();
+  __resetSharedWindowSync();
   _resetAdmissionRefusals();
 }

@@ -7,10 +7,13 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   assertAnswer, assertMissing, capture, createHarness, getInvocationLog, inLane,
+  captureReplayDiagnostics, assertReplayDiagnostic,
   BYOK_REF, MODEL, MUST_BE_ABSENT, PATHS, ReplayEffectError, SYSTEM, TOOLS, type Harness, type Input, type Lane, type PublicPath,
 } from './support/aiReplaySafety.js';
 import { programMock, hasPendingMockProgram, receivedMaxTokens } from '../src/providers/dispatchMock.js';
 
+// ADR 1151 — the refusal diagnosis is a warn line; make sure the real sink writes it.
+const priorLogLevel = vi.hoisted(() => { const prior = process.env.OPENWOP_LOG_LEVEL; process.env.OPENWOP_LOG_LEVEL = 'warn'; return prior; });
 let h: Harness;
 // A developer shell with provider keys, a policy and a sabotage key exported. The
 // harness must scrub them for its own run and restore them on close (#6206 follow-up).
@@ -33,6 +36,7 @@ afterAll(async () => {
   // close restores the shell exactly, then this file restores the real shell.
   for (const [name, value] of Object.entries(SHELL)) expect(process.env[name], name).toBe(value);
   for (const [name, value] of shellBefore) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
+  if (priorLogLevel === undefined) delete process.env.OPENWOP_LOG_LEVEL; else process.env.OPENWOP_LOG_LEVEL = priorLogLevel;
 });
 
 describe('a developer shell does not leak into the fixture run', () => {
@@ -81,18 +85,21 @@ async function matching(source: Positive) {
 }
 
 describe.each(PATHS)('%s public replay boundary', (path: PublicPath) => {
-  it('serves a legacy source verbatim, refuses a changed request, and still executes an explicit branch', async () => {
+  it('serves current-writer history without recipe-2 metadata, refuses a changed request, and still executes an explicit branch', async () => {
+    // Current modern invocation identity with its recipe-2 stamp disabled (ADR 1151
+    // retitle): not a genuine pre-P3 writer witness — that is ai-replay-safety.legacy-source.
     process.env.OPENWOP_LLM_CACHE_KEY_RECIPE_2 = 'false';
     const source = await positive(await h.lane(path), { text: 'legacy source evidence', maxTokens: 64 }, 'LEGACY_SOURCE_' + path);
     expect(source.llmKey).toBeNull();
     process.env.OPENWOP_LLM_CACHE_KEY_RECIPE_2 = 'true';
-    await matching(source); // Turning the flag on must not rewrite a legacy source.
+    await matching(source); // Turning the flag on must not rewrite this unstamped current-writer row.
     const replay = await h.lane(path, { source: source.lane });
     const changed = { text: 'a different semantic request', maxTokens: 64 };
     const trap = h.plan(path, changed, 'UNSAFE_REPLAY_DISPATCH_' + path);
     const charge = vi.spyOn(h.storage, 'incrementManagedUsage'); // Call-through; no metering algorithm replacement.
     const requestsBefore = h.requests.length, chargesBefore = charge.mock.calls.length;
-    const outcome = await capture(() => h.invoke(replay, changed));
+    const observed = await captureReplayDiagnostics(() => h.invoke(replay, changed));
+    const outcome = observed.outcome;
     const key = h.key(replay);
     const requestsAfter = h.requests.length, chargesAfter = charge.mock.calls.length;
     const usageAfter = await h.usage(replay), recordAfter = await getInvocationLog().get(key);
@@ -102,6 +109,7 @@ describe.each(PATHS)('%s public replay boundary', (path: PublicPath) => {
     const branch = await h.lane(path, { source: source.lane, mode: 'branch' });
     await positive(branch, changed, 'BRANCH_IS_LIVE_' + path);
     assertMissing(outcome);
+    assertReplayDiagnostic(observed, 'ai_replay_record_missing', replay, [changed.text, source.key.invocationId]);
     expect(trapWasConsumed).toBe(false);
     expect(requestsAfter).toBe(requestsBefore);
     expect(chargesAfter).toBe(chargesBefore);
@@ -131,7 +139,8 @@ describe.each(PATHS)('%s public replay boundary', (path: PublicPath) => {
     const trap = h.plan(path, source.input, 'UNSAFE_RECIPE_MISMATCH_' + path);
     const charge = vi.spyOn(h.storage, 'incrementManagedUsage');
     const requestsBefore = h.requests.length, chargesBefore = charge.mock.calls.length;
-    const outcome = await capture(() => h.invoke(replay, source.input));
+    const observed = await captureReplayDiagnostics(() => h.invoke(replay, source.input));
+    const outcome = observed.outcome;
     const key = h.key(replay);
     const requestsAfter = h.requests.length, chargesAfter = charge.mock.calls.length;
     const usageAfter = await h.usage(replay), recordAfter = await log.get(key);
@@ -141,6 +150,7 @@ describe.each(PATHS)('%s public replay boundary', (path: PublicPath) => {
     expect(await log.llmCacheKey(source.key)).toBe(source.llmKey);
     await matching(source); // The same payload works after repairing only its stored key.
     assertMissing(outcome);
+    assertReplayDiagnostic(observed, 'ai_replay_recipe_mismatch', replay, [source.input.text, source.key.invocationId, other.llmKey]);
     expect(trapWasConsumed).toBe(false);
     expect(requestsAfter).toBe(requestsBefore);
     expect(chargesAfter).toBe(chargesBefore);
@@ -164,9 +174,11 @@ describe.each(PATHS)('%s public replay boundary', (path: PublicPath) => {
         ? vi.spyOn(h.storage, 'getInvocation').mockRejectedValueOnce(new Error('PRIVATE_STORAGE_READ_2918'))
         : vi.spyOn(h.storage, 'getInvocationLlmCacheKey').mockRejectedValueOnce(new Error('PRIVATE_STORAGE_READ_2918'));
       let outcome: Awaited<ReturnType<typeof capture>> | undefined;
+      let observed: Awaited<ReturnType<typeof captureReplayDiagnostics>> | undefined;
       let failedKey: ReturnType<Harness['key']> | undefined;
       try {
-        outcome = await capture(() => h.invoke(replay, source.input));
+        observed = await captureReplayDiagnostics(() => h.invoke(replay, source.input));
+        outcome = observed.outcome;
         failedKey = h.key(replay);
         expect(spy).toHaveBeenCalledTimes(1);
         expect(spy).toHaveBeenCalledWith(method === 'getInvocation' ? failedKey : source.key);
@@ -176,8 +188,9 @@ describe.each(PATHS)('%s public replay boundary', (path: PublicPath) => {
       const trapWasConsumed = trap.consumed;
       h.retire(trap);
       await matching(source); // The storage recovered; a blanket failure cannot satisfy this case.
-      if (!outcome || !failedKey) throw new Error('Actual public read-failure observation is missing');
+      if (!outcome || !failedKey || !observed) throw new Error('Actual public read-failure observation is missing');
       assertMissing(outcome);
+      assertReplayDiagnostic(observed, 'ai_replay_lookup_failed', replay, [source.input.text, source.key.invocationId]);
       expect(trapWasConsumed).toBe(false);
       expect(requestsAfter).toBe(requestsBefore);
       expect(chargesAfter).toBe(chargesBefore);
@@ -186,6 +199,46 @@ describe.each(PATHS)('%s public replay boundary', (path: PublicPath) => {
       expect(await getInvocationLog().get(source.key)).toEqual(source.payload);
     },
   );
+
+  it('serves a genuine hit despite a failed best-effort fork copy and emits no source-refusal diagnosis', async () => {
+    const source = await positive(await h.lane(path), { text: 'copy failure evidence', maxTokens: 64 }, 'COPY_SOURCE_' + path);
+    const replay = await h.lane(path, { source: source.lane });
+    const before = h.requests.length;
+    const copy = vi.spyOn(h.storage, 'putInvocation').mockRejectedValueOnce(new Error('PRIVATE_COPY_FAILURE'));
+    let observed: Awaited<ReturnType<typeof captureReplayDiagnostics>>;
+    try {
+      observed = await captureReplayDiagnostics(() => h.invoke(replay, source.input));
+      expect(copy).toHaveBeenCalledTimes(1);
+    } finally { copy.mockRestore(); }
+    expect(observed.outcome.kind).toBe('returned');
+    if (observed.outcome.kind !== 'returned') throw new Error('A copy failure replaced a valid source hit');
+    assertAnswer(observed.outcome.value, path, source.answer);
+    expect(observed.diagnostics).toEqual([]);
+    expect(h.requests).toHaveLength(before);
+    expect(await h.usage(replay)).toEqual(source.usage);
+    expect(await getInvocationLog().get(h.key(replay))).toBeNull();
+    expect(await getInvocationLog().get(source.key)).toEqual(source.payload);
+    await matching(source);
+    await positive(await h.lane(path, { source: source.lane, mode: 'branch' }), source.input, 'COPY_BRANCH_' + path);
+  });
+});
+
+it('a failing structured sink cannot replace the exact replay refusal or prevent subsequent valid/live controls', async () => {
+  const source = await positive(await h.lane('byok-plain'), { text: 'sink recovery evidence', maxTokens: 64 }, 'SINK_SOURCE');
+  const replay = await h.lane('byok-plain', { source: source.lane });
+  const changed = { text: 'changed sink request', maxTokens: 64 };
+  const trap = h.plan('byok-plain', changed, 'UNSAFE_SINK_DISPATCH');
+  const before = h.requests.length;
+  const sink = vi.spyOn(process.stdout, 'write').mockImplementation(() => { throw new Error('PRIVATE_DIAGNOSTIC_SINK'); });
+  let outcome: Awaited<ReturnType<typeof capture>>;
+  try { outcome = await capture(() => h.invoke(replay, changed)); } finally { sink.mockRestore(); }
+  const consumed = trap.consumed; h.retire(trap);
+  assertMissing(outcome);
+  expect(consumed).toBe(false);
+  expect(h.requests).toHaveLength(before);
+  expect(await h.usage(replay)).toEqual([]);
+  await matching(source);
+  await positive(await h.lane('byok-plain', { source: source.lane, mode: 'branch' }), changed, 'SINK_BRANCH');
 });
 
 

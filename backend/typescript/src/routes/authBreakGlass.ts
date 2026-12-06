@@ -35,6 +35,8 @@ import { promisify } from 'node:util';
 const scryptAsync = promisify(scryptCb) as (password: string, salt: Buffer, keylen: number, opts: { N: number; r: number; p: number }) => Promise<Buffer>;
 import { OpenwopError } from '../types.js';
 import { DurableCollection } from '../host/hostExtPersistence.js';
+import { declareCollection } from '../host/dataCatalog.js';
+import { registerDefaultWindowSweep, type PurgeOutcome } from '../host/retentionPurger.js';
 import { appendAudit } from '../host/auditChainService.js';
 import { getNotificationEmitter } from '../notifications/emitter.js';
 import { listMembers } from '../host/accessControlService.js';
@@ -55,8 +57,45 @@ const WINDOW_MS = 15 * 60_000;
 
 /** Durable single-use burn marker, CAS-claimed (insert-if-absent) so exactly
  *  one login wins a given token across instances. */
-interface BurnMarker { hashKey: string; usedAt: string; ip: string }
+interface BurnMarker { hashKey: string; usedAt: string; ip?: string; ipDroppedAt?: string }
 const burns = new DurableCollection<BurnMarker>('security:breakglass-burn', (b) => b.hashKey);
+declareCollection('security:breakglass-burn', { // ADR 1169 P2
+  owner: 'host', description: 'The single-use burn marker of one configured break-glass token hash: when it was used and, for 90 days after, from which client IP', tenantKey: 'host-global', pii: ['ip'], erasure: 'tenant-only', retention: { kind: 'permanent', reason: 'deleting a marker would re-arm a used break-glass token; rotating the configured hash is the only re-arm. The client IP is dropped from the marker 90 days after use' },
+});
+
+/**
+ * CAT-11 (ADR 1169/1170) — how long a burn marker keeps the client IP.
+ *
+ * The MARKER must stay forever: deleting it re-arms a used token. The IP on it
+ * does not have to. It is personal data with no tenant a DSAR can reach (the
+ * row is host-global), and it is not the forensic record: the success path
+ * writes `{ ip, at }` to the tamper-evident audit chain
+ * (`security.breakglass-login`) and to the members' notification, which carry
+ * their own retention. So the marker keeps the IP for a 90-day incident window
+ * (the time an operator looks at "who used break-glass from where"), then the
+ * default-window sweep drops it and stamps `ipDroppedAt`. The marker's other
+ * fields are a token hash and an instant.
+ */
+export const BREAKGLASS_BURN_IP_DAYS = 90;
+
+/** Drop the IP from every burn marker used more than `BREAKGLASS_BURN_IP_DAYS`
+ *  ago. Compare-and-swap per marker, so a concurrent write wins and is retried
+ *  on the next tick. Host-global: no tenant's legal hold applies to a row that
+ *  belongs to no tenant. Returns the markers changed and the ones that failed. */
+export async function sweepBreakGlassBurnIps(nowMs: number = Date.now()): Promise<PurgeOutcome> {
+  const cutoff = nowMs - BREAKGLASS_BURN_IP_DAYS * 86_400_000;
+  let deleted = 0;
+  let failed = 0;
+  for (const m of await burns.list()) {
+    if (m.ip === undefined) continue;
+    const used = Date.parse(m.usedAt);
+    if (!Number.isFinite(used) || used > cutoff) continue; // never on a guess
+    const next: BurnMarker = { hashKey: m.hashKey, usedAt: m.usedAt, ipDroppedAt: new Date(nowMs).toISOString() };
+    if (await burns.compareAndSwap(m, next)) deleted += 1; else failed += 1;
+  }
+  return { deleted, failed };
+}
+registerDefaultWindowSweep({ feature: 'breakglass-burn-ip', sweep: (nowMs) => sweepBreakGlassBurnIps(nowMs) });
 
 // In-route brute-force window (mirrors middleware/rateLimit.ts idioms — that
 // module's factories are path-specific, so a tiny local window beats exporting
@@ -223,6 +262,11 @@ export function registerBreakGlassRoutes(app: Express): void {
 }
 
 /** Test seam — clear the in-memory attempt window. */
+/** Test seam — the stored burn markers. */
+export async function _listBreakGlassBurnsForTest(): Promise<BurnMarker[]> { return burns.list(); }
+/** Test seam — write a burn marker. */
+export async function _putBreakGlassBurnForTest(m: BurnMarker): Promise<void> { await burns.put(m); }
+
 export function _resetBreakGlassAttempts(): void {
   attemptTimes.clear();
 }

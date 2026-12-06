@@ -400,7 +400,8 @@ export function registerCampaignStudioRoutes(deps: RouteDeps): void {
     try {
       await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
       const campaign = await loadCampaignScoped(req, 'workspace:read');
-      res.json({ preflight: await runPreflight(tenantOf(req), campaign) });
+      const isEnabled = (featureId: string): Promise<boolean> => requireFeatureEnabled(req, featureId, featureId).then(() => true, () => false);
+      res.json({ preflight: await runPreflight(tenantOf(req), campaign, isEnabled) });
     } catch (err) { next(err); }
   });
 

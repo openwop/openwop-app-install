@@ -17,6 +17,7 @@
  * caller ever blocks, and the ordinary (non-racing) path pays one extra CAS
  * write per NEW company/deal only (never on the found-existing path).
  */
+import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { type Contact, type ContactStage, getContact, updateContact } from './contactsService.js';
 import {
@@ -45,6 +46,9 @@ interface CompanyKeyClaim {
   companyId: string;
 }
 const companyKeyClaims = new DurableCollection<CompanyKeyClaim>('crm:companykeyclaim', (c) => c.claimId, undefined, (c) => c.claimId.split('::')[0]);
+declareCollection('crm:companykeyclaim', { // ADR 1169 P2
+  owner: 'crm', description: 'An insert-only claim on a company dedup key (business domain or given company name) holding the winning company id', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'a dedup claim that is never released' },
+});
 
 /** Claim row for the deal get-or-create race (CRMGAP-8) — keyed on the
  *  (company, contact) pair a re-convert would otherwise match by list-scan. */
@@ -53,6 +57,9 @@ interface DealKeyClaim {
   dealId: string;
 }
 const dealKeyClaims = new DurableCollection<DealKeyClaim>('crm:dealkeyclaim', (c) => c.claimId, undefined, (c) => c.claimId.split('::')[0]);
+declareCollection('crm:dealkeyclaim', { // ADR 1169 P2
+  owner: 'crm', description: 'An insert-only claim on a deal dedup key (company and contact pair) holding the winning deal id', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'a dedup claim that is never released' },
+});
 
 /** Public-webmail domains never identify a company — fall through to the
  *  name-match path instead (ADR 0209 §3). */

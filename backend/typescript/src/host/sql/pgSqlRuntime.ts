@@ -3,6 +3,7 @@ import { createHmac } from 'node:crypto';
 import { Client, Pool, escapeIdentifier, escapeLiteral, type PoolClient } from 'pg';
 import { parseIntoClientConfig } from 'pg-connection-string';
 import { roleForTenant, schemaForTenant, type PgClient } from './pgSql.js';
+import { beginTenantTx } from '../../storage/tenantTxContext.js';
 
 /** PUBLIC grants are inherited even by NOINHERIT roles. Never ignore them. */
 const UNSAFE_PRIVILEGES = `SELECT has_database_privilege(current_user, current_database(), 'CREATE') OR EXISTS (
@@ -97,7 +98,8 @@ export async function createPgSqlRuntime(config: { dsn: string; rolePasswordKey:
       const policy = await c.query(`SELECT current_setting('server_version_num')::int AS version,
         rolinherit AS can_inherit, rolsuper AS is_super FROM pg_roles WHERE rolname = current_user`);
       const version = provisioningVersion(policy.rows[0]);
-      await c.query('BEGIN');
+      // ADR 1189 TXC-N6 — provisioning is host work done for one tenant.
+      await beginTenantTx(c, 'pgSqlProvision', { tenantId: tenant, hostJob: 'pg-sql-provision' }, { foreignDb: true });
       try {
         const { rows } = await c.query(`SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole,
           rolreplication, rolbypassrls, shobj_description(oid, 'pg_authid') AS marker,

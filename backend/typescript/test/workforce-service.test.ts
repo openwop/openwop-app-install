@@ -11,7 +11,7 @@
  * tenant+workforce, fixed `NOW`), so the aggregates are pinned as exact numbers
  * measured from that seed — never recomputed with the aggregator under test.
  */
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { openSqliteStorage } from '../src/storage/sqlite/index.js';
 import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import {
@@ -106,6 +106,15 @@ describe('workforceService', () => {
     // the approval queue is non-empty (open runs at the head)
     const open = runs.filter((r) => r.status === 'waiting-approval');
     expect(open.length).toBeGreaterThan(0);
+  });
+
+  it('OUT-1 (ADR 1186, grade-data): the fabricated history writes no analytics outbox rows', async () => {
+    await seedWorkforceEntities();
+    const spy = vi.spyOn(storage, 'appendEventsBatch');
+    await seedWorkforceHistory(storage, 'demo', { nowMs: NOW, runCount: 2 });
+    expect(spy).toHaveBeenCalled();
+    for (const call of spy.mock.calls) expect(call[1], 'every seed batch is marked analytics:skip').toEqual({ analytics: 'skip' });
+    spy.mockRestore();
   });
 
   it('history seeding is idempotent per tenant', async () => {

@@ -136,7 +136,7 @@ export function CollabGrantPage(): JSX.Element {
       </section>
       {view.grant.resourceKind === 'campaign' && view.grant.actions.includes('upload') ? <IntakeSection grantId={view.grant.grantId} /> : null}
       <PortalSections grantId={view.grant.grantId} kind={view.grant.resourceKind} nonce={sectionNonce} />
-      {view.chat ? <PortalChat grantId={view.grant.grantId} onAnswered={onAnswered} /> : null}
+      {view.chat ? <PortalChat grantId={view.grant.grantId} onAnswered={onAnswered} chatFiles={view.chatFiles === true} /> : null}
     </div>
   );
 }

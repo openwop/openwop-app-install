@@ -149,3 +149,23 @@ membership-store fault over HTTP needs an enforcement-ON boot with a failing sto
   `speech_synthesis_unsupported`. Prod has no wildcard key today (scoped binding).
 - [x] Does D1 move a certified row? No (correction note above).
 - [x] ADR 0893's "wildcard primary credential" claim is false and is corrected inline there.
+
+## Vocabulary extension — AI replay refusal (2026-11-20 source proposal)
+
+The existing catalog adds `ai_replay_backend_unconfigured`,
+`ai_replay_lookup_failed`, `ai_replay_recipe_mismatch` and
+`ai_replay_record_missing`. A single internal adapter helper writes the fixed
+message `AI replay invocation refused` plus that closed `reasonCode`, with no
+request, identity, key, credential or exception fields. It preserves the existing
+external `ReplayEffectError` shape even if the diagnostic sink fails. A recipe
+mismatch emits once as a mismatch; it is not later relabeled a genuine miss.
+A valid recorded hit remains a hit when best-effort fork-copy persistence fails.
+Existing tenant-mismatch and invalid-record errors remain separate. Prospective
+real-sink/public-adapter and recovery controls are added; native execution is 0.
+
+> **CORRECTED 2026-12-01 (ADR 1151 integration review).** As landed, the four codes
+> ride the EXISTING #6206 refusal line (`ADR 1002: replay fork has no recorded AI
+> invocation; provider dispatch refused`), which by owner decision also carries
+> `runId`, `nodeId` and `effectKind`. "no ... identity ... fields" and the separate
+> fixed message `AI replay invocation refused` did not land. Request text, keys,
+> credentials and exception text stay off the line.

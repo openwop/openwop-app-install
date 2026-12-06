@@ -21,6 +21,8 @@
  * silently folded into `chat`.
  */
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
+import { registerKvAgeOut } from './kvAgeOut.js';
 import { listToggleDefaults } from './featureToggles/registry.js';
 import { managedBalanceDraw } from './managedBalanceHook.js';
 import { isBillingExemptTenant, PLAN_LIMIT_AI_CREDITS_MONTHLY, resolvePlanLimit } from './planLimitsSeam.js';
@@ -55,6 +57,16 @@ const featureSpend = new DurableCollection<FeatureSpendRow>(
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('managed:feature-spend', { // ADR 1169 P2
+  owner: 'host', description: 'One tenant, UTC day and feature: the managed-provider tokens, calls, charged token-equivalents and metered units attributed to that feature', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 400 },
+});
+
+// RI-11 — one row per tenant per UTC day per feature, so it needs a bound. Every
+// reader is a window (30 days: the usage rollup, the credit meter) or the
+// superadmin per-day lookup; 400 days of history covers them with a year to
+// spare. On the ADR 0380 lane via the collection (marker-aware), hold-aware.
+export const FEATURE_SPEND_RETENTION_DAYS = 400;
+registerKvAgeOut({ id: 'managed:feature-spend', prefix: 'hostext:managed:feature-spend:', ttlDays: FEATURE_SPEND_RETENTION_DAYS, timestampField: 'updatedAt', acceptIndexed: true });
 
 /** Same bound as `usageRollupService` / `workflowBudgets`. */
 const CAS_ATTEMPTS = 8;
@@ -225,6 +237,15 @@ const planAllowanceMonths = new DurableCollection<PlanAllowanceMonth>(
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('managed:plan-allowance-month', { // ADR 1169 P2
+  owner: 'host', description: 'One tenant and UTC month: the token-equivalents drawn from that month plan allowance', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 62 },
+});
+
+/** RI-11 — monthly counters: every reader reads only the CURRENT month. Aged on the
+ *  last write, 62 days keeps the previous month too (a previous-month row last
+ *  written on its 1st is at most 61 days old on the current month's last day). */
+export const PLAN_MONTH_COUNTER_RETENTION_DAYS = 62;
+registerKvAgeOut({ id: 'managed:plan-allowance-month', prefix: 'hostext:managed:plan-allowance-month:', ttlDays: PLAN_MONTH_COUNTER_RETENTION_DAYS, timestampField: 'updatedAt', acceptIndexed: true });
 
 function utcMonth(at: Date): string {
   return at.toISOString().slice(0, 7);

@@ -11,6 +11,11 @@
  *     rather than suspending a second time on the same key. Without this order a
  *     user's decline is silently overridden by a later connect — and a replay
  *     would take a different path than the live run did.
+ *  1b. ADR 1214 D7 — a connection whose grant is fine but whose provider could not
+ *     be reached to refresh it (`credentialStatusFor` → `unavailable`) fails the
+ *     step with the retryable `upstream_unavailable`. It is NOT suspended: §C.2's
+ *     reasons (`missing`, `expired`, `insufficient_scope`) would all be false, and
+ *     nothing the user does at `connectUrl` fixes a provider outage.
  *  2. With no recorded resolution: a credential that resolves lets the node run;
  *     otherwise the node suspends with a closed `CredentialData` — after emitting
  *     `connector.auth_expired` when the cause is a terminal refresh failure.
@@ -52,7 +57,7 @@ export function nodeOAuthDeclarationOf(config: unknown): NodeOAuthDeclaration | 
 
 /** A typed node failure the executor surfaces with its own code. */
 export class CredentialGateError extends Error {
-  constructor(readonly code: 'connector_auth_declined' | 'connector_auth_expired', message: string) {
+  constructor(readonly code: 'connector_auth_declined' | 'connector_auth_expired' | 'upstream_unavailable', message: string) {
     super(message);
     this.name = 'CredentialGateError';
   }
@@ -84,6 +89,7 @@ export async function runCredentialGate(args: {
       throw new CredentialGateError('connector_auth_declined', `The user declined to authorize ${declaration.provider}.`);
     }
     const after = await check();
+    if (after.status === 'unavailable') throw unavailable(declaration.provider);
     if (after.status !== 'ok') {
       throw new CredentialGateError('connector_auth_expired', `No credential for ${declaration.provider} resolves after authorization.`);
     }
@@ -92,6 +98,7 @@ export async function runCredentialGate(args: {
 
   const status = await check();
   if (status.status === 'ok') return;
+  if (status.status === 'unavailable') throw unavailable(declaration.provider);
 
   const connectUrl = connectUrlFor(args.runId, args.nodeId);
   if (connectUrl === null) {
@@ -116,4 +123,10 @@ export async function runCredentialGate(args: {
     },
     resumeSchema: { ...CREDENTIAL_RESUME_SCHEMA, properties: { outcome: { enum: ['authorized', 'declined'] } } },
   });
+}
+
+/** ADR 1214 D7 — the provider could not be reached to refresh a credential whose grant
+ *  is still valid. A retryable step failure, never a credential ask. */
+function unavailable(provider: string): CredentialGateError {
+  return new CredentialGateError('upstream_unavailable', `${provider} could not be reached to refresh the credential. The connection is still valid; the step can be retried.`);
 }

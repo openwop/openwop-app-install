@@ -17,6 +17,8 @@
  */
 import { createHash } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
+import { declarePiiFields } from '../../host/dataClassification.js';
 import { orgSubject } from '../../host/subject.js';
 import { addSubjectNote, clearSubjectNotes, listSubjectNotes, removeSubjectNote, subjectMemoryScope, type SubjectNote } from '../../host/subjectMemory.js';
 import { clearMemoryScope, listMemoryEntries } from '../../host/inMemorySurfaces.js';
@@ -61,6 +63,11 @@ const proposals = new DurableCollection<ClientNoteProposal>(
   undefined,
   (p) => p.tenantId,
 );
+declareCollection('campaign-ops:client-note-proposal', { // ADR 1169 P2
+  owner: 'campaign-ops', description: 'An agent proposed client note: content, rationale, proposing run and node, status, the deciding user and the note it became', tenantKey: 'indexed', pii: ['decidedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the client memory is purged' },
+});
+// Census wave E (ADR 0464 §9): eraseClientNoteProposalDeciders re-attributes it; content and rationale are the agent's notes about the client org, kept (stated limit, ADR 0464 §9).
+declarePiiFields('campaign-ops:client-note-proposal', ['decidedBy'], { maskGloballyByFieldName: false });
 
 const nowIso = (): string => new Date().toISOString();
 
@@ -169,6 +176,14 @@ export async function eraseClientNoteProposalDeciders(tenantId: string, forms: R
     }
   }
   return touched;
+}
+
+/** ADR 1170 P2 — read half of `eraseClientNoteProposalDeciders`: note proposals
+ *  this person decided (the decision, not the agent's proposed text). Read only. */
+export async function noteProposalsDecidedBy(tenantId: string, forms: ReadonlySet<string>): Promise<Array<{ orgId: string; proposalId: string; status: string; decidedAt?: string }>> {
+  return (await proposals.listForTenantIndexed(tenantId))
+    .filter((p) => p.tenantId === tenantId && p.decidedBy !== undefined && forms.has(p.decidedBy))
+    .map((p) => ({ orgId: p.orgId, proposalId: p.proposalId, status: p.status, ...(p.decidedAt ? { decidedAt: p.decidedAt } : {}) }));
 }
 
 export interface ClientMemoryPurgeReport {

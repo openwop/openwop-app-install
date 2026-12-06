@@ -22,6 +22,7 @@
  * computed; or `*.Dockerfile` stops counting as a build config (the real-repo floor).
  */
 import { describe, it, expect } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -37,15 +38,16 @@ function tree(files: Record<string, string>): string {
   return root;
 }
 
-// Load headroom: ~1s quiet, but 39s in the 2026-10-15 slot 95r' merge train at load1
-// ~17 (and >15s in 95r), past the 15s testTimeout. CPU contention, not a regression.
-const REAL_REPO_TIMEOUT_MS = 120_000;
+// The real-repo scan is a `git ls-files` listing (~0.1 s), not a tree walk. It
+// used to walk gitignored runtime state too: ~1 s on a clean clone, 23 s quiet on
+// the merge-train checkout, 150-365 s per file under gate load (2026-12-02/03 red
+// packets). The default testTimeout is now ample; see "a git work tree is listed".
 
 describe('check-build-installs — the real repo', () => {
   it('is clean: no build config runs `npm install`', () => {
     const { findings } = scan();
     expect(findings).toEqual([]);
-  }, REAL_REPO_TIMEOUT_MS);
+  });
 
   it('actually READ the build configs — a clean scan of nothing must not pass', () => {
     const { files, missing } = scan();
@@ -54,7 +56,7 @@ describe('check-build-installs — the real repo', () => {
     expect(missing).toEqual([]);
     for (const req of REQUIRED) expect(files).toContain(req);
     expect(files.length).toBeGreaterThanOrEqual(REQUIRED.length);
-  }, REAL_REPO_TIMEOUT_MS);
+  });
 });
 
 describe('check-build-installs — the finding arm', () => {
@@ -103,6 +105,37 @@ describe('check-build-installs — the finding arm', () => {
     try {
       const { findings } = scan({ root, required: ['Dockerfile'] });
       expect(findings).toEqual([]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('check-build-installs — a git work tree is listed, not walked', () => {
+  /**
+   * The real repo is scanned through `git ls-files --cached --others
+   * --exclude-standard` so the scan never descends into gitignored runtime state
+   * (the backend suite leaves ~489k tenant dirs under `backend/typescript/data/`,
+   * which made each walk 23 s and this file red trains under load). These pin
+   * that the listing still sees an UNCOMMITTED offender (untracked is not
+   * ignored), and that only what git ignores drops out.
+   */
+  it('flags an untracked, unignored config and skips only an ignored one', () => {
+    const root = tree({
+      Dockerfile: 'FROM node:22-slim\nRUN npm ci\n',
+      '.gitignore': 'runtime/\n',
+      'svc/Dockerfile': 'FROM node:22-slim\nRUN npm install\n', // untracked, NOT ignored
+      'runtime/Dockerfile': 'FROM node:22-slim\nRUN npm install\n', // ignored
+    });
+    try {
+      const git = (...args: string[]): void => { execFileSync('git', ['-C', root, ...args], { stdio: 'ignore' }); };
+      git('init', '-q');
+      git('add', 'Dockerfile', '.gitignore');
+      git('-c', 'user.email=t@example.invalid', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'init');
+      const { files, findings, missing } = scan({ root, required: ['Dockerfile'] });
+      expect(missing).toEqual([]);
+      expect(files).toEqual(['Dockerfile', 'svc/Dockerfile']);
+      expect(findings.map((f) => f.file)).toEqual(['svc/Dockerfile']);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

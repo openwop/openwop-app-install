@@ -59,6 +59,7 @@
  */
 
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { createLogger } from '../../observability/logger.js';
 import { listingTombstones, paidListings, nowIso } from './stores.js';
 
@@ -107,4 +108,33 @@ async function eraseCommerceConnectSubject(tenantId: string, subjectKey: string)
 /** Registered from the feature's boot module (feature → host, never the reverse). */
 export function registerCommerceConnectErasure(): void {
   registerSubjectEraser(eraseCommerceConnectSubject);
+  registerSubjectExporter(exportCommerceConnectSubject, { mirrors: ['eraseCommerceConnectSubject'] }); // ADR 1170 P2
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseCommerceConnectSubject`,
+ * matched the SAME way (this seller tenant's rows, the actor equal to the key
+ * exactly):
+ *  - `listingsDissolved`: each paid listing the person dissolved: the pack name
+ *    and when.
+ *  - `listingStateChanges`: each listing whose current hold or state the person
+ *    set: the pack name, the state and when.
+ * Left out: the operator's `reason` text, which the eraser keeps as the
+ * business record, and every money-truth store (keyed by workspace, not person).
+ * Read only.
+ */
+export async function exportCommerceConnectSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey || subjectKey === ERASED_VALUE) return {};
+  const dissolved = (await listingTombstones.listForTenantIndexed(tenantId))
+    .filter((t) => t.sellerTenantId === tenantId && t.by === subjectKey)
+    .sort((a, b) => a.at.localeCompare(b.at) || a.packName.localeCompare(b.packName))
+    .map((t) => ({ packName: t.packName, by: t.by, at: t.at }));
+  const states = (await paidListings.listForTenantIndexed(tenantId))
+    .flatMap((l) => (l.sellerTenantId === tenantId && l.stateMeta?.by === subjectKey
+      ? [{ packName: l.packName, state: l.state ?? 'active', by: l.stateMeta.by, at: l.stateMeta.at }] : []))
+    .sort((a, b) => a.packName.localeCompare(b.packName));
+  return {
+    ...(dissolved.length ? { listingsDissolved: dissolved } : {}),
+    ...(states.length ? { listingStateChanges: states } : {}),
+  };
 }

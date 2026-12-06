@@ -25,6 +25,7 @@
  */
 
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { OpenwopError } from '../types.js';
 import { listSecretRefs, type SecretScope } from '../byok/secretResolver.js';
 import { resolveUserNamedSecret } from '../byok/userNamedSecret.js';
@@ -69,6 +70,9 @@ export function isManagedRef(ref: string): boolean {
 const log = createLogger('host.chatByokConfig');
 
 const configs = new DurableCollection<ChatByokConfig>('host:chatByokConfig', (c) => c.tenantId);
+declareCollection('host:chatByokConfig', { // ADR 1169 P2
+  owner: 'host', description: 'The tenant chat BYOK binding: provider, model and a pointer to the BYOK secret (never the key)', tenantKey: 'field', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'tenant configuration, kept until cleared' },
+});
 
 /** The tenant's active chat binding, or null if unset. */
 export async function getChatByokConfig(tenantId: string): Promise<ChatByokConfig | null> {

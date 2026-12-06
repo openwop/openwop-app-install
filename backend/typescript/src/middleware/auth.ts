@@ -911,7 +911,13 @@ function personalTenantOfSession(session: SessionPayload): string {
 /** What a live-session check hands back: the epoch the session was validated
  *  against (`req.sessionEpoch`), or `undefined` when the session has no durable
  *  row to be revoked against (anon, never-bound, break-glass). */
-export interface SessionLiveness { epoch: number }
+export interface SessionLiveness {
+  epoch: number;
+  /** ADR 1187 — the durable `userId` of the ACTIVE canonical row the unbound
+   *  lane read (`assertPersonalSubjectLive`). Absent on the bound lane (the
+   *  cookie already names it) and when no row was ever bound. */
+  userId?: string;
+}
 
 /**
  * ADR 0621 D1 — is this durable-user session still allowed to exist? Called at
@@ -1083,7 +1089,10 @@ async function assertPersonalSubjectLive(
     throw new OpenwopError('session_revoked', 'This session was signed out. Sign in again.', 401, {});
   }
   if (opts.session) refuseRevokedFamily(opts.session, state.revokedFamilies);
-  return { epoch: state.sessionEpoch };
+  // ADR 1187 D1 — the row read here is the users feature's canonical fold, the
+  // same one the bind uses, and it is ACTIVE (refused above otherwise). Its id
+  // is the caller's canonical subject; returning it costs no extra read.
+  return { epoch: state.sessionEpoch, userId: state.userId };
 }
 
 /**
@@ -1407,7 +1416,6 @@ export function authMiddleware(): RequestHandler {
             && typeof cookieSession.userId === 'string'
               ? cookieSession.userId
               : undefined;
-          const effectiveSubject = boundUserId ?? subject;
           // ADR 0621 D1 (b) — the cookie-borne `userId` is about to become
           // `req.userId`: refuse a disabled / erased / revoked account HERE, on
           // the branch the signed-in SPA actually takes (it attaches a bearer
@@ -1421,6 +1429,14 @@ export function authMiddleware(): RequestHandler {
           // canonical read never creates. The epoch it returns is what the
           // promotion mint stamps, so "sign out everywhere" covers this lane.
           let validatedEpoch: number | undefined;
+          // ADR 1187 D2 (as corrected) — with no cookie naming the durable
+          // `userId` (a fresh direct host, or an unbound cookie), the read-only
+          // canonical read below names the ACTIVE row's id. It becomes the
+          // canonical subject ONLY for a shared workspace the `oidc:<sub>`
+          // spelling is not a member of and the `user:<userId>` spelling is (the
+          // rows a bind re-keyed). A row is not proof of a bind: rows are also
+          // created lazily, and an unbound human's member rows stay `oidc:<sub>`.
+          let liveRowUserId: string | undefined;
           // ADR 0833 D2/D3 — the same-identity user-tier cookie riding along
           // (bound or unbound), once it has passed the live check below. It is
           // the promotion's `source` (the family carries over) and what logout
@@ -1433,7 +1449,9 @@ export function authMiddleware(): RequestHandler {
             } else {
               const unboundCookie =
                 sameIdentityCookie && sameIdentityCookie.userId === undefined ? sameIdentityCookie : undefined;
-              validatedEpoch = (await assertPersonalSubjectLive(personalTenant, subject, { session: unboundCookie }))?.epoch;
+              const live = await assertPersonalSubjectLive(personalTenant, subject, { session: unboundCookie });
+              validatedEpoch = live?.epoch;
+              liveRowUserId = live?.userId;
             }
           } catch (err: unknown) {
             refuseSession(req, res, next, err);
@@ -1441,6 +1459,7 @@ export function authMiddleware(): RequestHandler {
           }
           req.sessionEpoch = validatedEpoch;
           if (sameIdentityCookie) req.cookieSession = sameIdentityCookie;
+          let canonicalUserId = boundUserId;
           // The ACTIVE workspace defaults to the personal tenant, but honors a
           // previously-switched workspace recorded on a matching user-tier cookie.
           // Defense-in-depth (ADR 0015): when that workspace is SHARED (≠ the
@@ -1468,7 +1487,12 @@ export function authMiddleware(): RequestHandler {
           if (requested && requested !== personalTenant) {
             // Membership keys on the CANONICAL subject — after an OIDC bind the
             // member rows were re-keyed `oidc:<sub>` → `user:<userId>`.
-            if (await isWorkspaceMember(effectiveSubject, requested)) active = requested;
+            if (await isWorkspaceMember(boundUserId ?? subject, requested)) {
+              active = requested;
+            } else if (!boundUserId && liveRowUserId && await isWorkspaceMember(liveRowUserId, requested)) {
+              active = requested;
+              canonicalUserId = liveRowUserId;
+            }
           } else if (requested) {
             active = requested;
           }
@@ -1480,12 +1504,13 @@ export function authMiddleware(): RequestHandler {
               && bearerSignInS !== undefined && bearerSignInS < cookieSession.iat) {
             req.mfaVerified = true;
           }
+          const effectiveSubject = canonicalUserId ?? subject;
           if (await refuseIfMfaRequired(req, res, next, active, personalTenant)) return;
           req.personalTenant = personalTenant;
           req.tenantId = active;
           // Bound (post-bind) callers present the stable `user:<userId>` principal;
           // unbound OIDC callers stay `oidc:<sub>` (backward-compatible).
-          if (boundUserId) req.userId = boundUserId;
+          if (canonicalUserId) req.userId = canonicalUserId;
           // ADR 0601 — `effectiveSubject` IS the RBAC subject membership is keyed
           // on, so this lane resolves through the member table like the HTTP one.
           req.principal = { principalId: effectiveSubject, tenants: [active], token: bearerToken, auth: { kind: 'subject' } };
@@ -1501,7 +1526,7 @@ export function authMiddleware(): RequestHandler {
               || cookieSession.tier !== 'user'
               || cookieSession.subject !== subject
               || cookieSession.tenantId !== (tokenRequested ? cookieRequested ?? personalTenant : active)
-              || cookieSession.userId !== boundUserId
+              || cookieSession.userId !== canonicalUserId
               // ADR 0833 D3 (review H1) — a verified bearer is a fresh IdP
               // authentication: re-stamp `authAt` daily, so a user whose IdP
               // still vouches for them never reaches the absolute cap.
@@ -1530,7 +1555,11 @@ export function authMiddleware(): RequestHandler {
               // absent — it reads as 0, and the row it matched was 0).
               ...(boundUserId && cookieSession
                 ? { userId: boundUserId, ...(typeof cookieSession.epoch === 'number' ? { epoch: cookieSession.epoch } : {}) }
-                : validatedEpoch !== undefined ? { epoch: validatedEpoch } : {}),
+                // ADR 1187 D3 — a `userId` the canonical read named on THIS
+                // request rides with the epoch that same read returned.
+                : canonicalUserId !== undefined && validatedEpoch !== undefined
+                  ? { userId: canonicalUserId, epoch: validatedEpoch }
+                  : validatedEpoch !== undefined ? { epoch: validatedEpoch } : {}),
               ...(mfaVerified || (cookieSession?.mfa === true && bearerSignInS !== undefined && bearerSignInS < cookieSession.iat) ? { mfa: true } : {}),
             }, { source: sameIdentityCookie ?? null, freshAuth: true });
             setSessionCookie(res, signSession(upgraded));
@@ -1631,6 +1660,8 @@ export function authMiddleware(): RequestHandler {
       return;
     }
     let session = cookieSession;
+    // ADR 1187 P2 — set from the cookie lane's liveness read (unbound only).
+    let cookieLiveRowUserId: string | undefined;
     if (!session) {
       if (enforceBearer) {
         // Bearer-required posture: no anon fallback. Matches the spec contract
@@ -1751,7 +1782,12 @@ export function authMiddleware(): RequestHandler {
       // is minted on refusal: this branch already HAS a session, and the helper's
       // caller returns without reaching the mint above.
       try {
-        req.sessionEpoch = (await assertSessionSubjectLive(session))?.epoch;
+        const live = await assertSessionSubjectLive(session);
+        req.sessionEpoch = live?.epoch;
+        // ADR 1187 P2 — the unbound lane's read already returns the canonical
+        // row's id. Kept only for the narrowed fallback below; never a subject
+        // on its own (a row is not proof of a bind).
+        if (session.tier === 'user' && session.userId === undefined) cookieLiveRowUserId = live?.userId;
       } catch (err: unknown) {
         refuseSession(req, res, next, err);
         return;
@@ -1784,11 +1820,43 @@ export function authMiddleware(): RequestHandler {
     // falls back to the personal tenant and we re-pin the cookie to clear the
     // stale workspace.
     let activeTenant = session.tenantId;
-    if (subject && activeTenant !== personalTenant) {
-      if (!(await isWorkspaceMember(subject, activeTenant))) {
+    // ADR 1158, cookie lane (ISS-029). A request sent straight to this host carries
+    // THIS host's cookie, which the workspace switch on the `/api` origin never
+    // updated. The bearer lane already takes the same-origin selection token in its
+    // place; a deployment whose direct origin authenticates by cookie alone (no
+    // bearer) resolved the personal workspace instead, and the example-data guard
+    // refused every shared-workspace write. Same rules as the bearer lane: bound to
+    // this identity, membership re-checked, and the cookie is never changed by it.
+    const tokenRequested = session.tier === 'user'
+      ? readWorkspaceSelection(req.headers[WORKSPACE_SELECTION_HEADER], personalTenant)
+      : undefined;
+    // ADR 1187 P2 — an UNBOUND user-tier cookie (no `userId`; minted before P1
+    // or on an `oidc:`-keyed path) whose `oidc:<sub>` spelling is not a member
+    // of the shared workspace, while the canonical row's `user:<userId>`
+    // spelling is (the rows a bind re-keyed). Same narrowed rule as the bearer
+    // lane (P1): only then does the row's id become the canonical subject. The
+    // cookie itself is never changed by it.
+    let canonicalUserId: string | undefined;
+    const admittedByCanonicalRow = async (ws: string): Promise<boolean> =>
+      session.userId === undefined && cookieLiveRowUserId !== undefined && (await isWorkspaceMember(cookieLiveRowUserId, ws));
+    if (tokenRequested !== undefined) {
+      if (tokenRequested !== personalTenant && subject !== undefined && (await isWorkspaceMember(subject, tokenRequested))) {
+        activeTenant = tokenRequested;
+      } else if (tokenRequested !== personalTenant && (await admittedByCanonicalRow(tokenRequested))) {
+        activeTenant = tokenRequested;
+        canonicalUserId = cookieLiveRowUserId;
+      } else {
         activeTenant = personalTenant;
-        session.tenantId = personalTenant;
-        setSessionCookie(res, signSession(session));
+      }
+    } else if (subject && activeTenant !== personalTenant) {
+      if (!(await isWorkspaceMember(subject, activeTenant))) {
+        if (await admittedByCanonicalRow(activeTenant)) {
+          canonicalUserId = cookieLiveRowUserId;
+        } else {
+          activeTenant = personalTenant;
+          session.tenantId = personalTenant;
+          setSessionCookie(res, signSession(session));
+        }
       }
     }
     req.tenantId = activeTenant;
@@ -1808,6 +1876,9 @@ export function authMiddleware(): RequestHandler {
     if (session.userId) {
       req.userId = session.userId;
       req.principal = { principalId: session.userId, tenants: [activeTenant], token: '', auth: { kind: 'subject' } };
+    } else if (canonicalUserId) {
+      req.userId = canonicalUserId;
+      req.principal = { principalId: canonicalUserId, tenants: [activeTenant], token: '', auth: { kind: 'subject' } };
     } else if (session.subject) {
       req.principal = { principalId: session.subject, tenants: [activeTenant], token: '', auth: { kind: 'subject' } };
     } else {

@@ -426,6 +426,34 @@ now pinned positively rather than left as an absent register row.
 | §E | recipe stamps distinguishable | the tags are IN both preimages (`openwop:activity:v2`, `openwop-semantic-request-v2`) — a v1 and a v2 digest cannot be mistaken for each other |
 | RFC 0041 §A | advertised recipe must be the one honoured | `routes/discovery.ts` unchanged (`spec-rfc-0041`); the `llm-cache-key` seam now answers v2 and echoes `recipe` |
 
+> **Compatibility frontier correction (2026-11-20, source proposal; native 0).**
+> That dual read remains supported for the **same run**, using the historical raw
+> request recipe and the currently authorized resolved reference-handle hash.
+> It is not evidence of a general pre-P3 source-fork bridge. The genuine writer
+> at `35a12948ad3626662244ad68056ab3eda2f99c75` keyed plain BYOK results without
+> logical ordinal/visit or a tenant stamp; SQLite used `INSERT OR REPLACE`.
+> One surviving row therefore cannot prove call cardinality or its mapping to
+> a current logical invocation. Ordinal zero, absent recipe-2 metadata and a
+> single usage event do not supply that proof. Current source replay reads the
+> modern exact identity and refuses an unproven match with the existing
+> `ReplayEffectError`/`replay_source_missing`; it does not guess another handle,
+> compress attempts/visits, scan old keys or dispatch live. Managed/plain and
+> tool rounds were outside that historical writer. Own-run support and its
+> existing tests remain intact; this correction retires neither legacy rows nor
+> the migration contract. Invocation reads have no TTL: run/tenant erasure owns
+> row lifetime. A genuine pinned-writer SQLite producer/rename/read experiment
+> remains required before claiming historical runtime compatibility.
+>
+> > **CORRECTED 2026-12-01 (ADR 1151 integration review).** This note reached
+> > `main` after an owner decision it contradicts. `e8d0a793af` (ADR 1002 D1a,
+> > #6156, 2026-11-23) made the BYOK `callAI` replay lane ALSO read the SOURCE
+> > run's record under the v1 provider key, so forks of pre-P3 runs replay
+> > instead of refusing (witness `test/ai-replay-safety.legacy-source.test.ts`).
+> > So "does not ... scan old keys" and "same run only" are false for the current
+> > code on that one path. The cardinality caveat above still stands as a risk the
+> > owner accepted, not as current behaviour; the managed and tool-round lanes
+> > never had a v1 shape and do no legacy read.
+
 #### Migration
 
 sqlite **39** / postgres **37**: `invocation_log.provider_key` → `invocation_id`.

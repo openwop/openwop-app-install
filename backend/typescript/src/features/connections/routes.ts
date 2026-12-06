@@ -36,8 +36,10 @@ import { sendError } from '../../middleware/errorEnvelope.js';
 import { chargeIngestFailure, sendChannelInboundRateLimited } from '../../middleware/rateLimit.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
 import { getPairing, pairConnection, unpair, type OutboundProvider } from './messagingOutbound.js';
+import { reconnectByOf } from './expiryNotice.js';
 import {
   setHostOAuthClient,
+  validLoginConfigId,
   listHostOAuthClients,
   deleteHostOAuthClient,
 } from './oauthClientStore.js';
@@ -63,6 +65,7 @@ import {
   writeScopesOf,
   inboundIngestUrl,
   redirectUri,
+  configuredRedirectUriVariant,
 } from './oauthFlow.js';
 import {
   setInboundConfig,
@@ -313,10 +316,19 @@ export function registerConnectionsRoutes(deps: RouteDeps): void {
       // configured refuses by design) is left out, not guessed; the panel then
       // shows no URI for it.
       const redirectUris: Record<string, string> = {};
+      // ADR 1194 O0 — while the host still sends the `/v1` twin, also the NEXT
+      // (unversioned) URI, from the same builder, so the operator registers it
+      // beside the current one before the flag flips (O1, O2). Once the flag is
+      // on, current already equals next and the field is omitted.
+      const showNext = configuredRedirectUriVariant() === 'versioned';
+      const nextRedirectUris: Record<string, string> = {};
       for (const p of listProviders()) {
         try { redirectUris[p.id] = redirectUri(p.id, origin); } catch { /* not buildable here: omitted */ }
+        if (showNext) {
+          try { nextRedirectUris[p.id] = redirectUri(p.id, origin, 'unversioned'); } catch { /* not buildable here: omitted */ }
+        }
       }
-      res.json({ clients: await listHostOAuthClients(), redirectUris });
+      res.json({ clients: await listHostOAuthClients(), redirectUris, ...(showNext ? { nextRedirectUris } : {}) });
     } catch (err) {
       next(err);
     }
@@ -332,10 +344,19 @@ export function registerConnectionsRoutes(deps: RouteDeps): void {
         throw new OpenwopError('validation_error', `Provider '${provider}' does not use OAuth — no client credentials to configure.`, 400, { provider });
       }
       const body = (req.body ?? {}) as Record<string, unknown>;
+      // ADR 1204 — optional Facebook Login for Business configuration ids (numeric).
+      const loginConfig: { read?: string; write?: string } = {};
+      for (const [k, field] of [['read', 'loginConfigRead'], ['write', 'loginConfigWrite']] as const) {
+        const v = body[field];
+        if (v === undefined || v === null || v === '') continue;
+        if (!validLoginConfigId(v)) throw new OpenwopError('validation_error', `${field} must be a numeric login configuration id.`, 400, { field });
+        loginConfig[k] = v;
+      }
       await setHostOAuthClient({
         provider,
         clientId: requireString(body.clientId, 'clientId'),
         clientSecret: requireString(body.clientSecret, 'clientSecret'),
+        ...(loginConfig.read || loginConfig.write ? { loginConfig } : {}),
         ...(actingUserOf(req) ? { updatedBy: actingUserOf(req) } : {}),
       });
       res.status(204).end(); // secret never echoed
@@ -359,7 +380,13 @@ export function registerConnectionsRoutes(deps: RouteDeps): void {
 
   // ── Connections ──
   app.get('/host/openwop-app/connections', wrap(async (req, res) => {
-    res.json({ connections: await listCallerConnections(req) });
+    // ADR 1204 P2 — `reconnectBy` marks a connection that cannot refresh and ends soon,
+    // so the page offers Reconnect while it still works.
+    const now = Date.now();
+    res.json({ connections: (await listCallerConnections(req)).map((c) => {
+      const reconnectBy = reconnectByOf(c, now);
+      return reconnectBy ? { ...c, reconnectBy } : c;
+    }) });
   }));
 
   app.post('/host/openwop-app/connections', wrap(async (req, res) => {

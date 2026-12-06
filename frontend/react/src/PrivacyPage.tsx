@@ -17,6 +17,7 @@
  * White-label note: the brand-bound tokens (domain, home/repo URLs) read
  * from `brand` so a re-deploy reflects them automatically.
  */
+import { useEffect } from 'react';
 import { Trans, useTranslation } from 'react-i18next';
 import { brand } from './brand/brand.js';
 import { Notice } from './ui/Notice.js';
@@ -28,6 +29,13 @@ import { VisitorConsentChoices } from './features/site/VisitorConsentChoices.js'
 export function PrivacyPage() {
   const { t } = useTranslation('chrome');
   const status = useDemoModeStatus();
+  // #6238 — the tab names the page, not only the product (as DocsPublicPage does).
+  const pageTitle = `${t('privacyTitle')} — ${brand.productName}`;
+  useEffect(() => {
+    const prev = document.title;
+    document.title = pageTitle;
+    return () => { document.title = prev; };
+  }, [pageTitle]);
   // UX-PRIV-1 — don't publish a disclosure derived from a deployment type we
   // haven't established. `unresolved` is a moment, not an answer.
   if (status === 'unresolved') {

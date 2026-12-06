@@ -18,6 +18,7 @@
  * overlays are a follow-on).
  */
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { createLogger } from '../observability/logger.js';
 import {
   createPage, getPage, transitionPage, updatePage,
@@ -213,6 +214,9 @@ export const DOCS: DocSeed[] = [
 ];
 
 const seedMarker = new DurableCollection<{ id: string; version: number }>('systemsite:docs-seed', (r) => r.id);
+declareCollection('systemsite:docs-seed', { // ADR 1169 P2
+  owner: 'host', description: 'The version marker of the system-site docs seed, so it runs once per seed version', tenantKey: 'host-global', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one seed marker row' },
+});
 
 async function doEnsure(): Promise<void> {
   // ADR 0931 — a distribution can turn this seed off. It then writes nothing;

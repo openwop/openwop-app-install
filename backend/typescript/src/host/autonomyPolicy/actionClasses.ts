@@ -40,6 +40,7 @@ export const NODE_ACTION_CLASSES: Readonly<Record<string, ActionClassEntry>> = O
   'feature.campaign-channels.nodes.publish-email-sequence': { class: 'none', why: 'ADR 0162: creates the approved sequence as DRAFT email templates and a DRAFT campaign (ctx.features.email.createDraftCampaign); never sends. Sending is email.campaign-send at the send chokepoint.' },
   'feature.campaign-channels.nodes.publish-social-posts': { class: 'none', why: 'ADR 0166: writes the approved posts into a DRAFT social-calendar document (ctx.features.documents.createDraftDocument), a handoff packet; no live social dispatch.' },
   'feature.campaign-channels.nodes.publish-ad-variants': { class: 'ads.publish', why: 'ADR 0167/0223: with an ad account connected, creates a real campaign on the ad platform, PAUSED, through ctx.ads.publishAd, which the adsAdapter gates as ads.publish. Going live is ads.launch, a separate gate.' },
+  'feature.campaign-channels.nodes.record-outcome': { class: 'none', why: "ADR 1154 D4: notes the channel's state on the run's own campaign row (ctx.features['campaign-orchestration'].recordChannelOutcome); nothing leaves the host." },
   'feature.production.nodes.plan-generate': { class: 'creative.generate', why: 'Generates the production plan from the merged channels.' },
   // ── external effects ──
   'core.openwop.integration.email-send': { class: 'email.campaign-send', why: 'Sends marketing email from a journey step.' },
@@ -49,6 +50,14 @@ export const NODE_ACTION_CLASSES: Readonly<Record<string, ActionClassEntry>> = O
   'feature.campaign-intel.nodes.apply-reallocation': { class: 'ads.budget', why: 'ADR 0952 D3: applies an approved reallocation plan; every op is adsAdapter.updateBudget, whose spend gate resolves the campaign policy itself (decreases first, caps re-checked on a current snapshot).' },
   'feature.campaign-ops.nodes.publish-report': { class: 'report.publish', why: 'Publishes a frozen report under its client policy and a snapshot-bound covering approval (ADR 0957).' },
   // ── internal: no campaign action class ──
+  // ADR 1154 D8 — the launch run. The check reads; turning ads on is the one
+  // spend-starting step and goes through ctx.ads.setDeliveryStatus, which the
+  // adsAdapter gates as ads.launch; marking the campaign active is a host write.
+  'feature.campaign-autopilot.nodes.launch-check': { class: 'none', why: 'ADR 1154 D8: reads the launch plan of the run\'s campaign; writes nothing.' },
+  'feature.campaign-autopilot.nodes.launch-ads': { class: 'ads.launch', why: 'ADR 1154 D8: asks to turn on the campaign\'s PAUSED platform campaigns through ctx.ads.setDeliveryStatus(active), which the adsAdapter gates as ads.launch (caps, then the spend approval). This starts spend.' },
+  'feature.campaign-autopilot.nodes.launch-pages': { class: 'content.publish', why: 'ADR 1154 D8: submits the campaign\'s drafted landing pages for review through ctx.features.cms.submitPage; approving a submitted page publishes it. The node never publishes; the content-publish approval is the gate.' },
+  'feature.campaign-autopilot.nodes.launch-emails': { class: 'email.campaign-send', why: 'ADR 1154 D8: submits the campaign\'s draft email campaigns for send review with sendOnApproval through ctx.features.email.submitForReview; approving the review sends it under the approver\'s connection. The node never approves or sends.' },
+  'feature.campaign-autopilot.nodes.mark-active': { class: 'none', why: 'ADR 1154 D8: sets the campaign\'s host status to active (launch run only); nothing leaves the host and nothing is charged.' },
   'feature.campaign-autopilot.nodes.start-stage': { class: 'none', why: 'ADR 0961 starts an internal drafting stage with projected, frozen campaign decisions. Each child effect retains its own approval and spend chokepoint; this node grants no external authority.' },
   'feature.campaign-brief.nodes.validate': { class: 'none', why: 'Validates the brief; writes nothing outside it.' },
   'feature.campaign-brief.nodes.promote-kernel': { class: 'none', why: 'ADR 1020 D8: saves the APPROVED messaging kernel onto the brief, after the approval; nothing leaves the host.' },

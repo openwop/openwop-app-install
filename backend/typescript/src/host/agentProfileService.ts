@@ -24,11 +24,13 @@
 import { agentStorageId } from '../executor/agentIdAliases.js';
 import type { AgentProfile, AgentCapabilityId } from '../types.js';
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { CAS_RETRIES, entityEtag, staleWriteError } from './entityVersion.js';
 import { listRoster } from './rosterService.js';
 import type { ToolPermissions } from './agentToolPermissions.js';
 import { registerCredentialRefConsumer } from './credentialRefRegistry.js';
 import { registerSubjectEraser } from './subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 import { ERASED, subjectKeyForms } from './subjectErasureRedaction.js';
 
 // ADR 0379 P2 — TENANT-QUALIFIED key: profileId equals the rosterId for
@@ -40,6 +42,9 @@ import { ERASED, subjectKeyForms } from './subjectErasureRedaction.js';
 // ADR 0763 — the profile of a renamed agent keeps ONE key across both spellings.
 const profileKey = (tenantId: string, profileId: string): string => `${tenantId}:${agentStorageId(profileId)}`;
 const profiles = new DurableCollection<AgentProfile>('agent-profile', (p) => profileKey(p.tenantId, p.profileId));
+declareCollection('agent-profile', { // ADR 1169 P2
+  owner: 'host', description: 'The profile of one named agent: role, activated capabilities, autonomy, permissions, memory scope, department, config parameters, knowledge bindings and an optional digital-twin link to a user', tenantKey: 'id-prefix', pii: ['twin'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'agent configuration, kept until the agent is removed from the roster' }, references: [{ field: 'profileId', target: 'roster', onDelete: 'cascade' }],
+});
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -647,6 +652,34 @@ export async function eraseSubjectAgentTwinLinks(tenantId: string, subjectKey: s
  *  dedupes by reference). Called from the host-erasers boot step. */
 export function registerAgentProfileTwinErasure(): void {
   registerSubjectEraser(eraseSubjectAgentTwinLinks);
+  registerSubjectExporter(exportSubjectAgentTwinLinks, { mirrors: ['eraseSubjectAgentTwinLinks'] }); // ADR 1170 P2
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectAgentTwinLinks`, matched
+ * the SAME way (this tenant's profiles, `subjectKeyForms` on `twin.userId` and
+ * `twin.linkedBy`):
+ *  - `agentTwinLinks`: each agent that is the person's digital twin, or whose twin
+ *    link they set; the other side is `other-participant` when it is someone else.
+ * Only the link, not the agent's configuration. Read only.
+ */
+export async function exportSubjectAgentTwinLinks(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const out: unknown[] = [];
+  for (const p of (await profiles.list()).filter((x) => x.tenantId === tenantId).sort((a, b) => a.profileId.localeCompare(b.profileId))) {
+    if (!p.twin) continue;
+    const userHit = forms.has(p.twin.userId);
+    const byHit = forms.has(p.twin.linkedBy);
+    if (!userHit && !byHit) continue;
+    out.push({
+      profileId: p.profileId, roleKey: p.roleKey,
+      twinOf: userHit ? p.twin.userId : 'other-participant',
+      linkedBy: byHit ? p.twin.linkedBy : 'other-participant',
+      linkedAt: p.twin.linkedAt,
+    });
+  }
+  return out.length ? { agentTwinLinks: out } : {};
 }
 
 /** Test-only: drop all profiles. */

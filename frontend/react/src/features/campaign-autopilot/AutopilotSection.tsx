@@ -104,6 +104,7 @@ export function AutopilotSection({ campaignId }: { campaignId: string }): JSX.El
               {item.missing?.length ? (
                 <span className="muted u-fs-13">— {item.missing.map((m) => t(missingKey(m), { defaultValue: m })).join(', ')}</span>
               ) : null}
+              {item.status !== 'ok' && item.id === 'channel-features' ? <span className="muted u-fs-13">{t('fixChannelFeatures')}</span> : null}
             </li>
           ))}
         </ul>

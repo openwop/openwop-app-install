@@ -24,6 +24,7 @@
  * `sanitizeFreeText` (secret-shaped strings).
  */
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { registerKvAgeOut } from './kvAgeOut.js';
 import { sanitizeFreeText } from '../byok/textRedaction.js';
 import { defangUntrustedFence, fenceUntrustedBlock } from './untrustedContent.js';
@@ -51,6 +52,9 @@ export interface CollabTurnMemory {
 
 // Tenant-indexed, so erasure and tenant teardown read one firm's rows, not a full scan.
 const memories = new DurableCollection<CollabTurnMemory>('collab:turn:memory', (m) => m.grantId, undefined, (m) => m.tenantId);
+declareCollection('collab:turn:memory', { // ADR 1169 P2
+  owner: 'host', description: 'The stored conversation of one outside collaborator with the agent of the resource they were granted: the last 40 messages', tenantKey: 'indexed', pii: ['collaboratorId', 'messages'], erasure: 'eraser', retention: { kind: 'operational', days: 30 }, references: [{ field: 'collaboratorId', target: 'extcollab:c', onDelete: 'cascade' }],
+});
 // Default ON: the retention is part of the privacy promise, not an operator option.
 // The sweep deletes through the collection, so the index marker goes with the row.
 registerKvAgeOut({ id: 'collab:turn:memory', prefix: 'hostext:collab:turn:memory:', ttlDays: MEMORY_TTL_DAYS, timestampField: 'updatedAt', acceptIndexed: true });

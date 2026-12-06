@@ -95,6 +95,11 @@ export interface UseChatSessionsOptions {
    *  dead-tab prune is one-shot and restored-ids-only, so it never covers a
    *  runtime cross-window delete. */
   onSessionDeleted?: (sessionId: string) => void;
+  /** ADR 1040 D5 / ADR 1213 D5 — list ONE agent's conversations (`?agentId=`,
+   *  the D2 server filter). With it set, an empty or failed list is shown as it
+   *  is: the local session index holds every conversation, so falling back to it
+   *  would list other agents' threads on an agent's own page. */
+  agentId?: string;
 }
 
 export function useChatSessions(options: UseChatSessionsOptions = {}): UseChatSessionsResult {
@@ -112,6 +117,7 @@ export function useChatSessions(options: UseChatSessionsOptions = {}): UseChatSe
   const channelRef = useRef<BroadcastChannel | null>(null);
   // Via a ref so a caller's inline callback never re-subscribes the channel.
   const onSessionDeletedRef = useRef(options.onSessionDeleted);
+  const { agentId } = options;
   onSessionDeletedRef.current = options.onSessionDeleted;
 
   // ADR 1019 D4 — a refresh asked for BECAUSE a header changed (`mustSee`) is not
@@ -126,7 +132,8 @@ export function useChatSessions(options: UseChatSessionsOptions = {}): UseChatSe
         refreshAgainRef.current = false;
         setError(null);
         try {
-          const list = await listChatSessions();
+          const list = await listChatSessions(agentId ? { agentId } : undefined);
+          if (agentId) { setSessions(list); continue; }
           // BE-first: if the backend returns chat sessions, use them.
           // If the BE list is empty (Cloud Run cold start, 401 between
           // deploys, fresh tenant), fall back to the local session index
@@ -141,8 +148,9 @@ export function useChatSessions(options: UseChatSessionsOptions = {}): UseChatSe
           }
         } catch (err) {
           // BE errored — fall back to local index. The user still sees
-          // their chats; we just can't sync across tabs/devices.
-          const local = readLocalSessionIndex();
+          // their chats; we just can't sync across tabs/devices. Not for an
+          // agent-scoped list: the index is every agent's (ADR 1040 D5).
+          const local = agentId ? [] : readLocalSessionIndex();
           if (local.length > 0) {
             setSessions(local);
             setError(null);
@@ -156,7 +164,7 @@ export function useChatSessions(options: UseChatSessionsOptions = {}): UseChatSe
     } finally {
       inFlightRef.current = false;
     }
-  }, []);
+  }, [agentId]);
   const refresh = useCallback(() => refreshImpl(false), [refreshImpl]);
 
   /** Read the localStorage session index written by `persistSession`

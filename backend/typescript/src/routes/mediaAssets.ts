@@ -27,10 +27,57 @@ import type { Express, Request, Response } from 'express';
 import { resolveMediaAsset, storeMediaAsset } from '../host/inMemorySurfaces.js';
 import { ALLOWED_UPLOAD_MIME, storableContentType } from '../host/allowedUploadMime.js';
 import { DurableCollection } from '../host/hostExtPersistence.js';
+import { declareCollection } from '../host/dataCatalog.js';
 import { createLogger } from '../observability/logger.js';
 import { ASSET_SERVE_PATH } from '../host/assetServePath.js';
 import { assetServeHeaders } from '../host/assetServeHeaders.js';
-import { assetAccessMode, assetCacheControl, assetReadConsumer, decideAssetRead } from '../host/assetAccess.js';
+import { assetAccessMode, assetCacheControl, assetReadConsumer, assetScopeMode, decideAssetRead } from '../host/assetAccess.js';
+import { assertOrgScope } from '../host/accessControlService.js';
+import { callerSubject, personalTenantOf } from '../host/requestSubject.js';
+import { resolveSubjectOrg } from '../host/subjectOrgScope.js';
+import { subjectWriteAllowed } from '../host/subjectAccess.js';
+import type { MediaOwner } from '../host/inMemorySurfaces.js';
+
+/**
+ * ADR 1211 D5.2 — the owner a scratch upload names, authorized BEFORE anything is
+ * stored or charged. Returns the owner, or null for the uniform 404 (an org the
+ * caller cannot write, a project not in that org, or one the caller cannot write,
+ * all read as "not found", as an unknown org does).
+ *  - neither given: the workspace root `{ orgId: tenantId }` (today's behaviour);
+ *  - `orgId` given: `workspace:write` in it (`assertOrgScope`); the root itself
+ *    needs no extra check (the caller is already in this tenant);
+ *  - `ownerSubject` given: `{kind:'project', id}` (else 400), its org must equal
+ *    `orgId`, or IS the org when `orgId` is omitted; `subjectWriteAllowed` on it.
+ * The same checks as the library's `resolveAssetOwnerSubject` (D5.1); host code
+ * cannot import the media feature, so they are composed here from the same seams.
+ */
+async function uploadOwner(req: Request, tenantId: string, body: { orgId?: unknown; ownerSubject?: unknown }): Promise<MediaOwner | 'invalid' | null> {
+  const subject = callerSubject(req);
+  let orgId: string | undefined;
+  if (body.orgId !== undefined && body.orgId !== null) {
+    if (typeof body.orgId !== 'string' || body.orgId.trim().length === 0) return 'invalid';
+    orgId = body.orgId;
+  }
+  let project: { kind: 'project'; id: string } | undefined;
+  if (body.ownerSubject !== undefined && body.ownerSubject !== null) {
+    const raw = body.ownerSubject as Record<string, unknown>;
+    if (typeof body.ownerSubject !== 'object' || Array.isArray(body.ownerSubject) || raw.kind !== 'project' || typeof raw.id !== 'string' || raw.id.trim().length === 0) return 'invalid';
+    project = { kind: 'project', id: raw.id };
+    const projectOrg = await resolveSubjectOrg(tenantId, project);
+    if (!projectOrg || (orgId !== undefined && projectOrg !== orgId)) return null;
+    orgId = projectOrg;
+    if (!(await subjectWriteAllowed(tenantId, project, { ...(subject ? { subject } : {}) }))) return null;
+  }
+  if (orgId === undefined || orgId === tenantId) return { orgId: tenantId, ...(project ? { ownerSubject: project } : {}) };
+  if (!subject) return null;
+  try {
+    const personal = personalTenantOf(req);
+    await assertOrgScope(tenantId, subject, orgId, 'workspace:write', personal ? { personalTenant: personal } : {});
+  } catch {
+    return null;
+  }
+  return { orgId, ...(project ? { ownerSubject: project } : {}) };
+}
 
 const log = createLogger('routes.mediaAssets');
 
@@ -69,6 +116,9 @@ interface TenantUploadUsage {
 /** Per-tenant rolling-window upload accounting (durable, read-through). One
  *  small row per tenant — never holds asset bytes. */
 const _uploadUsage = new DurableCollection<TenantUploadUsage>('media:upload-usage', (u) => u.tenantId);
+declareCollection('media:upload-usage', { // ADR 1169 P2
+  owner: 'media', description: 'The rolling daily upload budget of a tenant: window start, bytes and file count', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per tenant, reset each window' },
+});
 
 /** Charge `bytes` against the tenant's daily budget. Returns null when the
  *  charge fits (and persists the new total) or a reason string when it would
@@ -112,10 +162,17 @@ export function registerMediaAssetRoutes(app: Express): void {
     const token = req.params.token ?? '';
     const mode = assetAccessMode();
     const entry = await resolveMediaAsset(token);
-    const decision = mode === 'off' ? null : await decideAssetRead(req, token, entry?.tenantId ?? '');
+    // ADR 1211 — the resolved row goes in, so the owner scope reads its stamp
+    // without a second read.
+    const decision = mode === 'off' ? null : await decideAssetRead(req, token, entry?.tenantId ?? '', entry);
     const refused = decision !== null && !decision.allowed;
     if (entry && refused && mode === 'report') {
       log.info('asset_access_would_deny', { tenantId: entry.tenantId, ...assetReadConsumer(req) });
+    }
+    // ADR 1211 D3 — `OPENWOP_ASSET_SCOPE=report`: the owner scope failed and nothing
+    // else would have admitted the read. Never the token, the path or a query.
+    if (entry && decision?.scopeWouldDeny) {
+      log.info('asset_access_scope_would_deny', { tenantId: entry.tenantId, scopeFailedOn: decision.scopeWouldDeny.reason, /* not `reason`: a declared PII field name, so the logger pseudonymizes it */ ...(decision.scopeWouldDeny.scopedBy ? { scopedBy: decision.scopeWouldDeny.scopedBy } : {}), ...assetReadConsumer(req) });
     }
     if (!entry || (refused && mode === 'enforce')) {
       res.setHeader('Cache-Control', 'no-store');
@@ -137,7 +194,7 @@ export function registerMediaAssetRoutes(app: Express): void {
   // index.ts admits an 8mb-base64 payload).
   app.post('/host/openwop-app/media/upload', async (req: Request, res: Response) => {
     const tenantId = req.tenantId ?? 'default';
-    const body = (req.body ?? {}) as { contentBase64?: unknown; contentType?: unknown; name?: unknown };
+    const body = (req.body ?? {}) as { contentBase64?: unknown; contentType?: unknown; name?: unknown; orgId?: unknown; ownerSubject?: unknown };
     if (typeof body.contentBase64 !== 'string' || body.contentBase64.length === 0) {
       sendErrorBody(res, 400, { error: 'invalid_argument', message: 'contentBase64 (non-empty string) required' });
       return;
@@ -159,6 +216,26 @@ export function registerMediaAssetRoutes(app: Express): void {
       sendErrorBody(res, 415, { error: 'unsupported_media_type', message: `The file's contents are not a valid ${declaredType}.` });
       return;
     }
+    // ADR 1211 D5.2 — authorize the named owner BEFORE the quota is charged, so a
+    // refused upload stores nothing and costs nothing.
+    // At `OPENWOP_ASSET_SCOPE=off` (the default) the upload behaves as it did before
+    // ADR 1211: a named owner the caller may not write (a chat poster without write
+    // on the conversation's project or client org) is NOT refused — the attachment
+    // is stored at the workspace root, as every upload was. Refusal starts at
+    // `report`, the same switch that starts reading the stamp (review F1).
+    let owner = await uploadOwner(req, tenantId, body);
+    if ((owner === 'invalid' || owner === null) && assetScopeMode() === 'off') {
+      log.info('media_upload_owner_ignored', { tenantId, why: owner === 'invalid' ? 'invalid' : 'not_writable' });
+      owner = { orgId: tenantId };
+    }
+    if (owner === 'invalid') {
+      sendErrorBody(res, 400, { error: 'validation_error', message: '`orgId` must be a non-empty string and `ownerSubject` must be `{kind: "project", id}`.' });
+      return;
+    }
+    if (owner === null) {
+      sendErrorBody(res, 404, { error: 'not_found', message: 'Organization not found.' });
+      return;
+    }
     const bytes = Buffer.byteLength(body.contentBase64, 'base64');
     const quotaReason = await chargeUploadQuota(tenantId, bytes);
     if (quotaReason) {
@@ -169,9 +246,12 @@ export function registerMediaAssetRoutes(app: Express): void {
       contentBase64: body.contentBase64,
       contentType,
       ttlSeconds: UPLOADED_ASSET_TTL_SECONDS,
+      // ADR 1211 D5.2 — the authorized owner; with none named, the workspace root
+      // (read at the tenant floor, today's behaviour, now recorded).
+      owner,
     });
     const name = typeof body.name === 'string' && body.name ? body.name : undefined;
-    res.status(201).json({ ...stored, contentType, ...(name ? { name } : {}) });
+    res.status(201).json({ ...stored, contentType, ...(name ? { name } : {}), orgId: owner.orgId, ...(owner.orgId !== null && owner.ownerSubject ? { ownerSubject: owner.ownerSubject } : {}) });
   });
 
   // Low-level store — test/demo affordance, env-gated like the test seam. The
@@ -196,6 +276,7 @@ export function registerMediaAssetRoutes(app: Express): void {
         contentBase64: body.contentBase64,
         contentType,
         ...(ttlSeconds ? { ttlSeconds } : {}),
+        owner: { orgId: null, why: 'system:test-seam' }, // ADR 1211 D4
       });
       res.status(201).json(stored);
     });
@@ -231,7 +312,7 @@ export function registerMediaAssetRoutes(app: Express): void {
         sendErrorBody(res, 400, { error: 'invalid_argument', message: 'prompt (non-empty string) required' });
         return;
       }
-      const stored = await storeMediaAsset(tenantId, { contentBase64: STUB_PNG_1x1_BASE64, contentType: 'image/png' });
+      const stored = await storeMediaAsset(tenantId, { contentBase64: STUB_PNG_1x1_BASE64, contentType: 'image/png', owner: { orgId: null, why: 'system:test-seam' } }); // ADR 1211 D4
       res.status(201).json({ ...stored, contentType: 'image/png', prompt, stub: true });
     });
     log.warn('media generate-image STUB route ENABLED (POST /host/openwop-app/media/generate-image) — returns a fixture PNG, test/demo only.');

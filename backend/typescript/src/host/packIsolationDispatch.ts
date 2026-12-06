@@ -49,9 +49,15 @@ import { createFakeIsolationAdapter } from './isolationAdapter.js';
 import { createChildProcessIsolationAdapter } from './isolation/childProcessAdapter.js';
 import { admitAdapterForTier } from './packIsolationPolicy.js';
 import type { NodeContext, NodeModule, NodeOutcome } from '../executor/types.js';
-import type { RunEffectContext } from './runEffectContext.js';
+import { LeaseLostError, hasLostDispatchLease, type RunEffectContext } from './runEffectContext.js';
 
 const log = createLogger('host.packIsolationDispatch');
+
+// ADR 0585 correction: host-known loss is control flow, never worker authority.
+// This is a parent dispatch check, not an escaped effect or a replay decision.
+function assertDispatchLeaseCurrent(runId: string): void {
+  if (hasLostDispatchLease(runId)) throw new LeaseLostError(runId, 'dispatch');
+}
 
 /**
  * The opaque name an isolated pack worker presents. Never a hostname or an
@@ -180,12 +186,14 @@ export interface IsolatedDispatchInput {
  * Run one pack node through the isolated-worker contract and return the
  * `NodeOutcome` the executor would have produced in-process.
  *
- * Every failure arm below is a TYPED node failure. There is no path on which a
- * refused dispatch silently falls back to in-process execution: that fallback is
+ * Ordinary refusal arms below are TYPED node failures. A host-known lost lease
+ * instead throws the existing host control signal (ADR 0585). There is no path
+ * on which a refused dispatch falls back to in-process execution: that fallback is
  * the thing the phase exists to make impossible.
  */
 export async function dispatchPackNodeIsolated(input: IsolatedDispatchInput): Promise<NodeOutcome> {
   const { ctx, origin, effectCtx } = input;
+  assertDispatchLeaseCurrent(ctx.runId);
   const adapter = adapterFor(input.adapter);
 
   // ADR 0555 P2 — BEFORE anything is issued or spawned: may this adapter run
@@ -201,6 +209,7 @@ export async function dispatchPackNodeIsolated(input: IsolatedDispatchInput): Pr
 
   const budget = isolationBudget();
   const authority = await packIsolateAuthority(input.runMetadata, ctx.tenantId);
+  assertDispatchLeaseCurrent(ctx.runId);
   const grant = narrowGrantByRequires(enumerateCtxGrant(ctx), input.module.requires);
 
   const issued = issueDispatch({
@@ -258,6 +267,7 @@ export async function dispatchPackNodeIsolated(input: IsolatedDispatchInput): Pr
     try {
       result = await adapter.dispatch(envelope, broker);
     } catch (err) {
+      assertDispatchLeaseCurrent(ctx.runId);
       cancelDispatch(issued.dispatchId);
       return {
         status: 'failure',
@@ -268,6 +278,8 @@ export async function dispatchPackNodeIsolated(input: IsolatedDispatchInput): Pr
       };
     }
 
+    // Worker success/failure text cannot override current host ownership.
+    assertDispatchLeaseCurrent(ctx.runId);
     const submitted = broker.submitResult({
       dispatchId: envelope.dispatchId,
       token: envelope.token,

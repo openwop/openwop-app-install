@@ -9,10 +9,12 @@
  * request-supplied id (IDOR-safe by construction, matrix row 8).
  */
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { registerKvAgeOut } from '../../host/kvAgeOut.js';
 import type { ReasoningDirectiveStrength } from '../../host/envelopeDirective.js';
 import type { SubjectEraseReport } from '../../host/subjectErasure.js';
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
+import type { SubjectExportSections } from '../../host/subjectExport.js';
 
 export interface PersonalBudgetPref {
   /** Daily BYOK token cap (0 ⇒ no personal cap). Tokens, never USD (the ADR
@@ -47,6 +49,9 @@ const rows = new DurableCollection<UserPrefs>(
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('settings:user-prefs', { // ADR 1169 P2
+  owner: 'settings', description: 'The personal settings of one user in a tenant: daily BYOK token cap, reasoning directive override and privacy opt-outs', tenantKey: 'indexed', pii: ['userId', 'id'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per user, kept until the user is erased' },
+});
 
 const key = (tenantId: string, userId: string): string => `${tenantId}:${userId}`;
 
@@ -98,6 +103,9 @@ const usage = new DurableCollection<UserUsageRow>(
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('settings:byok-usage', { // ADR 1169 P2
+  owner: 'settings', description: 'The BYOK input and output token counter of one user for one UTC day', tenantKey: 'indexed', pii: ['userId', 'id'], erasure: 'eraser', retention: { kind: 'operational', days: 90 },
+});
 // GRADE-DATA 2026-07-17 — per-(user,day) rows mint forever but only "today" is
 // ever read; age them out after 90 days (the kvAgeOut retention daemon).
 // `acceptIndexed` (review F3): this collection IS tenant-indexed — the sweep
@@ -159,6 +167,41 @@ export async function eraseSettingsSubject(tenantId: string, subjectKey: string)
     if (user !== null && forms.has(user) && await usage.delete(r.id)) rowsTouched++;
   }
   return { rowsTouched };
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSettingsSubject`, matched the
+ * SAME way (a point read per `subjectKeyForms` spelling for prefs; this tenant's
+ * index for usage counters, the user read from the row or its key).
+ *  - `settingsPreferences`: the personal budget, reasoning-directive and privacy
+ *    preferences, last update;
+ *  - `settingsByokUsage`: each day's personal BYOK token counters.
+ * Read only.
+ */
+export async function exportSettingsSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const prefs: unknown[] = [];
+  for (const userId of forms) {
+    const r = await rows.get(key(tenantId, userId));
+    if (!r || r.tenantId !== tenantId || r.userId !== userId) continue;
+    prefs.push({
+      userId: r.userId, ...(r.personalBudget ? { personalBudget: r.personalBudget } : {}),
+      ...(r.reasoningDirective ? { reasoningDirective: r.reasoningDirective } : {}), ...(r.privacy ? { privacy: r.privacy } : {}),
+      updatedAt: r.updatedAt,
+    });
+  }
+  const used: unknown[] = [];
+  for (const r of await usage.listForTenantIndexed(tenantId)) {
+    if (r.tenantId !== tenantId) continue;
+    const user = usageRowUser(tenantId, r);
+    if (user === null || !forms.has(user)) continue;
+    used.push({ userId: user, day: r.id.slice(r.id.lastIndexOf(':') + 1), inputTokens: r.inputTokens, outputTokens: r.outputTokens, updatedAt: r.updatedAt });
+  }
+  return {
+    ...(prefs.length ? { settingsPreferences: prefs } : {}),
+    ...(used.length ? { settingsByokUsage: used } : {}),
+  };
 }
 
 /** Test-only. */

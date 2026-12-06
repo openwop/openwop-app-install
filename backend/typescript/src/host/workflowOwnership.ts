@@ -22,7 +22,8 @@
  * @see src/host/workflowsRegistry.ts (the global by-id resolver this layers over)
  */
 
-import { DurableCollection, isHostExtPersistenceInitialized } from './hostExtPersistence.js';
+import { defineCollection } from './dataCatalog.js';
+import { isHostExtPersistenceInitialized } from './hostExtPersistence.js';
 import { createLogger } from '../observability/logger.js';
 import { OpenwopError } from '../types.js';
 import { getRegisteredWorkflowAsync, getRegisteredWorkflow } from './workflowsRegistry.js';
@@ -130,12 +131,45 @@ export interface OwnershipMeta {
   clientOrgId?: string;
 }
 
-const store = new DurableCollection<WorkflowOwnershipRecord>(
-  'workflow:ownership',
-  (r) => r.key,
-  undefined,
-  (r) => r.tenantId,
-);
+const store = defineCollection<WorkflowOwnershipRecord>({
+  name: 'workflow:ownership',
+  idOf: (r) => r.key,
+  tenantOf: (r) => r.tenantId,
+  owner: 'host',
+  description: 'Which tenant owns a registered workflow definition, so it shows in the builder and the / picker',
+  tenantKey: 'indexed',
+  pii: [],
+  erasure: 'not-subject-keyed',
+  retention: { kind: 'permanent', reason: 'kept for as long as the workflow exists; removed with it' },
+  references: [{ field: 'workflowId', target: 'wfreg', onDelete: 'cascade' }],
+  // ADR 1182 P5 (DOC-7) — the row shape, checked on every write (warn outside the
+  // test runner). Mirrors `WorkflowOwnershipRecord`; a new field needs a line here.
+  schema: {
+    type: 'object',
+    required: ['key', 'tenantId', 'workflowId', 'nodeCount', 'createdAt', 'updatedAt'],
+    additionalProperties: false,
+    properties: {
+      key: { type: 'string', minLength: 1 },
+      tenantId: { type: 'string', minLength: 1 },
+      workflowId: { type: 'string', minLength: 1 },
+      name: { type: 'string' },
+      nodeCount: { type: 'integer', minimum: 0 },
+      createdAt: { type: 'string', minLength: 1 },
+      updatedAt: { type: 'string', minLength: 1 },
+      transient: { type: 'boolean' },
+      archivedAt: { type: 'string' },
+      publishedRevision: { type: 'string' },
+      authoredVia: { type: 'string' },
+      subject: { type: 'string' },
+      clientOrgId: { type: 'string' },
+      mintedRevision: { type: 'string' },
+      forkedFrom: { type: 'string' },
+      fromChainId: { type: 'string' },
+      forkedTo: { type: 'string' },
+      repointPending: { type: 'array', items: { type: 'string' } },
+    },
+  },
+});
 
 const ownKey = (tenantId: string, workflowId: string): string => `${tenantId}:${workflowId}`;
 const tenantPrefix = (tenantId: string): string => `${tenantId}:`;
@@ -370,6 +404,21 @@ export async function purgeTenantOwnedWorkflowDefs(
     await store.delete(ownKey(tenantId, row.workflowId));
   }
   return { defsDeleted, ownershipRows: owned.length };
+}
+
+/**
+ * ADR 1191 grade fix W3WF-3 — the workflow ids `purgeTenantOwnedWorkflowDefs`
+ * WILL delete for `tenantId` (owned, not shared, authored by no other tenant),
+ * read BEFORE the purge. The teardown compare then probes each `wfreg:` row:
+ * one still there after the teardown is a leftover the ownership purge alone
+ * would hide. Read-only.
+ */
+export async function deletableOwnedWorkflowIds(tenantId: string): Promise<string[]> {
+  const out: string[] = [];
+  for (const row of await listOwned(tenantId)) {
+    if (!isSharedWorkflowId(row.workflowId) && !(await isAuthoredByOtherTenant(tenantId, row.workflowId))) out.push(row.workflowId);
+  }
+  return out;
 }
 
 /** ADR 0473 (grade-data D4) — every ownership row grouped by workflowId, for

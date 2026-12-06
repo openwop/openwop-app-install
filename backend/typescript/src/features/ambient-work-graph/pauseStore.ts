@@ -10,7 +10,9 @@
  * Keyed `(tenant, owner key)`, the key the runs are mined under (`ownership.ts`), so the
  * route that sets it and the daemon that honours it cannot disagree.
  */
+import { declarePiiFields } from '../../host/dataClassification.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 
 export type SuppressionReason = 'paused' | 'erased';
 
@@ -23,6 +25,11 @@ export interface WorkGraphSuppression {
 }
 
 const rows = new DurableCollection<WorkGraphSuppression>('ambient-work-graph:pause', (r) => r.id, undefined, (r) => r.tenantId);
+// Census wave G — `ownerPrincipal` is an unsalted hash of the owner's id (pseudonymous). The erasure tombstone IS this row: eraseAmbientWorkGraphSubject sets reason 'erased' and keeps it, so the sweep never re-learns the person (ADR 0930 A2).
+declarePiiFields('ambient-work-graph:pause', ['ownerPrincipal'], { maskGloballyByFieldName: false });
+declareCollection('ambient-work-graph:pause', { // ADR 1169 P2
+  owner: 'ambient-work-graph', description: 'One person\'s work-graph suppression, keyed by their opaque owner principal: a pause they set or the tombstone their erasure left', tenantKey: 'indexed', pii: ['ownerPrincipal'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'a pause lasts until the person lifts it; an erasure tombstone is kept so the next sweep does not mine the person\'s runs again' },
+});
 
 const idOf = (tenantId: string, ownerKey: string): string => `${tenantId}:${ownerKey}`;
 

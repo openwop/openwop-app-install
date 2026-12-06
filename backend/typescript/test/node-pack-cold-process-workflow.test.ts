@@ -1,6 +1,21 @@
 /**
  * Actual native process boundary, real HTTP registration/run/engine output.
- * No module reset, import suffix, fake executor, runner change or timeout raise.
+ * No module reset, import suffix, fake executor or runner change.
+ *
+ * CORRECTED 2026-12-03 (CI flake workstream D): this header also said "no timeout
+ * raise", and the boot was guarded by a FIXED 15 s admission deadline. Each host is
+ * a cold `tsx` child whose TMPDIR is private to this run, so it transpiles and
+ * evaluates the whole app before it can listen; under gate load that crossed 15 s
+ * ("Owned memory host did not reach actual startup admission", seven Tracegate red
+ * packets 2026-11-30..12-02, ms=0 = the beforeAll) and passed alone. The deadline
+ * measured the machine. The guard is now a PROGRESS watchdog: the child sends a boot
+ * heartbeat every BOOT_HEARTBEAT_MS carrying a monotonic stage (milestones plus every
+ * module its loader finishes), and the parent fails the boot when the stage has not
+ * advanced for BOOT_SILENCE_MS, so a hung or crashed child still fails in ~15 s while
+ * a slow one that is still loading is waited for. (Review of #6617: the first version
+ * refreshed on any beat, and the beat is a free-running interval, so an async stall,
+ * an awaited promise that never settles, kept beating and failed only at the outer cap.) The vitest budgets below are only
+ * the outer bound on top of that watchdog, not the hang detector.
  */
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import assert from 'node:assert/strict';
@@ -12,10 +27,13 @@ import type { WorkflowDefinition } from '../src/executor/types.js';
 import { deploymentMarker } from '../src/host/oidcTrustGuard.js';
 import { bareRunId } from './support/bareRunId.js';
 import {
-  PACK, TYPE, OPERATOR, REGISTRY, childEnvironment, createFixture, integer, layout, record,
+  BOOT_SILENCE_MS, PACK, TYPE, OPERATOR, REGISTRY, childEnvironment, createFixture, integer, layout, record,
   text, valueFor, writeCapsule, type Capsule, type Version,
 } from './support/nodePolicyColdFixture.js';
 
+/** Outer bound only (a cold boot plus the flows); the hang detector is the silence
+ *  watchdog in startHost. */
+const COLD_BOOT_OUTER_MS = 180_000;
 interface Termination { code: number | null; signal: NodeJS.Signals | null }
 interface Host {
   proc: ChildProcess; base: string; ready: Record<string, unknown>;
@@ -46,7 +64,7 @@ async function startHost(phase: 'old' | 'fresh'): Promise<Host> {
     env: launchEnv, stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
   });
   children.add(proc);
-  let ended = false, stopping = false, readyReceived = false, seq = 0;
+  let ended = false, stopping = false, readyReceived = false, seq = 0, bootStage = -1;
   const pending = new Map<number, { yes: (value: Record<string, unknown>) => void; no: (error: Error) => void }>();
   let readyYes: ((value: Record<string, unknown>) => void) | undefined;
   let readyNo: ((error: Error) => void) | undefined;
@@ -59,7 +77,11 @@ async function startHost(phase: 'old' | 'fresh'): Promise<Host> {
     // Only this exact fixture child is terminated; its actual close is still owed.
     if (!ended && proc.pid !== undefined && proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL');
   }
-  const timer = setTimeout(() => { fail(new Error('Owned memory host did not reach actual startup admission')); }, 15000);
+  // Fails when the boot STAGE stops advancing: only a beat whose stage is higher than
+  // the last one restarts it (see `booting` below). A beat alone is not progress.
+  const timer = setTimeout(() => {
+    fail(new Error(`Owned memory host did not reach actual startup admission (boot stage ${bootStage} did not advance for ${BOOT_SILENCE_MS} ms)`));
+  }, BOOT_SILENCE_MS);
   const closed = new Promise<Termination>(resolve => {
     proc.once('close', (code, signal) => {
       ended = true; clearTimeout(timer);
@@ -78,6 +100,14 @@ async function startHost(phase: 'old' | 'fresh'): Promise<Host> {
   proc.on('message', (value: unknown) => {
     try {
       const message = record(value);
+      if (message.booting === true) {
+        assert.equal(readyReceived, false, 'Boot heartbeat after readiness');
+        assert.equal(message.nonce, own.nonce); assert.equal(message.phase, phase);
+        const stage = integer(message.stage);
+        assert(stage >= bootStage, `Boot stage went backwards: ${stage} < ${bootStage}`);
+        if (stage > bootStage) { bootStage = stage; timer.refresh(); }
+        return;
+      }
       if (message.ready === true) {
         assert.equal(readyReceived, false, 'Duplicate child readiness');
         readyReceived = true;
@@ -167,7 +197,7 @@ async function workflow(client: Client, host: Host, version: Version): Promise<s
   const bundle = await vi.waitFor(async () => {
     const read = await client.get('/host/openwop-app/runs/' + encodeURIComponent(bare) + '/debug-bundle');
     expect(read.status).toBe(200); expect(read.body.status, JSON.stringify(read.body)).toBe('completed'); return read.body;
-  }, { timeout: 5000, interval: 25 });
+  }, { timeout: 30_000, interval: 25 }); // a condition wait: returns as soon as the run completes
   expect(bundle.workflowId).toBe(definition.workflowId);
   expect(bundle.truncated).toBe(false); assert(Array.isArray(bundle.events));
   const events = bundle.events.map(record);
@@ -185,7 +215,7 @@ beforeAll(async () => {
   capsule = createFixture();
   expect(statSync(layout(capsule.root).capsule).mode & 0o777).toBe(0o600);
   old = await startHost('old');
-});
+}, COLD_BOOT_OUTER_MS);
 afterAll(async () => {
   live = false; // A timed-out continuation cannot spawn, send, fetch or write.
   for (const proc of children) if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL');
@@ -253,4 +283,4 @@ it('ends the loaded old host, then installs the requested version before first i
     oldDigest: loaded.digest, newDigest: current.digest, oldRun, oldAgain, newRun,
     oldValue: valueFor(capsule.nonce, '1.0.0'), freshValue: valueFor(capsule.nonce, '1.1.0'),
   }));
-});
+}, COLD_BOOT_OUTER_MS);

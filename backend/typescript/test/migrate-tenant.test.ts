@@ -28,7 +28,7 @@
  * test exercises the real OIDC verification path.
  */
 
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import express, { type Express } from 'express';
 import http from 'node:http';
 import { createSign, generateKeyPairSync, randomBytes, type KeyObject, createHmac } from 'node:crypto';
@@ -277,6 +277,30 @@ describe('P3.5 anon → user migration', () => {
     const userTenantId = destinationTenantOf(res);
     expect(await listSecretRefs({ tenantId: userTenantId })).toEqual(['OPENAI_API_KEY']);
     expect(await resolveSecret('OPENAI_API_KEY', { tenantId: userTenantId })).toBe('sk-anon-value');
+  });
+
+  // Grade fix ANS-3 (ADR 1202 D5) — when the anonymous persisted-secret fold
+  // throws before its own delete, the route must still drop the anon rows, or
+  // `reassignTenant` re-keys them onto the user where they can never decrypt.
+  it('a failed anon-secret fold drops the anon rows instead of re-keying them onto the user', async () => {
+    const sid = 'sid-fold-throws';
+    const anonTenantId = `anon:${sid}`;
+    const now = new Date().toISOString();
+    await storage.upsertTenantSecret(anonTenantId, 'ANON_ONLY_REF', '{"v":3,"opaque":true}', now, new Date(Date.now() + 3_600_000).toISOString());
+    const spy = vi.spyOn(storage, 'listTenantSecretRefs').mockRejectedValueOnce(new Error('storage hiccup'));
+    try {
+      const token = issuer.mint({ sub: 'firebase-uid-fold-throws' });
+      const res = await callMigrate(token, mintAnonCookie(sid));
+      expect(res.status).toBe(200);
+      expect(spy).toHaveBeenCalled();
+      spy.mockRestore();
+      const userTenantId = destinationTenantOf(res);
+      expect(await storage.listTenantSecretRefs(userTenantId)).not.toContain('ANON_ONLY_REF');
+      expect(await storage.getTenantSecret(userTenantId, 'ANON_ONLY_REF')).toBeNull();
+      expect(await storage.deleteAllTenantSecrets(anonTenantId)).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   // ADR 0434 Phase 2 — DELIBERATELY OVERTURNED. This asserted that a successful

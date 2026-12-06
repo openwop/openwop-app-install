@@ -49,6 +49,7 @@ import { checkAutonomousRunBudget, pruneRunBudget } from './runBudgetService.js'
 import { resolveOne } from './featureToggles/service.js';
 import { getInstanceId } from './instanceId.js';
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { createLogger } from '../observability/logger.js';
 import { CALLER_AI_DEFAULT_KEYS, CALLER_LINKAGE_KEYS } from './runLinkage.js';
 
@@ -498,6 +499,9 @@ export interface ScheduleDaemonInstance {
 
 const FLEET_STALE_MS = 60 * 60_000;
 const fleet = new DurableCollection<ScheduleDaemonInstance>('scheduler:daemon', (r) => r.instanceId);
+declareCollection('scheduler:daemon', { // ADR 1169 P2
+  owner: 'host', description: 'One live schedule-daemon instance: its Cloud Run revision, build commit, start time and last tick', tenantKey: 'host-global', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'scratch', hours: 1 },
+});
 
 /** Record this instance's tick, and prune instances silent for over an hour.
  *  Best-effort: observability must never fail the tick. */
@@ -563,7 +567,7 @@ export function startScheduleDaemon(deps: StartRunDeps): ScheduleDaemon {
     }
   };
   daemonStartedAt = new Date().toISOString();
-  const timer = setInterval(() => void runUnderWorkerContract(tick), POLL_INTERVAL_MS);
+  const timer = setInterval(() => void runUnderWorkerContract(tick, { job: 'schedule' }), POLL_INTERVAL_MS);
   if (typeof timer.unref === 'function') timer.unref();
   log.info('schedule daemon started', { pollIntervalMs: POLL_INTERVAL_MS, instanceId: getInstanceId() });
   return { stop: () => clearInterval(timer) };

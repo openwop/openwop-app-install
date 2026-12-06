@@ -22,6 +22,7 @@ import { createLogger } from '../../observability/logger.js';
 import { getInstanceId } from '../../host/instanceId.js';
 import { listExpiringOAuthConnections, warmRefreshConnection, sweepSecretTombstones } from './connectionsService.js';
 import { sweepExpiredPendingAuth } from './oauthFlow.js';
+import { processExpiryNotices, EXPIRY_CLAIM_PREFIX, EXPIRY_CLAIM_PRUNE_AGE_MS } from './expiryNotice.js';
 
 const log = createLogger('connections.refreshDaemon');
 
@@ -68,6 +69,11 @@ export function startConnectionsRefreshDaemon(storage: Storage): RefreshDaemon {
     running = true;
     try {
       await processExpiringConnections(storage);
+      // ADR 1204 P2 — warn before a connection that cannot refresh runs out.
+      await processExpiryNotices(storage).catch((err) => log.warn('connection expiry notices failed', { error: err instanceof Error ? err.message : String(err) }));
+      await storage
+        .pruneOnceByPrefix(EXPIRY_CLAIM_PREFIX, new Date(Date.now() - EXPIRY_CLAIM_PRUNE_AGE_MS).toISOString())
+        .catch(() => undefined);
       // GC abandoned OAuth consent flows so the pending-auth store stays bounded.
       await sweepExpiredPendingAuth().catch(() => undefined);
       // ADR 0780 `CONNCD-2` — retry any secret a revoke could not remove.
@@ -81,7 +87,7 @@ export function startConnectionsRefreshDaemon(storage: Storage): RefreshDaemon {
       running = false;
     }
   };
-  const timer = setInterval(() => void runUnderWorkerContract(tick), POLL_INTERVAL_MS);
+  const timer = setInterval(() => void runUnderWorkerContract(tick, { job: 'connection-token-refresh' }), POLL_INTERVAL_MS);
   if (typeof timer.unref === 'function') timer.unref();
   log.info('connections refresh daemon started', { pollIntervalMs: POLL_INTERVAL_MS, instanceId: getInstanceId() });
   return { stop: () => clearInterval(timer) };

@@ -18,7 +18,7 @@ import { describe, it, expect, beforeAll } from 'vitest';
 import { createApp } from '../src/index.js';
 import { createOrg } from '../src/host/accessControlService.js';
 import { __putCanvasForTest } from '../src/host/canvasSurface.js';
-import { materializeCanvasToDocument } from '../src/features/documents/documentsService.js';
+import { materializeCanvasToDocument, deleteDocument } from '../src/features/documents/documentsService.js';
 import { purgeTenantHostExt, hostExtStorage } from '../src/host/hostExtPersistence.js';
 
 const TENANT = 'org:doc-canvasmap-a';
@@ -53,5 +53,24 @@ describe('PROBE-DOC-6 — canvasmap rows die with their tenant', () => {
     const after = await canvasmapRows();
     expect(after.some((r) => r.key.includes('cv_map_a')), 'the purged tenant\'s mapping must be GONE — it used to survive permanently').toBe(false);
     expect(after.some((r) => r.key.includes('cv_map_b')), 'the other tenant\'s mapping must SURVIVE').toBe(true);
+  });
+});
+
+/** ADR 1169 batch 10 — `deleteDocument` deletes the mapping rows that point at
+ *  the deleted document (it used to leave them; read-time self-heal hid it). The
+ *  other org's mapping to a different document is the control. */
+describe('ADR 1169 — a deleted document takes its canvas mapping with it', () => {
+  it('deleteDocument removes the mapping to it and leaves an unrelated mapping', async () => {
+    await __putCanvasForTest({ canvasId: 'cv_del_a', tenantId: OTHER_TENANT, canvasTypeId: 'canvas.brief', name: 'Del A', state: { content: '# A' }, version: 1 });
+    await __putCanvasForTest({ canvasId: 'cv_del_b', tenantId: OTHER_TENANT, canvasTypeId: 'canvas.brief', name: 'Del B', state: { content: '# B' }, version: 1 });
+    const a = await materializeCanvasToDocument(OTHER_TENANT, OTHER_ORG, 'cv_del_a', 'u-2');
+    await materializeCanvasToDocument(OTHER_TENANT, OTHER_ORG, 'cv_del_b', 'u-2');
+    expect((await canvasmapRows()).some((r) => r.key.includes('cv_del_a')), 'precondition').toBe(true);
+
+    expect(await deleteDocument(OTHER_TENANT, OTHER_ORG, a.documentId)).toBe(true);
+
+    const after = await canvasmapRows();
+    expect(after.some((r) => r.key.includes('cv_del_a')), 'the mapping to the deleted document must be gone').toBe(false);
+    expect(after.some((r) => r.key.includes('cv_del_b')), 'the mapping to the surviving document must stay').toBe(true);
   });
 });

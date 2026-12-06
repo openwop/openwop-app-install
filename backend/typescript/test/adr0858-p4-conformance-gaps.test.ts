@@ -73,7 +73,7 @@ async function createRun(workflowId: string): Promise<string> {
 
 /** The scenario's rule (`decisionBranchValidator`): exactly one `oneOf` branch accepts. */
 function decisionValidator(): (d: unknown) => { ok: boolean; errors: string } {
-  const schema = corpusSchema('v2/orchestrator-decision.schema.json') as { oneOf: unknown[] };
+  const schema = corpusSchema('orchestrator-decision.schema.json') as { oneOf: unknown[] };
   const ajv = new Ajv2020({ strict: false, allErrors: true });
   const branches = schema.oneOf.map((b) => ajv.compile(b as object));
   return (d) => {

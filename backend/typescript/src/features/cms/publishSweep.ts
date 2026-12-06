@@ -165,7 +165,7 @@ export function startCmsPublishSweep(): CmsPublishSweepDaemon {
       running = false;
     }
   };
-  const timer = setInterval(() => void runUnderWorkerContract(tick), POLL_INTERVAL_MS);
+  const timer = setInterval(() => void runUnderWorkerContract(tick, { job: 'cms-publish-sweep' }), POLL_INTERVAL_MS);
   if (typeof timer.unref === 'function') timer.unref();
   log.info('cms scheduled-publish sweep started', { pollIntervalMs: POLL_INTERVAL_MS });
   started = { stop: () => { clearInterval(timer); started = null; } };

@@ -47,7 +47,8 @@ const stakeholderStore = new DurableCollection<{ stakeholderId: string; tenantId
 const decisionStore = new DurableCollection<{ decisionId: string; tenantId: string; source?: { externalId?: string } }>('assistant:decision', (d) => d.decisionId, undefined, (d) => d.tenantId);
 const meetingStore = new DurableCollection<{ meetingId: string; tenantId: string; calendarEventId?: string }>('assistant:meeting', (m) => m.meetingId, undefined, (m) => m.tenantId);
 const pendingActionStore = new DurableCollection<{ actionId: string; tenantId: string; payload?: Record<string, unknown> }>('assistant:pending-action', (a) => a.actionId, undefined, (a) => a.tenantId);
-const advisoryStore = new DurableCollection<{ boardId: string; tenantId: string; createdBy?: string }>('advisory:board', (b) => `${b.tenantId}:${b.boardId}`, undefined, (b) => b.tenantId);
+// ADR 1179 — no tenantOf: the owning feature's handle builds no index, and two handles that disagree make teardown depend on import order.
+const advisoryStore = new DurableCollection<{ boardId: string; tenantId: string; createdBy?: string }>('advisory:board', (b) => `${b.tenantId}:${b.boardId}`);
 
 // CRM ids are tenant-scoped (solsticeDemo demoCrm*Id) — bound per call in seed.
 const PROJECT_NAMES = ['Storefront Revamp', 'Wholesale Expansion Program', 'Subscription Growth', 'Q4 Holiday Campaign', 'Roastery Capacity'];

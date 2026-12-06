@@ -983,6 +983,10 @@ export type NodeOutcome =
 export interface NodeModule {
   typeId: string;
   version: string;
+  /** ADR 1151 — host-loader-owned cold refusal. Internal execution admission,
+   *  never workflow config, pack-returned data, catalog or wire serialization.
+   *  The executor honors this before serving history or calling applyServed. */
+  readonly executionRefusal?: Readonly<{ code: string; message: string }>;
   /** Capability requirements — checked against runtimeCapabilities at register time. */
   requires?: readonly string[];
   /** Secret requirements — node manifest declares these; resolver fetches at execute time. */
@@ -1173,8 +1177,8 @@ export interface WorkflowDefinition {
     name?: string;
     /** §WorkflowNode `position` — canvas coordinates (ADR 0770 D4). Pure
      *  layout: stripped from both `definitionHashOf` and `revisionHashOf`, so
-     *  a drag is never a content change. `expandChain` deliberately does not
-     *  emit it (see the ADR). */
+     *  a drag is never a content change. `expandChain` omits it by default;
+     *  a fresh owned parent may opt into presentation (ADR 0525 correction). */
     position?: { x: number; y: number };
   }>;
   /** DAG edges. When absent or empty, the executor builds an implicit linear

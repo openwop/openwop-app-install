@@ -21,6 +21,7 @@
  * handlers ⇒ the CRM delete paths are byte-identical when nothing is wired.
  */
 import { createLogger } from '../observability/logger.js';
+import { afterEntityDeleted } from './entityDeleted.js';
 
 const log = createLogger('host.crmRecordLifecycle');
 
@@ -61,6 +62,7 @@ export async function fireCrmRecordDeleted(e: CrmRecordDeletedEvent): Promise<nu
       });
     }
   }
+  afterEntityDeleted(`crm:${e.entity}`, e.tenantId, e.recordId); // ADR 1188 compare mode
   return ran;
 }
 

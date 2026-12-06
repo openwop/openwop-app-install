@@ -16,6 +16,7 @@
  * @see docs/adr/0279-merch-e-product-subscriptions.md
  */
 import { randomUUID } from 'node:crypto';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { OpenwopError } from '../../types.js';
 import { getProduct, getOrder, createOrder, markAsPaid, quantizeMoney, type Order, type SubscriptionInterval, SUBSCRIPTION_INTERVALS } from './commerceService.js';
@@ -65,6 +66,9 @@ export interface ProductSubscription {
 }
 
 const subs = new DurableCollection<ProductSubscription>('commerce:product-sub', (s) => s.subscriptionId, undefined, (s) => s.tenantId);
+declareCollection('commerce:product-sub', { // ADR 1169 P2
+  owner: 'commerce', description: 'A subscribe-and-save product subscription: product, CRM contact, interval, frozen price, status, Stripe subscription id and the creating user', tenantKey: 'indexed', pii: ['contactId', 'createdBy'], erasure: 'tenant-only', retention: { kind: 'permanent', reason: 'no delete path; canceled rows are kept, including when the product is deleted' },
+});
 
 export async function listProductSubscriptions(tenantId: string, orgId: string): Promise<ProductSubscription[]> {
   return (await subs.listForTenantIndexed(tenantId)).filter((s) => s.orgId === orgId).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
@@ -273,4 +277,15 @@ export async function __putSubscriptionForTest(sub: ProductSubscription): Promis
 
 export async function __resetSubscriptions(): Promise<void> {
   await subs.__clear();
+}
+
+/** Data A+ assessment — redact an erased person's user id in `createdBy`; the row
+ *  stays (the org's commercial record). Called by the commerce subject eraser. */
+export async function scrubProductSubCreator(tenantId: string, matches: (id: string) => boolean, marker: string): Promise<number> {
+  let n = 0;
+  for (const row of await subs.listForTenantIndexed(tenantId)) {
+    const v = row.createdBy;
+    if (typeof v === 'string' && v !== marker && matches(v)) { await subs.put({ ...row, createdBy: marker }); n += 1; }
+  }
+  return n;
 }

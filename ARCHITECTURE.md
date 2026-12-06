@@ -101,16 +101,25 @@ not create a smaller second copy of the system beside it.
 │    ├── middleware/     auth, traceContext, errorEnvelope          │
 │    ├── bootstrap/      one-shot boot installers                   │
 │    ├── executor/       node-module dispatch loop                  │
-│    ├── host/           HostAdapterSuite — 15 neutral adapters     │
+│    ├── host/           HostAdapterSuite — 14 neutral adapters     │
 │    ├── byok/           secret resolver + ephemeral run secrets    │
 │    ├── packs/          tarball loader + SRI/Ed25519 verify        │
 │    ├── observability/  OTel tracer + cost emitter                 │
-│    └── storage/        sqlite (default) | memory (tests)          │
+│    └── storage/        postgres (prod) | sqlite (dev) | memory    │
 └────────────────────────────────────────────────────────────────────┘
                           ↓ depends on (npm)
                 @openwop/openwop          (wire types + SDK)
                 @openwop/openwop-conformance  (test harness)
 ```
+
+> **CORRECTED 2026-11-26 — `storage/` said "sqlite (default) | memory (tests)".**
+> SQLite is still the default when `OPENWOP_STORAGE_DSN` is unset
+> (`storage/index.ts`), but every deployed host runs **Postgres** (`postgres://`
+> DSN, Cloud SQL on `openwop-dev`), and `memory://` is SQLite in memory, not a
+> separate backend. The data architecture this diagram compresses (engine
+> tables, the `host_ext_kv` document store, pgvector, GCS, KMS) is reviewed and
+> graded in the 2026-11-26 data-architecture review — see
+> `docs/research/feature-data-map.md` § 0 for the current-state summary.
 
 **Dependency direction is strict and downward.** The frontend never imports backend internals. The backend never imports frontend code. Both layers consume `@openwop/openwop` for wire types — same package, different surface.
 
@@ -127,6 +136,7 @@ New work should normally enter through one of these seams:
 | Frontend route/nav/admin rail/command palette | `FEATURES` in `frontend/react/src/chrome/features.tsx` |
 | Feature toggle / beta / variant | `backend/typescript/src/host/featureToggles/` |
 | Workflow-visible feature API | `ctx.features.<id>` via `backend/typescript/src/host/featureSurfaces.ts` |
+| Read the text of a file (PDF, Word, Excel, CSV, text, image OCR) | `extractFileText` in `backend/typescript/src/host/fileTextExtraction.ts` (bounded; pass `resolveAi` to choose whose AI OCRs). Only KB ingest calls the unbounded `host/fileText/parseFileText.ts` directly (ADR 1195 D3, ADR 1197 D3) |
 | Workflow execution | `backend/typescript/src/executor/` and `workflowCatalog` |
 | Agent templates and installed pack agents | `AgentRegistry`, pack `agents[]`, and agent routes |
 | Money obligation to a third party (shares, commissions, bounties) | `host/obligationLedger.ts` — accrual/reversal rows + evidence-gated payout runs (ADR 0447); adapters convert to integer minor units; the host never moves money |
@@ -366,35 +376,66 @@ This app is target ~2–3K LOC because it:
 
 A real deployment swaps each stub for a real implementation. The route handlers and the executor stay.
 
-## The 15 host adapter slots
+## The host adapter slots
 
 Mirrors the MyndHyve `HostAdapterSuite` triage. Each slot has a neutral implementation in this app:
 
-| Slot | Real wrap (8) | Implementation |
-|---|---|---|
-| `tenantResolver` | ✅ | sqlite table `tenants` |
-| `scopeResolver` | ✅ | sqlite table `scopes` |
-| `workflowCatalog` | ✅ | sqlite table `workflows` + filesystem fallback |
-| `principalAuthorizer` | ✅ | role-based, sqlite-backed |
-| `identityResolver` | ✅ | stub: any-non-empty-Bearer → synthetic principal |
-| `observabilitySink` | ✅ | OTel console exporter |
-| `auditSink` | ✅ | sqlite append-only `audit_log` |
-| `secretResolver` | ✅ | in-memory map (BYOK) |
+<!-- BEGIN generated: host-slot-table (backend/typescript/scripts/gen-host-slot-table.mjs) -->
+`createHostAdapterSuite` (`backend/typescript/src/host/index.ts`) fills **14** slots; **8** of them have no reader in `src/` and say why they are kept. This block is generated: edit the factory or `SLOT_NOTES` in `backend/typescript/scripts/gen-host-slot-table.mjs`, then run `node scripts/gen-host-slot-table.mjs --write` from `backend/typescript/`. `test/host-slot-table.test.ts` fails when this table and the factory disagree.
 
-| Slot | Minimal wrap (3) | Implementation |
-|---|---|---|
-| `artifactResolver` | ✅ | `local-fs:///` URI scheme only |
-| `contextProviderRegistry` | ✅ | in-memory `Map` |
-| `extensionManifestRegistry` | ✅ | sqlite (empty by default) |
+| Slot | Group | Factory value | `src/` files reading it | Implementation |
+|---|---|---|---:|---|
+| `tenantResolver` | Real wraps | inline object | 1 | Sample policy: every non-empty `tenantId` is valid (no `tenants` table exists). |
+| `scopeResolver` | Real wraps | inline object | 1 | Sample policy: every non-empty `scopeId` is valid (no `scopes` table exists). |
+| `workflowCatalog` | Real wraps | inline object | 37 | Pinned infrastructure ids, then chain-backed workflows, then the durable `wfreg:` registry (`getRegisteredWorkflowAsync`), then conformance fixtures. |
+| `principalAuthorizer` | Real wraps | inline object | 1 | Sample: allows when the principal lists the resource's tenant or `*`. |
+| `identityResolver` | Real wraps | inline object | 0 | Stub: any non-empty Bearer resolves to a synthetic principal. **Unused:** Identity is `middleware/auth.ts` (OIDC / Firebase Auth, SAML, SCIM, developer keys). Kept as the RFC-shaped seam. |
+| `observabilitySink` | Real wraps | inline object | 0 | Structured logger (`log.debug`). **Unused:** Traces and metrics go through `observability/tracer.ts` and `metrics.ts`. Kept as the RFC-shaped seam. |
+| `auditSink` | Real wraps | inline object | 5 | `storage.appendAudit` (append-only `audit_log`) plus a structured log line. |
+| `artifactResolver` | Minimal wraps | inline object | 0 | Accepts only `local-fs:///` URIs and resolves none of them. **Unused:** No caller resolves artifact URIs through the suite; blob surfaces are `host/surfaceBackends.ts`. Kept as the RFC-shaped seam. |
+| `contextProviderRegistry` | Minimal wraps | `createInMemoryContextProviderRegistry()` | 0 | In-memory `Map`. **Unused:** No caller. Kept as the RFC-shaped seam. |
+| `extensionManifestRegistry` | Minimal wraps | inline object | 0 | Returns `[]`. **Unused:** No caller. Kept as the RFC-shaped seam. |
+| `enterprisePolicyResolver` | Stub or real | `throwOnUse('host.enterprisePolicy')` | 0 | Throws `host_capability_missing`. **Unused:** The `peerDependencies` refusal contract: `host.enterprisePolicy` is not in `HOST_SATISFIED_CAPS` (`bootstrap/agentPackResolver.ts`), so a pack that depends on it is refused at register time. The throw is the backstop. |
+| `environmentResolver` | Stub or real | `throwOnUse('host.environment')` | 0 | Throws `host_capability_missing`. **Unused:** The `peerDependencies` refusal contract, as for `enterprisePolicyResolver` (`host.environment`). |
+| `connectorInvoker` | Stub or real | `createConnectorInvoker()` | 0 | Real (ADR 0037): Connections broker plus brokered egress; fails closed when unconfigured (`host/connectorInvoker.ts`). **Unused:** Nodes reach the same factory through `host/connectorsAdapter.ts` (ADR 0076), which builds its own invoker, so the suite slot is not read. `host.connectors` is advertised because that path is real. |
+| `providerPolicyResolver` | Stub or real | `createEnvVarProviderPolicyResolver()` | 18 | Env-var policy (`OPENWOP_AI_POLICY_<PROVIDER>`), one global policy set. |
+<!-- END generated: host-slot-table -->
 
-| Slot | Throw-on-use stub (4) | Implementation |
-|---|---|---|
-| `enterprisePolicyResolver` | ⛔ | throws `host_capability_missing` |
-| `environmentResolver` | ⛔ | throws `host_capability_missing` |
-| `connectorInvoker` | ⛔ | throws `host_capability_missing` |
-| `providerPolicyResolver` | ⛔ | throws `host_capability_missing` |
+A pack that declares `peerDependencies` on a surface that is still `throw-on-use` (`host.enterprisePolicy`, `host.environment`) is refused at register-time. This is the OpenWOP `host.*` capability contract working as designed (see `spec/v2/core/packs.md`, `peerDependencies`). `host.connectors` resolves since ADR 0037.
 
-A pack that declares `peerDependencies: ["host.connectors"]` will be refused at register-time when its required surface is `throw-on-use`. This is the OpenWOP `host.*` capability contract working as designed (see `spec/v2/core/packs.md`, `peerDependencies`).
+> **CORRECTED 2026-11-26 — this table had drifted from `createHostAdapterSuite`
+> (`host/index.ts`) in six rows, and it was being read as a description of where
+> production data lives, which it never was.** Measured against the factory:
+> `tenantResolver` / `scopeResolver` are not sqlite tables (no `tenants` or
+> `scopes` table exists in either schema); `principalAuthorizer` is not
+> role-based; `observabilitySink` is the structured logger, not an OTel
+> exporter; `extensionManifestRegistry` is a constant `[]`; and
+> `connectorInvoker` / `providerPolicyResolver` are real, not throw-on-use.
+>
+> **The slots are the RFC-shaped sample seams, not the production data path.**
+> Real persistence, secrets, identity and telemetry are wired outside them:
+>
+> | Concern | Production path |
+> |---|---|
+> | Run/engine + feature data | `Storage` (`storage/`), Postgres via `OPENWOP_STORAGE_DSN`; feature rows in `host_ext_kv` through `DurableCollection` |
+> | Secrets (BYOK) | `byok/secretResolver.ts` — KMS envelope encryption (GCP / AWS / Azure) persisted in `byok_secrets`, tenant-bound AAD. The suite's `secretResolver` slot has no caller. |
+> | Identity | `middleware/auth.ts` (OIDC / Firebase Auth, SAML, SCIM, developer keys). The suite's `identityResolver` has no caller. |
+> | Traces / metrics | `observability/tracer.ts` + `metrics.ts` — console, or OTLP when `OTEL_EXPORTER_OTLP_ENDPOINT` is set |
+> | Pack-facing surfaces | `host/surfaceBackends.ts` — production selects `durable` (Postgres), `postgres` sql, `pgvector`, `gcs` blob (see "Path to real backends" below and DEPLOY.md ADR 0867) |
+>
+> Re-check with `grep -rn '\.<slotName>\b' backend/typescript/src` before
+> citing any row: on 2026-11-26 `identityResolver`, `observabilitySink`,
+> `artifactResolver`, `contextProviderRegistry`, `extensionManifestRegistry` and
+> `secretResolver` had zero callers outside the factory.
+>
+> > **CORRECTED 2026-11-30 (ADR 1200 SEC-8) — the table above is now generated
+> > from the factory**, so the grep advice is built in: the "`src/` files
+> > reading it" column is counted from the TypeScript AST on every backend test
+> > run, and a slot with no reader must carry its reason. The sample
+> > `secretResolver` slot was deleted rather than labelled: it re-parsed
+> > `OPENWOP_BOOT_SECRETS` into a map nothing read (the real resolver is
+> > `byok/secretResolver.ts`). The other unused slots are kept as the RFC-shaped
+> > seams, each with its reason in the table.
 
 ## Boundary discipline
 
@@ -553,6 +594,21 @@ The catalog endpoint (`GET /host/openwop-app/node-catalog`) cross-references eac
 
 ### In-memory host surfaces (non-durable)
 
+> **CORRECTED 2026-11-26 — this table is the `memory` DEFAULT tier, not what a
+> deployed host runs.** Durable adapters are registered for every surface below
+> (`host/durable/durableKv.ts`: kv, cache, table, queue, queueBus, vector,
+> search, nosql, fs, sql, memory → Postgres `host_ext_kv`), plus engine adapters
+> `postgres` sql (`host/sql/pgSql.ts`), `pgvector` (`host/vector/pgVectorVector.ts`),
+> `gcs` / `s3` blob (`host/blob/`), `opensearch` search and `redis` kv.
+> Production (`openwop-dev`) sets `OPENWOP_SURFACE_BACKEND=durable`,
+> `OPENWOP_SURFACE_SQL=postgres`, `OPENWOP_SURFACE_VECTOR=pgvector`,
+> `OPENWOP_SURFACE_BLOB=gcs`; only observability stays `memory` (DEPLOY.md,
+> ADR 0867). Two caveats the table does not show: the durable vector and search
+> adapters are O(n) prefix scans, and pgvector has no ANN index (exact scan per
+> namespace). Separately, the media library does NOT use the blob surface — its
+> bytes are base64 rows in `host_ext_kv` (`media:bytes`,
+> `features/media/mediaStorage.ts`), even on a host with GCS selected.
+
 `src/host/inMemorySurfaces.ts` builds one surface bundle per run, scope-bound to `tenantId`:
 
 | Field on `ctx` | Backing impl | Used by packs |
@@ -604,6 +660,13 @@ The interface contracts in `src/host/inMemorySurfaces.ts` (`KvSurface`, `TableSu
 4. Re-run `npm run test:conformance` to ensure the openwop-conformance suite still passes against the new wiring.
 
 The reference for *real* backend wiring lives in `examples/hosts/postgres` — that example already pressures the RFC 0014–0019 contracts against actual services, and is the natural place to ship production-grade adapters before they migrate into this app's host suite.
+
+> **CORRECTED 2026-11-26 — `examples/hosts/` does not exist in this repo**
+> (`examples/` holds only `connection-packs/` and `workflow-chain-packs/`). The
+> production-grade adapters already live in-tree: `host/durable/`,
+> `host/sql/pgSql.ts`, `host/vector/pgVectorVector.ts`, `host/blob/gcsBlob.ts`,
+> `host/blob/s3Blob.ts`, `host/search/openSearchSearch.ts`. Copy those, not the
+> missing example.
 
 ### Shared provider catalog (`providers.json`)
 

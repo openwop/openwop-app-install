@@ -300,6 +300,84 @@ real token was used.
   auto-upgrading expired versions on 2026-07-29. So v21 may not have been failing hard when this ADR was
   written. It was bumped anyway, and the table marks its v25.0 sunset as `estimated` with a review-by date,
   because Meta lists it as TBD.
+
+  > **UPDATED 2026-12-02 — the D0 tripwire fired on the Meta row, and Meta now publishes v25.0's end.**
+  > The row's `reviewBy` 2027-02-01 entered the 60-day window on 2026-12-02/03 and reddened every
+  > train. Read that day:
+  > - [Marketing API changelog](https://developers.facebook.com/documentation/ads-commerce/marketing-api/marketing-api-changelog)
+  >   (rendered page and raw `.md`): `v27.0 | November 4, 2026 | TBD`, `v26.0 | July 29, 2026 | TBD`,
+  >   **`v25.0 | February 18, 2026 | February 23, 2027`**, `v24.0 | October 8, 2025 | November 10, 2026`.
+  > - [Graph API versions](https://developers.facebook.com/docs/graph-api/changelog/versions/) (the old
+  >   `source`): its Marketing table still says v25.0 `TBD` and has no v26.0/v27.0 rows; Graph v25.0
+  >   expires July 29, 2028. The two Meta pages disagree, so the row follows the newer and stricter one.
+  > - [Marketing API versioning](https://developers.facebook.com/docs/marketing-api/overview/versioning):
+  >   current version v27.0; the previous version is supported for at least 90 days; releases about
+  >   every four months.
+  > - The v26.0 and v27.0 per-version changelogs, checked against every Meta call the adapters make
+  >   (`act_{id}?fields=currency`, `act_{id}/insights`, `{campaign}/insights`, campaign GET/POST status
+  >   and `daily_budget`, `{campaign}/adsets`, POST `adimages`/`campaigns`/`adsets`/`adcreatives`/`ads`,
+  >   `{pixel}/events`, `customaudiences` + `{audience}/users`, `{catalog}/items_batch`, Page
+  >   `feed`/`photos`, the OAuth endpoints). No request or response shape we use changes. Three
+  >   **default-behaviour** changes do land on create calls we make: v26.0 defaults eligible Shops
+  >   creatives to `WEBSITE_AND_SHOP` (POST `adcreatives`); v27.0 may enable `product_extensions` on
+  >   creatives that do not set it (POST `ads`/`adcreatives`) and turns on device-reach for eligible
+  >   Sales ad sets (POST `adsets`).
+  >
+  > **Decision (option c):** keep v25.0 and make the row honest: `sunset: '2027-02-23'`,
+  > `basis: 'published'`, `source` = the Marketing API changelog, `checkedAt: '2026-12-02'`. The
+  > tripwire's 60-day window is unchanged, so the row trips again on **2026-12-25**. The bump was not
+  > made the same day because those defaults would silently change what a published campaign
+  > delivers; matching v25.0 behaviour needs explicit opt-outs in the adapter bodies
+  > (`destination_spec` `WEBSITE_AND_SHOP_OPT_OUT`, `product_extensions.enroll_status: OPT_OUT`,
+  > `targeting_automation.individual_setting.device: 0`, or a recorded decision to accept the new
+  > defaults), plus wire-body tests. **Follow-up (open): bump Meta to v27.0 (or v26.0) with those
+  > opt-outs before 2026-12-25, and in any case before 2027-02-23**, when v25.0 stops serving.
+  >
+  > **UPDATED 2026-12-02 (later the same day) — bumped to v27.0, accepting the new defaults. The
+  > follow-up above is CLOSED.** The user decided, verbatim: *"Accept Meta's new defaults."* So the
+  > adapter bodies carry **no** opt-outs, and campaigns created through it get:
+  > 1. **v26.0, Shops destination** (POST `adcreatives`): an eligible Shops creative, when the
+  >    advertiser has an IAB offsite-checkout shop, defaults to `destination_spec.destination_type =
+  >    WEBSITE_AND_SHOP`, so the ad can send people to the Meta shop as well as the website.
+  > 2. **v27.0, catalog products** (POST `ads`/`adcreatives`): on a creative that does not set
+  >    `product_extensions`, Meta may turn it on when it is highly confident a catalog product set
+  >    matches the ad, and the setting then stays on that creative for later ads.
+  > 3. **v27.0, "Reach more people across other mobile devices"** (POST `adsets`): an eligible ad set
+  >    (a Sales campaign, not the Mobile App conversion location, targeting with `user_device` or
+  >    `user_os`, no Special Ad Category) created without
+  >    `targeting.targeting_automation.individual_setting.device` gets `device = 1`, so Meta may
+  >    deliver beyond the targeted devices and operating systems. Meta applies this one to every
+  >    version about 90 days after v27.0's launch, so v25.0 would have got it too.
+  >
+  > Re-read on 2026-12-02 (raw `.md` of each page): the
+  > [changelog](https://developers.facebook.com/documentation/ads-commerce/marketing-api/marketing-api-changelog)
+  > table (unchanged from the entry above),
+  > [v26.0](https://developers.facebook.com/documentation/ads-commerce/marketing-api/marketing-api-changelog/version26.0),
+  > [v27.0](https://developers.facebook.com/documentation/ads-commerce/marketing-api/marketing-api-changelog/version27.0)
+  > and [versioning](https://developers.facebook.com/docs/marketing-api/overview/versioning) ("The
+  > current version of the Marketing API is v27.0", "at least 90 days", "approximately every four
+  > months"). No request or response shape the adapters use changes. The other v26.0/v27.0 entries
+  > touch fields we never send: WhatsApp Status creatives, poll ads, `applink_treatment=web_only`,
+  > `advantage_audience` for HEF campaigns (we send `special_ad_categories: []`), Lookalike
+  > `country`/`location_spec` (we create only `subtype: 'CUSTOM'` audiences), delivery-estimate
+  > fields, Instagram Explore and Messenger Stories placements, the Catalog Batch API (we call
+  > `items_batch`), `meta_moment_maker_spec` and lead-form OTP. Two caveats: `targeting` is
+  > passed through from the caller, so a caller that sends a removed placement gets Meta's error,
+  > which the adapter already reports as a typed failure; and the HEF flag would matter only if
+  > `special_ad_categories` were ever set.
+  >
+  > The row: `version: 'v27.0'`, `basis: 'estimated'` (v27.0's end is `TBD`),
+  > `sunset: '2027-11-04'` (twelve months from release; v24.0 lived 398 days, v25.0 370),
+  > `reviewBy: '2027-07-01'`, so the tripwire reds on **2027-05-02**. That is about two months after
+  > v28.0 is due on the four-month cadence, and v25.0's end appeared in the changelog roughly three
+  > months before it. The tripwire's window and checks are unchanged. The `meta-ads` connection pack
+  > (1.4.1) authorizes against v27.0, `adr1204-meta-login.test.ts` derives its Graph base from the
+  > table, and the tripwire now pins `ADS_API_VERSIONS.meta.version === 'v27.0'` and fails on any other
+  > Graph version string in the Meta ads/social sources or the served pack.
+  >
+  > Out of scope, still on their own pins: `features/whatsapp/whatsappService.ts` (WhatsApp Cloud API,
+  > `v20.0`) and the vendored `packs/vendor.myndhyve.ads-publish-meta` (`v21.0`, refused at runtime by
+  > ADR 0942's action classes).
 - **D0 found a second Google defect the ADR missed.** Since 2026-04-01 Google refuses any campaign create
   that lacks `containsEuPoliticalAdvertising`, on every API version. `publishAd` now takes
   `euPoliticalAdvertising`. It is never defaulted, because it is an attestation: a live Google dispatch

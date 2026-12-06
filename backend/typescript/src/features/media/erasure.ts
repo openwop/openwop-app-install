@@ -15,6 +15,7 @@
  */
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { registerRetentionPurger } from '../../host/retentionPurger.js';
 import * as mediaStorage from './mediaStorage.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
@@ -85,6 +86,8 @@ export async function sweepOrphanedMediaBytes(tenantId: string, now = Date.now()
     // safe-cycle pattern); a failed import aborts the sweep via the same
     // fail-closed catch below.
     await import('../profiles/profilesService.js');
+    // RI-11 — CAD mesh bytes (`cad:mesh`) are the second external holder.
+    await import('../cad/meshAssets.js');
     external = await mediaStorage.collectExternalByteRefs(tenantId);
   } catch (err) {
     log.warn('media_orphan_sweep_aborted_external_refs', { tenantId, err: String(err) });
@@ -110,6 +113,7 @@ export async function sweepOrphanedMediaBytes(tenantId: string, now = Date.now()
 
 export function registerMediaErasure(): void {
   registerSubjectEraser(eraseMediaSubject);
+  registerSubjectExporter(exportMediaSubject, { mirrors: ['eraseMediaSubject'] });
 
   // ADR 0579 P2 — the orphan sweep rides the retention daemon (classification
   // `internal`: byte lifecycle, not PII — the PII half is the eraser above).
@@ -124,4 +128,49 @@ export function registerMediaErasure(): void {
   // which comments decided in writing are NOT PII for log-masking even though
   // erasure still keys on them (the two decisions are separate).
   declarePiiFields('media:asset', ['lineage']);
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseMediaSubject`, matched the SAME
+ * way (exact `uploadedBy` / `createdBy` equality, the tenant's rows):
+ *  - `mediaAssets`: METADATA of the assets the person uploaded: name, type,
+ *    size, tags, dimensions, alt text, use count, times, and the lineage they
+ *    wrote (prompt, model, operation, source asset, rights note);
+ *  - `mediaCollections`: collections they created.
+ * Left out: the bytes, `storageRef`, the `serveToken` capability and any serve
+ * URL, the content hash, and the server-written provenance facets (grounding,
+ * supplier, likeness consent), which name other records and people.
+ * Read only.
+ */
+export async function exportMediaSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const assetRows: unknown[] = [];
+  for (const a of await assets.list()) {
+    if (a.tenantId !== tenantId || a.uploadedBy !== subjectKey) continue;
+    const l = a.lineage;
+    const lineage = l ? {
+      ...(l.derivedFrom !== undefined ? { derivedFrom: l.derivedFrom } : {}),
+      ...(l.generatedBy !== undefined ? { generatedBy: l.generatedBy } : {}),
+      ...(l.prompt !== undefined ? { prompt: l.prompt } : {}),
+      ...(l.model !== undefined ? { model: l.model } : {}),
+      ...(l.op !== undefined ? { op: l.op } : {}),
+      ...(l.rightsNote !== undefined ? { rightsNote: l.rightsNote } : {}),
+    } : undefined;
+    assetRows.push({
+      assetId: a.assetId, orgId: a.orgId, ...(a.collectionId !== undefined ? { collectionId: a.collectionId } : {}),
+      name: a.name, contentType: a.contentType, sizeBytes: a.sizeBytes, tags: a.tags, uploadedBy: a.uploadedBy,
+      usageCount: a.usageCount, ...(a.lastUsedAt !== undefined ? { lastUsedAt: a.lastUsedAt } : {}),
+      ...(a.width !== undefined ? { width: a.width } : {}), ...(a.height !== undefined ? { height: a.height } : {}),
+      ...(a.altText !== undefined ? { altText: a.altText } : {}), ...(a.altTextSource !== undefined ? { altTextSource: a.altTextSource } : {}),
+      ...(lineage && Object.keys(lineage).length ? { lineage } : {}),
+      createdAt: a.createdAt, updatedAt: a.updatedAt,
+    });
+  }
+  const collectionRows = (await collections.list())
+    .filter((c) => c.tenantId === tenantId && c.createdBy === subjectKey)
+    .map((c) => ({ collectionId: c.collectionId, orgId: c.orgId, name: c.name, createdBy: c.createdBy, createdAt: c.createdAt }));
+  return {
+    ...(assetRows.length ? { mediaAssets: assetRows } : {}),
+    ...(collectionRows.length ? { mediaCollections: collectionRows } : {}),
+  };
 }

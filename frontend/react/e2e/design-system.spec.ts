@@ -103,9 +103,15 @@ test.describe('design-system gallery — visual contract', () => {
       await openGallery(page);
       await setTheme(page, theme);
       for (const section of SECTIONS) {
+        // Two gate Macs render text antialiasing one pixel apart since one moved
+        // to macOS 27.2.1 (b00e537e7 re-recorded these darwin baselines there;
+        // the other, on macOS 14.6.1, then differed by exactly 1 pixel at the
+        // bottom of the "Retry" label in both themes, train v44, 2026-12-04).
+        // A darwin baseline can only match one of them, so the sections allow a
+        // handful of pixels. A real visual change moves far more than that.
         await expect(page.locator(`[data-gallery="${section}"]`)).toHaveScreenshot(
           `gallery-${section}-${theme}.png`,
-          { animations: 'disabled' },
+          { animations: 'disabled', maxDiffPixels: 4 },
         );
       }
     });

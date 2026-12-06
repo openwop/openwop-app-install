@@ -19,8 +19,13 @@
 import { createHash } from 'node:crypto';
 import { OpenwopError } from '../../types.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import * as mediaStorage from '../media/mediaStorage.js';
 import { parseStl, MeshCodecError, type ParsedMesh } from './meshCodec.js';
+import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
+import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
+import { reattributeSubjectActors, exportRowsNamingSubject } from '../../host/subjectActorReattribution.js';
 
 /** Honest ceiling (architect R5): decoded canonical bytes per mesh asset.
  *  Derived from MAX_MESH_TRIANGLES (50k tris x 50 B/tri = 2.5 MB canonical) and
@@ -52,6 +57,25 @@ export interface CadMeshAsset {
 }
 
 const meshes = new DurableCollection<CadMeshAsset>('cad:mesh', (m) => m.meshId, undefined, (m) => m.tenantId);
+declareCollection('cad:mesh', { // ADR 1169 P2
+  owner: 'cad', description: 'One content-addressed imported CAD mesh: hash, storage ref and serve token of its canonical STL bytes, size, triangle count, bounding box, source format, dropped features, name and the importing user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no delete path exists; capped at 100 distinct meshes per tenant and removed only by tenant teardown' },
+  references: [{ field: 'storageRef', target: 'media:asset', onDelete: 'keep' }],
+});
+
+// RI-11 — mesh bytes ride the durable media byte lane but have no `media:asset`
+// library row, so the ADR 0579 orphan sweep would reclaim them as unreferenced
+// once an operator arms an `internal` retention window, leaving every mesh row
+// pointing at deleted bytes. Declare them as live external references (bounded
+// per-tenant indexed read; a throw makes the sweep fail closed for the tenant).
+mediaStorage.registerExternalByteRefProvider(async (tenantId) => {
+  const refs: string[] = [];
+  for (const m of await meshes.listForTenantIndexed(tenantId)) {
+    if (m.tenantId !== tenantId) continue;
+    refs.push(m.storageRef);
+    if (m.serveToken !== m.storageRef) refs.push(m.serveToken);
+  }
+  return refs;
+});
 
 /** Map a codec failure to the canonical envelope (typed, never a lookalike). */
 export function codecErrorToHttp(err: unknown): never {
@@ -109,6 +133,9 @@ export async function createMeshAsset(input: {
   const stored = await mediaStorage.put(input.tenantId, {
     contentBase64: input.contentBase64,
     contentType: 'model/stl',
+    // ADR 1211 D4 — a mesh is content-addressed and deduped TENANT-wide (one row
+    // per sha256 serves every org), so its bytes belong to the workspace root.
+    owner: { orgId: input.tenantId },
   });
   const asset: CadMeshAsset = {
     meshId,
@@ -157,3 +184,30 @@ export function projectMeshAsset(a: CadMeshAsset): Record<string, unknown> {
     createdAt: a.createdAt,
   };
 }
+
+// ── CAT-11 (ADR 1169/1170) — subject erasure and access export ──────────────
+// A mesh is the workspace's model asset (content-addressed and shared by every
+// part that uses it), so erasure RE-ATTRIBUTES `createdBy` to `ERASED_USER_REF`
+// and keeps the mesh and its bytes.
+const MESH_ACTOR_FIELDS = ['createdBy'] as const;
+
+export async function eraseCadMeshSubject(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
+  if (!tenantId || !subjectKey) return { rowsTouched: 0 };
+  const rows = (await meshes.listForTenantIndexed(tenantId)).filter((m) => m.tenantId === tenantId);
+  return { rowsTouched: await reattributeSubjectActors(meshes, (m) => m.meshId, rows, MESH_ACTOR_FIELDS, subjectKeyForms(subjectKey).forms, 'cad:mesh') };
+}
+registerSubjectEraser(eraseCadMeshSubject);
+
+/** ADR 1170 — the mirror of `eraseCadMeshSubject`: the meshes the person
+ *  imported (id, name, source format, size, triangle count, when). The storage
+ *  ref and serve token are capabilities, not the person's data, and are left
+ *  out. Read only. */
+export async function exportCadMeshSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const rows = (await meshes.listForTenantIndexed(tenantId)).filter((m) => m.tenantId === tenantId);
+  const out = exportRowsNamingSubject(rows, MESH_ACTOR_FIELDS, subjectKeyForms(subjectKey).forms, (m) => ({
+    meshId: m.meshId, name: m.name, sourceFormat: m.sourceFormat, bytes: m.bytes, triangleCount: m.triangleCount, createdBy: m.createdBy, createdAt: m.createdAt,
+  }));
+  return out.length ? { cadMeshes: out } : {};
+}
+registerSubjectExporter(exportCadMeshSubject, { mirrors: ['eraseCadMeshSubject'] });

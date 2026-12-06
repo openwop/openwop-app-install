@@ -326,6 +326,39 @@ function classifyNativeError(err: Error): ClassifiedError | null {
 
 /** Host refusals whose message names the cause, and the cap that keeps it one line. */
 const STATED_REFUSAL_CODES: ReadonlySet<string> = new Set(['conflict', 'not_found', 'validation_error']);
+
+/**
+ * Typed refusals a pack node returns with a FIXED, author-written message: the
+ * message names the cause and the fix, so it is the user message too.
+ *
+ * Before this list a campaign orchestration on a channel-less brief failed with
+ * `no_channels_enabled` ("Every channel was skipped because the brief enables
+ * none of them…") and its "Workflow failed" notice said "Something went wrong.
+ * Check the server logs." (CC-NOTIFY-1, 2026-11-27).
+ *
+ * Admission rule, pinned by `test/run-failed-pack-stated-refusal.test.ts`: every
+ * pack return site of a listed code uses a plain string-literal message (no
+ * template, no interpolated error text). A code the host also raises with its own
+ * wording elsewhere (`forbidden_scope`, `org_required`) stays out.
+ */
+export const PACK_STATED_REFUSAL_CODES: ReadonlySet<string> = new Set([
+  'brief_changed',
+  'brief_required',
+  'capability_missing',
+  'commerce_off',
+  'empty_audience',
+  'empty_sequence',
+  'extraction_ungrounded',
+  'generation_ungrounded',
+  'intent_required',
+  'invalid_inputs',
+  'kernel_stale',
+  'no_channels_enabled',
+  'policy_disabled',
+  'preflight_blocked',
+  'registration_not_recorded',
+  'run_context_required',
+]);
 const STATED_REFUSAL_MAX = 200;
 
 /**
@@ -333,12 +366,14 @@ const STATED_REFUSAL_MAX = 200;
  * records. A node that refuses with `conflict`, `not_found` or `validation_error`
  * (an `OpenwopError` thrown on a missing input, say) already says what is wrong,
  * so its message is the user message: the generic arm's "Check the server logs"
- * gave the run's owner nothing to act on. Every other code classifies as before.
+ * gave the run's owner nothing to act on. A pack node's typed refusal in
+ * `PACK_STATED_REFUSAL_CODES` is treated the same way. Every other code
+ * classifies as before.
  * The caller scrubs secrets from `message` first.
  */
 export function classifyTerminalFailure(error: { code: string; message: string }): ClassifiedError {
   const stated = error.message.replace(/\s+/g, ' ').trim();
-  if (STATED_REFUSAL_CODES.has(error.code) && stated) {
+  if ((STATED_REFUSAL_CODES.has(error.code) || PACK_STATED_REFUSAL_CODES.has(error.code)) && stated) {
     return {
       category: 'config',
       action: 'abort',

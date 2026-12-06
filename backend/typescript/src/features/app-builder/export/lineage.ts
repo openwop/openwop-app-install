@@ -7,6 +7,7 @@
  * in `host.canvas`, output provenance here.
  */
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { onCanvasDeleted } from '../../../host/canvasLifecycle.js';
 import { APP_BUILDER_CANVAS_TYPE } from '../componentCatalog.js';
 
@@ -31,6 +32,9 @@ const rows = new DurableCollection<LineageRow>(
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('app-builder:export-lineage', { // ADR 1169 P2
+  owner: 'app-builder', description: 'The export history of one app-builder canvas (keyed tenant:canvasId): the last 100 exports with version, target, file count, size, ZIP hash and media token', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'capped at 100 entries per canvas; deleted with the canvas' }, references: [{ field: 'id', target: 'canvas', onDelete: 'cascade' }],
+});
 
 const key = (tenantId: string, canvasId: string): string => `${tenantId}:${canvasId}`;
 

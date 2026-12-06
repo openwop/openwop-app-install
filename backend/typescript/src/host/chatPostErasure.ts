@@ -21,6 +21,7 @@
  */
 import { hostExtStorage } from './hostExtPersistence.js';
 import { registerSubjectEraser } from './subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 import { ERASED_USER_REF, subjectKeyForms } from './subjectErasureRedaction.js';
 
 export async function eraseSubjectChatPosts(tenantId: string, subjectKey: string): Promise<void> {
@@ -32,4 +33,25 @@ export async function eraseSubjectChatPosts(tenantId: string, subjectKey: string
 /** Idempotent (the seam dedupes by reference). Called from `hostSubjectErasers.ts`. */
 export function registerChatPostErasure(): void {
   registerSubjectEraser(eraseSubjectChatPosts);
+  registerSubjectExporter(exportSubjectChatPosts, { mirrors: ['eraseSubjectChatPosts'] });
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectChatPosts`: the messages
+ * `redactChatMessagesByAuthor` would rewrite, read through its SQL twin
+ * (`listChatMessagesByAuthor`, the same tenant join and author match). Each row is
+ * the person's own post: session, message id, role, time and the message body.
+ * `meta` is left out (provider, model and token bookkeeping, and a moderator's
+ * `deletedBy` on a tombstone). Read only.
+ */
+export async function exportSubjectChatPosts(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const refs = [...subjectKeyForms(subjectKey).forms].filter((r) => r !== ERASED_USER_REF);
+  const rows = await hostExtStorage().listChatMessagesByAuthor(tenantId, refs);
+  const out = rows.map((m) => {
+    let content: unknown = m.content;
+    try { content = JSON.parse(m.content); } catch { /* keep the stored text */ }
+    return { sessionId: m.sessionId, messageId: m.messageId, role: m.role, authorSubject: m.authorSubject, createdAt: m.createdAt, content };
+  });
+  return out.length ? { chatPosts: out } : {};
 }

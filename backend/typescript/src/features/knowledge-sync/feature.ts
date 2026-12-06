@@ -27,8 +27,9 @@ import { registerKnowledgeSyncRoutes } from './routes.js';
 import { onConnectionRevoked } from '../../host/connectionLifecycle.js';
 import { registerTenantPurgeHook } from '../../host/hostExtPersistence.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { registerSubjectExporter } from '../../host/subjectExport.js';
 import {
-  pauseSourcesForRevokedConnection, purgeTenantSyncCursors, eraseKnowledgeSyncSubject,
+  pauseSourcesForRevokedConnection, purgeTenantSyncCursors, eraseKnowledgeSyncSubject, exportKnowledgeSyncSubject,
   ownsKnowledgeSyncJob, knowledgeSyncFireRefusal, knowledgeSyncJobReadable,
   KNOWLEDGE_SYNC_JOB_KIND, KNOWLEDGE_SYNC_JOB_PREFIX,
 } from './knowledgeSyncService.js';
@@ -67,6 +68,7 @@ export const knowledgeSyncFeature: BackendFeature = {
     // Registered UNCONDITIONALLY, like the purge hook above — an erasure must
     // never depend on a feature toggle being on today (ADR 0590).
     registerSubjectEraser(eraseKnowledgeSyncSubject);
+    registerSubjectExporter(exportKnowledgeSyncSubject, { mirrors: ['eraseKnowledgeSyncSubject'] }); // ADR 1170 P2
     // ADR 1101 D3 — the scheduler's GENERIC doors over a ksync job. The fire gate
     // reserves the `ksync:` prefix (the generic scheduler may only disable such a
     // job — never retarget, re-enable or rewrite it) and refuses a fire whose

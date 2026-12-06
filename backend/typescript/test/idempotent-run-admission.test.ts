@@ -57,7 +57,7 @@ import type { Express } from 'express';
 import { createApp } from '../src/index.js';
 import type { Storage } from '../src/storage/storage.js';
 import type { HostAdapterSuite } from '../src/host/index.js';
-import { canonicalRequestDigest, idempotencyLeaseMs } from '../src/host/idempotentResponse.js';
+import { claimIdempotentLedger, idempotencyLeaseMs, RUNS_IDEMPOTENT_ENDPOINT } from '../src/host/idempotentResponse.js';
 import { buildRunRecord } from '../src/host/runDispatch.js';
 import { bareRunId } from './support/bareRunId.js';
 
@@ -214,24 +214,22 @@ describe('ADR 0549 H56 — the ledger commit rides INSIDE the run insert (storag
   it('insertRun with idempotencyCommit lands the run row and the completed ledger row together', async () => {
     const key = `h56-atomic-${randomUUID()}`;
     const now = new Date().toISOString();
-    const claim = await storage.claimIdempotentResponse({
-      tenantId: TENANT, endpoint: 'POST:/v1/runs', key,
-      requestDigest: canonicalRequestDigest(BODY, 'POST:/v1/runs'), createdAt: now, leaseMs: 60_000,
+    const claim = await claimIdempotentLedger(storage, {
+      tenantId: TENANT, endpoint: RUNS_IDEMPOTENT_ENDPOINT, key, body: BODY, createdAt: now, leaseMs: 60_000,
     });
     if (claim.outcome !== 'claimed') throw new Error(`expected claimed, got ${claim.outcome}`);
     const run = buildRunRecord({ workflowId: BODY.workflowId, tenantId: TENANT, inputs: BODY.inputs, idempotencyKey: key, now });
     await storage.insertRun(run, {
       dispatchOutbox: { nextAttemptAt: Date.now() + 10_000 },
       idempotencyCommit: {
-        tenantId: TENANT, endpoint: 'POST:/v1/runs', key, claimToken: claim.claimToken,
+        tenantId: TENANT, endpoint: claim.claimedAs, key, claimToken: claim.claimToken,
         responseStatus: 201, responseBody: JSON.stringify({ runId: run.runId }), updatedAt: now,
       },
     });
     expect((await storage.getRun(bareRunId(run.runId)))?.runId).toBe(bareRunId(run.runId));
     // The ledger row is COMPLETED in the same write — a fresh claim replays it.
-    const again = await storage.claimIdempotentResponse({
-      tenantId: TENANT, endpoint: 'POST:/v1/runs', key,
-      requestDigest: canonicalRequestDigest(BODY, 'POST:/v1/runs'), createdAt: now, leaseMs: 60_000,
+    const again = await claimIdempotentLedger(storage, {
+      tenantId: TENANT, endpoint: RUNS_IDEMPOTENT_ENDPOINT, key, body: BODY, createdAt: now, leaseMs: 60_000,
     });
     expect(again).toMatchObject({ outcome: 'replay', responseStatus: 201, responseBody: JSON.stringify({ runId: run.runId }) });
   });
@@ -239,9 +237,8 @@ describe('ADR 0549 H56 — the ledger commit rides INSIDE the run insert (storag
   it('a ledger commit the CAS rejects ROLLS BACK the run row — both or neither', async () => {
     const key = `h56-cas-${randomUUID()}`;
     const now = new Date().toISOString();
-    const claim = await storage.claimIdempotentResponse({
-      tenantId: TENANT, endpoint: 'POST:/v1/runs', key,
-      requestDigest: canonicalRequestDigest(BODY, 'POST:/v1/runs'), createdAt: now, leaseMs: 60_000,
+    const claim = await claimIdempotentLedger(storage, {
+      tenantId: TENANT, endpoint: RUNS_IDEMPOTENT_ENDPOINT, key, body: BODY, createdAt: now, leaseMs: 60_000,
     });
     if (claim.outcome !== 'claimed') throw new Error(`expected claimed, got ${claim.outcome}`);
     const run = buildRunRecord({ workflowId: BODY.workflowId, tenantId: TENANT, inputs: BODY.inputs, idempotencyKey: key, now });
@@ -250,7 +247,7 @@ describe('ADR 0549 H56 — the ledger commit rides INSIDE the run insert (storag
     await expect(storage.insertRun(run, {
       dispatchOutbox: { nextAttemptAt: Date.now() + 10_000 },
       idempotencyCommit: {
-        tenantId: TENANT, endpoint: 'POST:/v1/runs', key, claimToken: 'not-the-holder',
+        tenantId: TENANT, endpoint: claim.claimedAs, key, claimToken: 'not-the-holder',
         responseStatus: 201, responseBody: '{}', updatedAt: now,
       },
     })).rejects.toMatchObject({ code: 'idempotency_commit_rejected' });
@@ -271,9 +268,8 @@ describe('ADR 0549 H56 — the in-flight 409 carries the code the spec names', (
     // `Retry-After`).
     const key = `adr0744-inflight-${randomUUID()}`;
     const now = new Date().toISOString();
-    const held = await storage.claimIdempotentResponse({
-      tenantId: TENANT, endpoint: 'POST:/v1/runs', key,
-      requestDigest: canonicalRequestDigest(BODY, 'POST:/v1/runs'), createdAt: now, leaseMs: 60_000,
+    const held = await claimIdempotentLedger(storage, {
+      tenantId: TENANT, endpoint: RUNS_IDEMPOTENT_ENDPOINT, key, body: BODY, createdAt: now, leaseMs: 60_000,
     });
     expect(held.outcome).toBe('claimed');
     const res = await post<CreateRunBody>('/runs', BODY, { 'idempotency-key': key, 'openwop-version': '2' });

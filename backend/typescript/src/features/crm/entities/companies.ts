@@ -7,6 +7,7 @@
  * @see docs/adr/0008-crm-full-port.md
  */
 
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
 import { filterVisibleCrmRecords, registerCrmKernelProjection } from '../../../host/crmRecordVisibility.js';
@@ -70,6 +71,9 @@ registerCrmKernelProjection(CRM_COMPANY_TYPE, {
  *  APP_MIGRATION 4 backfill (which operates on legacy rows before the kernel
  *  move). The service functions no longer read it. */
 const legacyCompanies = new DurableCollection<Company>('crm:company', (c) => c.companyId, undefined, (c) => c.tenantId);
+declareCollection('crm:company', { // ADR 1169 P2
+  owner: 'crm', description: 'A legacy company row kept read-dark after the move to the content kernel; read only by the migration', tenantKey: 'indexed', pii: ['name', 'createdBy'], erasure: 'tenant-only', retention: { kind: 'permanent', reason: 'legacy rows are never deleted; the erasers act on the kernel copy, not on this store' },
+});
 
 /** The kernel-backed store adapter the service functions use. Every method is
  *  tenant-aware (the kernel is tenant-namespaced; the tenant-less

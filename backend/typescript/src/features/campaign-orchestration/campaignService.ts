@@ -15,6 +15,9 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { OpenwopError } from '../../types.js';
 import { DurableCollection, hostExtStorage } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
+import { declarePiiFields } from '../../host/dataClassification.js';
+import { tombstoneSubjectFields } from '../../host/subjectFieldTombstone.js';
 import { fireCampaignDeleted } from '../../host/campaignLifecycle.js';
 import { cleanString } from '../../host/boundedStrings.js';
 import { createLogger } from '../../observability/logger.js';
@@ -34,7 +37,19 @@ interface RetiredCampaign { tenantId: string; id: string; orgId: string; retired
 type CampaignRow = MarketingCampaign | RetiredCampaign;
 const activeCampaign = (c: CampaignRow): c is MarketingCampaign => !('retired' in c && c.retired === true);
 const campaigns = new DurableCollection<CampaignRow>('campaign-orchestration:campaign', (c) => `${c.tenantId}::${c.id}`);
+declareCollection('campaign-orchestration:campaignversion', { // ADR 1169 P2
+  owner: 'campaign-orchestration', description: 'An immutable revision snapshot of a campaign with the acting user and time', tenantKey: 'id-prefix', pii: ['actor'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the newest 50 revisions per campaign are kept; a campaign delete deletes them all' }, references: [{ field: 'campaignId', target: 'campaign-orchestration:campaign', onDelete: 'cascade' }],
+});
+declareCollection('campaign-orchestration:campaign', { // ADR 1169 P2
+  owner: 'campaign-orchestration', description: 'A marketing campaign of an org: brief, name, objective, brand, personas, channels, kernel, budget, UTM schema, goal, product refs, autonomy binding, attention flags, channel state and the creating user, or a retired marker', tenantKey: 'id-prefix', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'a delete replaces the row with a retired marker naming a successor id and fires the campaign delete hooks' },
+  rowKey: { kind: 'tenant-id', separator: '::' }, // ADR 1188 grade fix DEL-5: `${tenantId}::${id}`
+});
 const campaignVersions = new DurableCollection<CampaignVersion>('campaign-orchestration:campaignversion', (v) => v.versionId);
+declareCollection('campaign-orchestration:brief-index', { // ADR 1169 P2
+  owner: 'campaign-orchestration', description: 'The index from a brief to the campaign finalized from it, plus one backfill marker row per tenant', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'never deleted; written once per brief' },
+});
+// Census wave F — a version snapshot's `actor` is the member who saved that revision.
+declarePiiFields('campaign-orchestration:campaignversion', ['actor'], { maskGloballyByFieldName: false });
 const briefIndex = new DurableCollection<BriefIndexRow>('campaign-orchestration:brief-index', (r) => `${r.tenantId}::${r.briefId}`, undefined, (r) => r.tenantId);
 
 /** The brief-index row that marks a tenant's pre-0941 campaigns as indexed.
@@ -482,7 +497,7 @@ export async function deleteCampaign(tenantId: string, campaignId: string, actor
   try { await clearUsageForRef(tenantId, retired.orgId, 'campaign', campaignId); }
   catch (err) { log.warn('campaign asset usage clear failed', { campaignId, error: err instanceof Error ? err.message : String(err) }); }
   for (const v of await listCampaignVersions(tenantId, campaignId)) await campaignVersions.delete(v.versionId);
-  await fireCampaignDeleted({ tenantId, orgId: retired.orgId, campaignId });
+  await fireCampaignDeleted({ tenantId, orgId: retired.orgId, campaignId }, { removed: Boolean(removed) });
   return Boolean(removed);
 }
 
@@ -493,9 +508,11 @@ export async function __putCampaignRow(c: MarketingCampaign): Promise<void> {
 
 /** Subject erasure (ADR 0464; ADR 0946 P0 registers it with the variant-set
  *  eraser): a campaign is org marketing state with versions, sends and
- *  enrollments hanging off it, so it is kept and `createdBy` is tombstoned. */
+ *  enrollments hanging off it, so it is kept and `createdBy` is tombstoned.
+ *  Census wave F (user decision 2026-11-27): each version snapshot is kept too,
+ *  and its `actor` is tombstoned. Not an edit: no new version is captured. */
 export async function eraseCampaignAuthor(tenantId: string, forms: ReadonlySet<string>, tombstone: string): Promise<number> {
-  let n = 0;
+  let n = await tombstoneSubjectFields(campaignVersions, (v) => v.versionId, tenantId, forms, ['actor'], { list: 'key-prefix' });
   for (const c of await listCampaigns(tenantId)) {
     if (c.tenantId !== tenantId || !forms.has(c.createdBy)) continue;
     const result = await mutateCampaign(tenantId, c.id, (current) =>
@@ -503,6 +520,23 @@ export async function eraseCampaignAuthor(tenantId: string, forms: ReadonlySet<s
     if (result && result.before.createdBy !== result.after.createdBy) n += 1;
   }
   return n;
+}
+
+/** ADR 1170 P2 — read half of `eraseCampaignAuthor` (campaigns and, since census wave F, version snapshots)
+ *  (same tenant, same forms): the campaigns this person created, and each version
+ *  snapshot they were the actor on (campaign, version, time; not the snapshot). Read only. */
+export async function campaignActorRows(tenantId: string, forms: ReadonlySet<string>): Promise<{
+  campaigns: Array<{ campaignId: string; orgId: string; name: string; createdAt: string }>;
+  versions: Array<{ campaignId: string; version: number; at: string }>;
+}> {
+  const created = (await listCampaigns(tenantId))
+    .filter((c) => c.tenantId === tenantId && forms.has(c.createdBy))
+    .map((c) => ({ campaignId: c.id, orgId: c.orgId, name: c.name, createdAt: c.createdAt }));
+  const versions = (await campaignVersions.list())
+    .filter((v) => v.tenantId === tenantId && forms.has(v.actor))
+    .sort((a, b) => a.campaignId.localeCompare(b.campaignId) || a.version - b.version)
+    .map((v) => ({ campaignId: v.campaignId, version: v.version, at: v.at }));
+  return { campaigns: created, versions };
 }
 
 /** Test-only: drop every campaign. */

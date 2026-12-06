@@ -32,6 +32,15 @@
  * SABOTAGE (wave 18, probe-witnessed): making `isSideEffectingNode` return false for
  * `feature.workflow-author.*` (both legs — the generated served set AND the typeId
  * pattern) turns this red.
+ *
+ * CORRECTED 2026-12-01 (ADR 1151). The staged divergence above can no longer come from
+ * `draft`: its manifest says `role:"side-effect"`, and ADR 1151 makes that role binding on
+ * the loaded pack module ahead of the build's AI holdback, so a replay fork SERVES `draft`'s
+ * recorded definition and the pending mock program is never consumed. The divergence now
+ * comes from an in-process, UNCLASSIFIED `shape` node between `draft` and `persist` that
+ * hands `persist` definition B on the fork. The precondition is unchanged in kind: if the
+ * fork's `shape` did not produce B, a re-executed `persist` would be invisible. The test
+ * also pins the new `draft` behaviour: served from the source, zero model calls.
  */
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -41,10 +50,14 @@ import { bareRunId } from './support/bareRunId.js';
 import { createApp } from '../src/index.js';
 import { registerWorkflow } from '../src/host/workflowsRegistry.js';
 import { listOwned } from '../src/host/workflowOwnership.js';
-import { programMock, resetMockPrograms } from '../src/providers/dispatchMock.js';
+import { programMock, resetMockPrograms, hasPendingMockProgram } from '../src/providers/dispatchMock.js';
+import { getNodeRegistry } from '../src/executor/nodeRegistry.js';
 
 const TENANT = `org:wfa-replay-${Date.now()}`;
 const DRAFT_NODE = 'd1';
+const SHAPE_TYPE = 'test.wfa-replay.shape';
+/** What the in-process `shape` node hands `persist`. Flipped between the live run and the fork. */
+let shapedWorkflowId = 'authored.A';
 let server: http.Server;
 let BASE = '';
 let cookie = '';
@@ -106,6 +119,13 @@ describe('ADR 0673 D1 — a replay :fork must not author a second workflow', () 
     expect(org.status, JSON.stringify(org.body)).toBe(201);
     const orgId = org.body.orgId as string;
 
+    // An in-process node with NO side-effect classification: it re-executes on a replay
+    // fork, which is what stages the divergence `persist` must not act on.
+    getNodeRegistry().register({
+      typeId: SHAPE_TYPE, version: '1.0.0',
+      // eslint-disable-next-line @typescript-eslint/require-await
+      async execute() { return { status: 'success', outputs: { definition: defWith(shapedWorkflowId) } }; },
+    });
     const workflowId = 'wfa.replay.witness';
     registerWorkflow({
       workflowId,
@@ -113,9 +133,13 @@ describe('ADR 0673 D1 — a replay :fork must not author a second workflow', () 
         // This pack reads `ctx.inputs` ONLY (`index.mjs:181`), unlike the CRM pack which
         // merges `{...config, ...inputs}` itself — so these are node INPUTS, not config.
         { nodeId: DRAFT_NODE, typeId: 'feature.workflow-author.nodes.draft', inputs: { intent: 'a witness workflow', provider: 'mock', model: DRAFT_NODE, orgId } },
+        { nodeId: 's1', typeId: SHAPE_TYPE },
         { nodeId: 'p1', typeId: 'feature.workflow-author.nodes.persist', inputs: { orgId } },
       ],
-      edges: [{ edgeId: 'e1', sourceNodeId: DRAFT_NODE, targetNodeId: 'p1' }],
+      edges: [
+        { edgeId: 'e1', sourceNodeId: DRAFT_NODE, targetNodeId: 's1' },
+        { edgeId: 'e2', sourceNodeId: 's1', targetNodeId: 'p1' },
+      ],
     });
 
     // ── the live run authors definition A ────────────────────────────────────
@@ -128,9 +152,10 @@ describe('ADR 0673 D1 — a replay :fork must not author a second workflow', () 
     const afterLive = await listOwned(TENANT);
     expect(afterLive.map((r) => r.workflowId), 'the live run authors exactly one').toEqual(['authored.A']);
 
-    // ── the fork is DIVERGED: a pending program makes the invocation-log
-    //    fallback skip, so the fork's `draft` returns B, not A ───────────────
+    // ── the fork is DIVERGED: the unclassified `shape` hands persist B. A pending
+    //    draft program for B is staged too; ADR 1151 must leave it UNCONSUMED ───
     program(defWith('authored.B'));
+    shapedWorkflowId = 'authored.B';
     const fork = await call('POST', `/runs/${runId}:fork`, { mode: 'replay' });
     expect(fork.status, JSON.stringify(fork.body)).toBe(201);
     const forkRunId = fork.body.runId as string;
@@ -146,9 +171,14 @@ describe('ADR 0673 D1 — a replay :fork must not author a second workflow', () 
     expect(bundle.status, JSON.stringify(bundle.body)).toBe(200);
     const completed = (nodeId: string): Record<string, unknown> | undefined =>
       (bundle.body.events ?? []).find((e) => e.type === 'node.completed' && e.nodeId === nodeId)?.payload?.outputs;
-    // PRECONDITION — the fork really diverged: its `draft` authored B, not A.
-    expect((completed(DRAFT_NODE)?.definition as { workflowId?: string } | undefined)?.workflowId,
+    // PRECONDITION — the fork really diverged: `shape` handed persist B, not A.
+    expect((completed('s1')?.definition as { workflowId?: string } | undefined)?.workflowId,
       'the fork did not diverge — this witness cannot see a re-executed persist').toBe('authored.B');
+    // ADR 1151 — `draft` (role:"side-effect") is SERVED its source outcome: A, and the
+    // staged B program is never reached because the node made no model call.
+    expect((completed(DRAFT_NODE)?.definition as { workflowId?: string } | undefined)?.workflowId,
+      'draft must be served the source run\'s definition').toBe('authored.A');
+    expect(hasPendingMockProgram(DRAFT_NODE), 'a served draft makes no model call').toBe(true);
     // The claim in the title: the fork's persist was SERVED the source run's outcome.
     expect(completed('p1')?.workflowId, 'persist must report the SOURCE run\'s id').toBe('authored.A');
   });

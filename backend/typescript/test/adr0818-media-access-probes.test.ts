@@ -194,7 +194,7 @@ describe('ADR 0818 — media access + quota probes', () => {
     const { orgId: org2, tenantId, ownerId } = await ownerWithViewer();
     const raced = await Promise.allSettled([1, 2, 3, 4, 5, 6].map((i) =>
       withOrgCapacity(tenantId, org2, 1024, async () => {
-        const stored = await mediaStorage.put(tenantId, { contentBase64: blob(1024, 40 + i), contentType: 'image/png' });
+        const stored = await mediaStorage.put(tenantId, { owner: { orgId: tenantId }, contentBase64: blob(1024, 40 + i), contentType: 'image/png' });
         await new Promise<void>((r) => setImmediate(r));
         return createAsset({
           tenantId, orgId: org2, name: `r${i}.png`, contentType: 'image/png',
@@ -242,7 +242,7 @@ describe('ADR 0818 — media access + quota probes', () => {
 
   it('a run acting for a VIEWER cannot write into the org through the workflow surface', async () => {
     const { viewerId, orgId, tenantId } = await ownerWithViewer();
-    const scratch = await storeMediaAsset(tenantId, { contentBase64: PNG_1x1, contentType: 'image/png' });
+    const scratch = await storeMediaAsset(tenantId, { owner: { orgId: tenantId }, contentBase64: PNG_1x1, contentType: 'image/png' });
     const viewerSurface = buildMediaSurface({ tenantId, actingUserId: viewerId });
     await expect(viewerSurface.createAssetFromServeUrl!({ orgId, url: scratch.url, name: 'sneak.png' })).rejects.toMatchObject({ httpStatus: 403 });
     // The same call for a run with no acting user (a schedule) stays tenant-trusted.
@@ -252,26 +252,26 @@ describe('ADR 0818 — media access + quota probes', () => {
 
   it('a personal workspace keeps writing to its root id (one principal, no org row needed)', async () => {
     const tenantId = `user:adr0818-${Date.now()}`;
-    const scratch = await storeMediaAsset(tenantId, { contentBase64: PNG_1x1, contentType: 'image/png' });
+    const scratch = await storeMediaAsset(tenantId, { owner: { orgId: tenantId }, contentBase64: PNG_1x1, contentType: 'image/png' });
     const surface = buildMediaSurface({ tenantId, actingUserId: 'user:someone' });
     await expect(surface.createAssetFromServeUrl!({ orgId: tenantId, url: scratch.url, name: 'lesson.png' })).resolves.toMatchObject({ name: 'lesson.png' });
   });
 
   it('the surface: an owner run writes; a made-up org in a personal tenant is a 404; the root id on `default` keeps working in demo mode only (ADR 0830 KBCD-5)', async () => {
     const { orgId, tenantId, ownerId } = await ownerWithViewer();
-    const s1 = await storeMediaAsset(tenantId, { contentBase64: PNG_1x1, contentType: 'image/png' });
+    const s1 = await storeMediaAsset(tenantId, { owner: { orgId: tenantId }, contentBase64: PNG_1x1, contentType: 'image/png' });
     const asOwner = buildMediaSurface({ tenantId, actingUserId: ownerId });
     await expect(asOwner.createAssetFromServeUrl!({ orgId, url: s1.url, name: 'owner.png' })).resolves.toMatchObject({ name: 'owner.png' });
 
     const personal = `user:adr0818-made-up-${Date.now()}`;
-    const s2 = await storeMediaAsset(personal, { contentBase64: PNG_1x1, contentType: 'image/png' });
+    const s2 = await storeMediaAsset(personal, { owner: { orgId: personal }, contentBase64: PNG_1x1, contentType: 'image/png' });
     const stranger = buildMediaSurface({ tenantId: personal, actingUserId: 'user:stranger' });
     await expect(stranger.createAssetFromServeUrl!({ orgId: 'org-does-not-exist', url: s2.url, name: 'x.png' })).rejects.toMatchObject({ httpStatus: 404 });
 
     // ADR 0830 (`KBCD-5`) — the `default` root shortcut holds in DEMO mode only. Outside it,
     // `default` is the SAML tenant every SSO user shares, so its root is a membership
     // question like any other org (the shared `assertRunOrgScope`, KB and media alike).
-    const s3 = await storeMediaAsset('default', { contentBase64: PNG_1x1, contentType: 'image/png' });
+    const s3 = await storeMediaAsset('default', { owner: { orgId: 'default' }, contentBase64: PNG_1x1, contentType: 'image/png' });
     const onDefault = buildMediaSurface({ tenantId: 'default', actingUserId: 'user:someone' });
     const prevDemo = process.env.OPENWOP_DEMO_MODE;
     try {

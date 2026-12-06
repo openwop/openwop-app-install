@@ -42,8 +42,11 @@
  */
 import { randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { createLogger } from '../../../observability/logger.js';
 import { clearRealtimeSessionTools } from './toolBridge.js';
+import { boundConversationState } from './boundConversation.js';
+import { OpenwopError } from '../../../types.js';
 
 const log = createLogger('features.voice.realtime.sessionRegistry');
 
@@ -84,6 +87,10 @@ const durable = new DurableCollection<SessionRecord>(
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('voice-realtime-session', { // ADR 1169 P2
+  owner: 'voice', description: 'A host-issued realtime voice session binding: tenant, agent, the opening user, subject and personal tenant, conversation and expiry', tenantKey: 'indexed', pii: ['userId', 'subject', 'personalTenant'], erasure: 'tenant-only', retention: { kind: 'scratch', hours: 1 },
+  references: [{ field: 'agentId', target: 'roster', onDelete: 'keep' }, { field: 'conversationId', target: 'chat:conversation', onDelete: 'keep' }],
+});
 
 /** Opportunistic expiry sweep: on mint, best-effort delete THIS tenant's
  *  expired durable rows (bounded by the tenant index; throttled per tenant).
@@ -137,7 +144,8 @@ export function issueRealtimeSession(
 }
 
 /** Resolve a host session id to its bound agent + caller, or null when
- *  missing/expired/cross-tenant. Async since CS-VX-1: an in-memory miss (the
+ *  missing/expired/cross-tenant, or when its bound conversation no longer holds
+ *  (ADR 1169 RI-12). Throws a 503 when that re-check hits a store error. Async since CS-VX-1: an in-memory miss (the
  *  request landed on a non-minting instance) falls through to the durable row. */
 export async function resolveRealtimeSession(
   hostSessionId: string,
@@ -156,6 +164,17 @@ export async function resolveRealtimeSession(
     return null;
   }
   if (r.tenantId !== tenantId) return null; // a forged/cross-tenant id is rejected
+  // ADR 1169 RI-12 — the conversation was bound at mint; re-ask its gate at every use.
+  // A conversation deleted, or no longer visible to the opener, ends what the session
+  // may do in it (fail closed: refused, never re-run unscoped). A store error refuses
+  // only THIS call (503, retryable): it is not a deletion, so the session stays usable.
+  if (r.conversationId) {
+    const state = await boundConversationState(tenantId, r.conversationId, r.userId);
+    if (state === 'unavailable') {
+      throw new OpenwopError('service_unavailable', 'The call\'s conversation could not be checked right now; try again.', 503, { reason: 'authority_unavailable', retry: true });
+    }
+    if (state === 'lost') return null;
+  }
   return { agentId: r.agentId, userId: r.userId, conversationId: r.conversationId, ...(r.personalTenant ? { personalTenant: r.personalTenant } : {}), ...(r.subject ? { subject: r.subject } : {}) };
 }
 

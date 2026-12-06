@@ -26,7 +26,8 @@ import { OpenwopError } from '../../types.js';
 import { assertRunScopeOrg, type Scope } from '../../host/accessControlService.js';
 import { allowedUploadMimeList, storableContentType } from '../../host/allowedUploadMime.js';
 import * as mediaStorage from './mediaStorage.js';
-import { withOrgCapacity, createAsset, findAssetByContentHash, selectAssets, viewAsset, parseServeToken, groundingForGenerated, stampGroundingIfAbsent, cleanLineage, type MediaAssetView } from './mediaService.js';
+import { withOrgCapacity, createAsset, findAssetByContentHash, selectAssets, viewAsset, parseServeToken, groundingForGenerated, stampGroundingIfAbsent, cleanLineage, resolveAssetOwnerSubject, assetReadFilter, type MediaAssetView } from './mediaService.js';
+import { PREAUTHORIZED_CALLER } from '../../host/subjectAccess.js';
 
 export function buildMediaSurface(scope: BundleScope): FeatureSurface {
   const tenantId = scope.tenantId;
@@ -67,7 +68,7 @@ export function buildMediaSurface(scope: BundleScope): FeatureSurface {
         ...(Array.isArray(args.personaIds) ? { personaIds: (args.personaIds as unknown[]).filter((x): x is string => typeof x === 'string') } : {}),
         ...(str(args.collectionId) ? { collectionId: str(args.collectionId) } : {}),
         ...(typeof args.limit === 'number' ? { limit: args.limit } : {}),
-      });
+      }, assetReadFilter(tenantId, scope.actingUserId)); // ADR 1211 D5.1 — the run's person's project access
       // UX_UPGRADE-media R2 (MED2-B2) — PROJECT, do not spread the row.
       //
       // This is a `role:'action'` node, so its outputs are RECORDED in the run
@@ -112,6 +113,24 @@ export function buildMediaSurface(scope: BundleScope): FeatureSurface {
       if (!entry || entry.tenantId !== tenantId) {
         throw new OpenwopError('not_found', 'Asset bytes not found for this tenant.', 404, {});
       }
+      // ADR 1211 D5.3 (as corrected) — this verb COPIES the bytes under a new
+      // token, so the copy must never widen who reads them:
+      //  - a source stamped for another (non-root) org is refused, as a foreign token is;
+      //  - a source owned by a project keeps that project (no `ownerSubject` arg needed);
+      //    naming a DIFFERENT project is refused, and so is a caller without write on it;
+      //  - an unstamped or root-stamped source takes the library's owner.
+      // `ownerSubject` from args is checked against the run's person (an actorless run
+      // needs no write check, as for `orgId`; the project must still be in the org).
+      const notFound = (): OpenwopError => new OpenwopError('not_found', 'Asset bytes not found for this tenant.', 404, {});
+      if (entry.orgId && entry.orgId !== tenantId && entry.orgId !== orgId) throw notFound();
+      const caller = scope.actingUserId ? { subject: scope.actingUserId } : PREAUTHORIZED_CALLER;
+      const named = await resolveAssetOwnerSubject(tenantId, orgId, args.ownerSubject, caller);
+      if (entry.ownerSubject && named && named.id !== entry.ownerSubject.id) throw notFound();
+      if (entry.ownerSubject && entry.orgId !== orgId) throw notFound(); // a project's bytes stay in its org
+      // An inherited project gets the same write check as a named one: copying a
+      // project's bytes mints a new library asset IN that project, which a person
+      // without write on it may not do (review, minor). Same 404 as a named project.
+      const ownerSubject = named ?? (entry.ownerSubject ? await resolveAssetOwnerSubject(tenantId, orgId, entry.ownerSubject, caller) : undefined);
       // ADR 0818 §2 — store what the bytes ARE (a provider's mislabelled image
       // is relabelled); refuse bytes that are not the allowlisted type claimed.
       const contentType = storableContentType(entry.contentType, Buffer.from(entry.contentBase64, 'base64'));
@@ -152,15 +171,16 @@ export function buildMediaSurface(scope: BundleScope): FeatureSurface {
       // bytes (never from a `lineage.grounding` the node passed: cleanLineage
       // drops it). A dedup hit still gets its FIRST grounding write.
       const grounding = await groundingForGenerated(tenantId, orgId, entry.aiOrigin, { claimedLineage: args.lineage, ...(scope.runId ? { runId: scope.runId } : {}), ...(optStr(args.productId) ? { productHint: optStr(args.productId) } : {}) });
-      const existing = await findAssetByContentHash(tenantId, orgId, contentHash, optStr(args.collectionId));
+      const existing = await findAssetByContentHash(tenantId, orgId, contentHash, optStr(args.collectionId), ownerSubject);
       if (existing) return project(viewAsset(grounding ? await stampGroundingIfAbsent(existing, grounding) : existing), true);
       // Re-store on the durable library path (the source token may be a
       // short-TTL scratch asset); the library owns its own storageRef.
       const asset = await withOrgCapacity(tenantId, orgId, entry.bytes, async () => {
-        const stored = await mediaStorage.put(tenantId, { contentBase64: entry.contentBase64, contentType });
+        const stored = await mediaStorage.put(tenantId, { contentBase64: entry.contentBase64, contentType, owner: { orgId, ...(ownerSubject ? { ownerSubject } : {}) } }); // ADR 1211 D4/D5.3
         return createAsset({
           tenantId,
           orgId,
+          ...(ownerSubject ? { ownerSubject } : {}),
           ...(optStr(args.collectionId) ? { collectionId: optStr(args.collectionId) } : {}),
           name: str(args.name) || 'generated asset',
           contentType,

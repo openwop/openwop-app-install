@@ -39,9 +39,14 @@ export interface MediaGrounding {
 }
 export interface MediaLineage { generatedBy?: 'ai'; grounding?: MediaGrounding }
 
+/** ADR 1211 D5.1 — the project that owns an asset (`kind: 'project'` only). */
+export interface MediaAssetOwnerSubject { kind: 'project'; id: string }
+
 export interface MediaAsset {
   assetId: string;
   orgId: string;
+  /** ADR 1211 D5.1 — the owning project; absent = owned by the org. */
+  ownerSubject?: MediaAssetOwnerSubject;
   collectionId?: string;
   name: string;
   contentType: string;
@@ -139,20 +144,20 @@ export async function getMediaAsset(orgId: string, assetId: string): Promise<Med
   return asJson<MediaAsset>(res, 'getMediaAsset');
 }
 
-export async function uploadAsset(orgId: string, file: File, collectionId?: string): Promise<MediaAsset> {
+export async function uploadAsset(orgId: string, file: File, collectionId?: string, ownerSubject?: MediaAssetOwnerSubject): Promise<MediaAsset> {
   const contentBase64 = await blobToBase64(file);
   const res = await fetch(
     `${orgBase(orgId)}/assets`,
     fetchOpts({
       method: 'POST',
       headers: jsonHeaders(),
-      body: JSON.stringify({ contentBase64, contentType: file.type || 'application/octet-stream', name: file.name, ...(collectionId ? { collectionId } : {}) }),
+      body: JSON.stringify({ contentBase64, contentType: file.type || 'application/octet-stream', name: file.name, ...(collectionId ? { collectionId } : {}), ...(ownerSubject ? { ownerSubject } : {}) }),
     }),
   );
   return asJson<MediaAsset>(res, 'uploadAsset');
 }
 
-export async function updateAsset(orgId: string, assetId: string, patch: { name?: string; tags?: string[]; collectionId?: string | null; marketing?: MediaMarketing | null; renditions?: MediaAsset['renditions'] | null; altText?: string | null; altTextSource?: MediaAltTextSource }): Promise<MediaAsset> {
+export async function updateAsset(orgId: string, assetId: string, patch: { name?: string; tags?: string[]; collectionId?: string | null; marketing?: MediaMarketing | null; renditions?: MediaAsset['renditions'] | null; altText?: string | null; altTextSource?: MediaAltTextSource; ownerSubject?: MediaAssetOwnerSubject | null }): Promise<MediaAsset> {
   const res = await fetch(`${orgBase(orgId)}/assets/${encodeURIComponent(assetId)}`, fetchOpts({ method: 'PATCH', headers: jsonHeaders(), body: JSON.stringify(patch) }));
   return asJson<MediaAsset>(res, 'updateAsset');
 }

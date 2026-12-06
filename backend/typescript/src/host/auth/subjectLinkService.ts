@@ -40,7 +40,9 @@
  */
 
 import { DurableCollection } from '../hostExtPersistence.js';
+import { declareCollection } from '../dataCatalog.js';
 import { registerSubjectEraser, type SubjectEraseReport } from '../subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../subjectExport.js';
 import { subjectKeyForms } from '../subjectErasureRedaction.js';
 import { samlSettings, samlConfigured } from './samlSso.js';
 
@@ -165,6 +167,9 @@ const store = new DurableCollection<LinkDenyRow>(
   // tenantOf ⇒ a `hostextidx:` marker so tenant teardown reclaims these rows.
   (r) => r.tenantId,
 );
+declareCollection('auth:subjectLinkDeny', { // ADR 1169 P2
+  owner: 'host', description: 'A cross-lane deny for one SCIM-deactivated opaque IdP subject (externalId == SAML NameID) in a tenant, so the SAML lane fails it closed', tenantKey: 'indexed', pii: ['externalId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the subject is reactivated or erased' },
+});
 
 /**
  * Record that an opaque subject has been SCIM-deactivated in `tenantId` — the
@@ -240,6 +245,26 @@ export async function eraseSubjectLinkDeny(tenantId: string, subjectKey: string)
 /** ADR 0464 — called from `registerHostSubjectErasers()` (one explicit boot list). */
 export function registerSubjectLinkErasure(): void {
   registerSubjectEraser(eraseSubjectLinkDeny);
+  registerSubjectExporter(exportSubjectLinkDeny, { mirrors: ['eraseSubjectLinkDeny'] }); // ADR 1170 P2
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectLinkDeny`, matched the
+ * SAME way (this tenant's rows; the key forms, plus the NameID of a `saml:` key;
+ * a `scim:` key is not stripped, CE-15):
+ *  - `subjectLinkDeny`: the sign-in block a SCIM deactivation put on the person's
+ *    IdP identity in this workspace: the opaque id and when.
+ * Read only.
+ */
+export async function exportSubjectLinkDeny(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const nameId = subjectKey.startsWith('saml:') ? subjectKey.slice('saml:'.length) : undefined;
+  const out = (await store.listByPrefix(`${tenantId}:`))
+    .filter((r) => r.tenantId === tenantId && (forms.has(r.externalId) || (nameId !== undefined && r.externalId === nameId)))
+    .sort((a, b) => a.externalId.localeCompare(b.externalId))
+    .map((r) => ({ externalId: r.externalId, deactivatedAt: r.deactivatedAt }));
+  return out.length ? { subjectLinkDeny: out } : {};
 }
 
 /** Test-only: drop every deny row. */

@@ -20,6 +20,7 @@
 
 import { createHash } from 'node:crypto';
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { registerRetentionPurger, purgeRowsByAge } from './retentionPurger.js';
 
 /** One ignition claim — the latch for a (tenant, business-key) pair. */
@@ -42,6 +43,9 @@ const claims = new DurableCollection<IgnitionClaim>(
   undefined,
   (c) => c.tenantId,
 );
+declareCollection('ignition', { // ADR 1169 P2
+  owner: 'host', description: 'One workflow-ignition dedup claim for a tenant and a hashed business key, with the run it started', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'replaceable after 5 minutes; deleted only by an operator internal-data retention policy' },
+});
 
 export type ClaimResult = { claimed: true } | { claimed: false; existingRunId?: string };
 

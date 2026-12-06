@@ -32,6 +32,7 @@ import { surfaceStr as str, surfaceOptStr as optStr, type FeatureSurface, type F
 import { filterVisibleCrmRecords } from '../../host/crmRecordVisibility.js';
 import { assertLinkedRowVisible, filterByLinkedVisibility } from './linkedVisibility.js';
 import { OpenwopError } from '../../types.js';
+import type { ReplayAdmissionInput, ReplayAdmissionVerdict } from '../../host/featureContributions.js';
 import { requireString as requireStr } from '../featureRoute.js';
 import {
   listCompanies,
@@ -225,6 +226,34 @@ async function qualificationFrame(scope: BundleScope, runId: string | undefined,
   const model = await modelAt(tenantId, orgId, pending.pin.modelId, pending.pin.modelVersion);
   if (model.contentHash !== pending.pin.modelHash) throw new OpenwopError('forbidden_scope', 'The frozen scoring model changed.', 403, { reason: 'model_pin_mismatch' });
   return { runId, authorityRunId, replay, replaySourceRunId: run?.parentRunId, pin: pending.pin, content: model.content, definition };
+}
+
+/** The qualification nodes whose replay is admitted by `qualificationFrame`. */
+export const QUALIFICATION_REPLAY_ADMITTED_NODES = ['feature.crm.nodes.assess-lead', 'feature.crm.nodes.grade-lead'] as const;
+
+/**
+ * ADR 1151 correction (2026-12-02) / ADR 0954 D4 — the pre-serve replay admission
+ * for the qualification nodes. ADR 1151 serves a `role:"side-effect"` node's
+ * recorded terminal on a replay fork, so the node's own replay arm (which used to
+ * refuse an erased lead through `qualificationFrame`) no longer runs. The executor
+ * asks THIS before serving: it is the SAME `qualificationFrame` admission (toggle,
+ * reservation, erased-source walk, model pin), not a copy. `grade-lead` also runs in
+ * the plain grading chain, where it is admitted exactly as before.
+ */
+export async function qualificationReplayAdmission(input: ReplayAdmissionInput): Promise<ReplayAdmissionVerdict> {
+  const { run, scope, typeId } = input;
+  if (typeId === 'feature.crm.nodes.grade-lead' && run.workflowId !== QUALIFY_LEAD_WORKFLOW_ID) return { admitted: true };
+  const stamp = (run.tenantId === scope.tenantId ? (run.metadata as Record<string, unknown> | undefined)?.[LEAD_INTEL_RUN_STAMP] : undefined) as { orgId?: unknown; contactId?: unknown } | undefined;
+  if (typeof stamp?.orgId !== 'string' || typeof stamp.contactId !== 'string') {
+    return { admitted: false, code: 'forbidden_scope', message: 'This run was not started for a lead.' };
+  }
+  try {
+    await qualificationFrame(scope, run.runId, stamp.orgId, stamp.contactId, {});
+    return { admitted: true };
+  } catch (err) {
+    if (err instanceof OpenwopError) return { admitted: false, code: err.code, message: err.message };
+    throw err;
+  }
 }
 
 /** Bind erasable text to the safe completed-read event in this admitted history. */

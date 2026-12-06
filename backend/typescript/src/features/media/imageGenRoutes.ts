@@ -156,7 +156,7 @@ export function registerImageGenRoutes(deps: RouteDeps): void {
           continue;
         }
         const asset = await withOrgCapacity(tenantId, orgId, entry.bytes, async () => {
-          const stored = await mediaStorage.put(tenantId, { contentBase64: entry.contentBase64, contentType });
+          const stored = await mediaStorage.put(tenantId, { contentBase64: entry.contentBase64, contentType, owner: { orgId } }); // ADR 1211 D4 — the library row's org
           return createAsset({
             tenantId,
             orgId,
@@ -251,7 +251,7 @@ export function registerImageGenRoutes(deps: RouteDeps): void {
         continue;
       }
       const asset = await withOrgCapacity(tenantId, orgId, out.bytes, async () => {
-        const stored = await mediaStorage.put(tenantId, { contentBase64: out.contentBase64, contentType });
+        const stored = await mediaStorage.put(tenantId, { contentBase64: out.contentBase64, contentType, owner: { orgId } }); // ADR 1211 D4 — the library row's org
         return createAsset({
           tenantId, orgId,
           name: `${source.name.replace(/\.[a-z0-9]{1,8}$/i, '')}${derived.nameSuffix}.png`,

@@ -44,6 +44,7 @@ import { executeRun } from '../executor/executor.js';
 import { getEventLog } from '../executor/eventLog.js';
 import { createLogger } from '../observability/logger.js';
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { openWebhookSecret, sealWebhookSecret } from './webhookSecretCodec.js';
 import { resolveLaunchWorkflow } from './resolveLaunchDefinition.js';
 import { WorkflowFeatureRefusedError } from './workflowFeatureGate.js';
@@ -715,6 +716,9 @@ interface IngestSecretRow {
 }
 
 const ingestSecretCol = new DurableCollection<IngestSecretRow>('triggerbridge:ingest-secret', (r) => r.subscriptionId);
+declareCollection('triggerbridge:ingest-secret', { // ADR 1169 P2
+  owner: 'host', description: 'The sealed webhook signing secret of one trigger subscription and the signing scheme it uses', tenantKey: 'field', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept until the subscription is deleted through the trigger route' }, references: [{ field: 'subscriptionId', target: 'triggerbridge:sub', onDelete: 'cascade' }],
+});
 
 export async function storeIngestSecret(subscriptionId: string, secret: string, opts: { tenantId: string; scheme?: IngestSigningScheme }): Promise<void> {
   await ingestSecretCol.put({

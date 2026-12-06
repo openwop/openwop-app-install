@@ -5,6 +5,7 @@ import { registerSurfaceAdapter, resolveBackendId } from '../surfaceBackends.js'
 import { registerTenantPurgeHook } from '../hostExtPersistence.js';
 import { poolMaxFromEnv } from '../vector/pgVectorVector.js';
 import { createPgSqlRuntime } from './pgSqlRuntime.js';
+import { beginTenantTx } from '../../storage/tenantTxContext.js';
 
 const PARAM_REJECT_RE = /\$\{|\b(?:OR|AND)\b\s+(?:'[^']*'|"[^"]*")\s*=\s*(?:'[^']*'|"[^"]*")/i;
 export function requireParametric(sql: string): void {
@@ -67,7 +68,8 @@ export function createPgSql(scope: BundleScope, deps: PgSqlDeps): SqlSurface {
       const stmts = (statements as Array<{ sql: string; params?: unknown[] }>) ?? [];
       for (const s of stmts) requireParametric(s.sql);
       return withScopedClient(async (c) => {
-        await c.query('BEGIN');
+        // ADR 1189 TXC-N6 — the pack's transaction carries its own tenant.
+        await beginTenantTx(c, 'pgSqlTransaction', { tenantId: scope.tenantId }, { foreignDb: true });
         try {
           for (const s of stmts) await c.query(s.sql, s.params ?? []);
           await c.query('COMMIT');

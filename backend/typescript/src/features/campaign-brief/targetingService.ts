@@ -12,7 +12,9 @@
  */
 
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { cleanString } from '../../host/boundedStrings.js';
+import { tombstoneSubjectFields } from '../../host/subjectFieldTombstone.js';
 
 export const TARGETING_PLATFORMS = ['meta', 'google', 'linkedin', 'tiktok'] as const;
 export type TargetingPlatform = (typeof TARGETING_PLATFORMS)[number];
@@ -34,7 +36,18 @@ export interface TargetingPack {
   updatedAt: string;
 }
 
+// The constructor below spells its key inline: the teardown-reachability gate reads
+// the constructor's key text for `.tenantId`. Keep the two formulas the same.
+const packKey = (p: TargetingPack): string => `${p.tenantId}::${p.briefId}::${p.platform}`;
 const packs = new DurableCollection<TargetingPack>('campaign-brief:targeting-pack', (p) => `${p.tenantId}::${p.briefId}::${p.platform}`);
+declareCollection('campaign-brief:targeting-pack', { // ADR 1169 P2
+  owner: 'campaign-brief', description: 'A per platform targeting pack for a brief: audiences, interests, keywords, rationale, evidence refs and the creating user', tenantKey: 'id-prefix', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the pack or its brief' }, references: [{ field: 'briefId', target: 'campaign-brief:brief', onDelete: 'cascade' }],
+});
+
+/** Census wave F — subject erasure keeps the pack and tombstones its author. */
+export async function tombstoneTargetingActors(tenantId: string, forms: ReadonlySet<string>): Promise<number> {
+  return tombstoneSubjectFields(packs, packKey, tenantId, forms, ['createdBy'], { list: 'key-prefix' });
+}
 
 const ITEM_MAX = 200;
 const LIST_MAX = 40;
@@ -147,4 +160,9 @@ export async function __resetTargetingStore(): Promise<void> {
 
 export function isTargetingPlatform(raw: unknown): raw is TargetingPlatform {
   return typeof raw === 'string' && (TARGETING_PLATFORMS as readonly string[]).includes(raw);
+}
+
+/** ADR 1170 P2 — the rows `eraseCampaignBriefSubject` re-attributes, for the access export. */
+export async function listPacksAuthoredBy(tenantId: string, forms: ReadonlySet<string>): Promise<unknown[]> {
+  return (await packs.listByPrefix(`${tenantId}::`)).filter((r) => forms.has(r.createdBy));
 }

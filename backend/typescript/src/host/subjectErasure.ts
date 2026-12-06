@@ -244,6 +244,13 @@ async function resolveSubjectKeys(tenantId: string, subjectKey: string): Promise
   return { keys, resolverFailures: failedResolvers.size };
 }
 
+/** ADR 1170 — the same two-hop key expansion, for the subject ACCESS export, so
+ *  an export reaches exactly the keys an erasure would. Read-only: resolvers
+ *  only read link stores. */
+export function resolveLinkedSubjectKeys(tenantId: string, subjectKey: string): Promise<{ keys: Set<string>; resolverFailures: number }> {
+  return resolveSubjectKeys(tenantId, subjectKey);
+}
+
 /** Fan out a data-subject erasure to every registered feature (best-effort — one feature's
  *  failure must not block the others). The subject is first expanded to the full set of its
  *  linked identity keys (ADR 0381) UPFRONT, then each eraser is invoked once per key so a

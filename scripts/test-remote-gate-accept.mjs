@@ -30,7 +30,7 @@ function fixture(t) {
     policySha256: trust.policySha256 };
   const gateLog = Buffer.from('synthetic gate artifact; this is not a real remote run\n');
   const browserLedger = Buffer.from(`2026-10-28T00:30:00Z\t${request.commit.slice(0, 9)}\tran:pass;serial=FAIL\n`);
-  const evidence = { tool: 'hyvemind', version: '0.2.0', head: request.commit, treeBefore: request.tree,
+  const evidence = { tool: 'hyvemind', version: '0.5.0', head: request.commit, treeBefore: request.tree,
     treeAfter: request.tree, partial: false, verdict: 'green', startedAt: '2026-10-28T00:05:00Z',
     finishedAt: '2026-10-28T00:35:00Z', gates: [{ name: 'ci', run: 'npm run ci',
       exitCode: 0, durationMs: 1800000, pass: true }] };

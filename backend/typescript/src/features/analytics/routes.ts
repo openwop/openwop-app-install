@@ -10,7 +10,7 @@
 import type { Request } from 'express';
 import { OpenwopError } from '../../types.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
-import { authorizeOrgScope } from '../featureRoute.js';
+import { authorizeOrgScope, requireTenantScope } from '../featureRoute.js';
 import { checkEntitlement } from '../../host/entitlementSeam.js';
 import { resolveOne, resolveToggle } from '../../host/featureToggles/service.js';
 import { getOrg } from '../../host/accessControlService.js';
@@ -43,6 +43,7 @@ import { parseHeatBatch, normalizePageKey, heatmapsEnabled } from './heatIngest.
 import { isAutomatedTraffic } from './botTraffic.js';
 import { offeredVisitorChoices } from '../consent/consentService.js';
 import { resolveExperimentStamp } from './experimentStampResolver.js';
+import { analyticsQuery, AnalyticsBudgetError, AnalyticsBusyError, AnalyticsDeadlineError, AnalyticsEngineUnavailableError, AnalyticsRangeError } from '../../host/analytics/analyticsQuery.js';
 
 const FEATURE = { toggleId: 'analytics', label: 'Analytics' };
 /** Most paywall events one beacon may carry (a page shows a handful of locks). */
@@ -424,6 +425,48 @@ export function registerAnalyticsRoutes(deps: RouteDeps): void {
       res.json({ events: rows.map(toEventView) });
     }
     catch (err) { next(err); }
+  });
+
+  // ── ADR 1192 (ANA-4) — event counts from the exported Parquet files, read by
+  // the embedded engine in this process. Non-normative host extension: no wire
+  // change.
+  //
+  // AUTHORITY (review M1). The outbox rows carry no org: run events take their
+  // tenant from the run row, and a run is not org-keyed. So the counts are
+  // TENANT-WIDE, and an org-scoped `workspace:read` would let a member of one
+  // org read the activity of every org in the tenant. The route therefore
+  // takes the org's usual gate (toggle + entitlement + `workspace:read`) AND
+  // tenant-wide admin authority, `requireTenantScope('host:org:manage')`, the
+  // scope the CDP event-schema route uses for the same tenant-wide reason.
+  //
+  // BOUNDED (review H1): 429 over the tenant's rate, 503 + Retry-After over
+  // the process's concurrency or past the deadline, 422 over the byte budget,
+  // 400 for a bad or too-wide range, 503 when the engine is not installed.
+  app.get(`${ORG}/warehouse/event-counts`, async (req, res, next) => {
+    try {
+      const { tenantId } = await authz(req, 'workspace:read');
+      await requireTenantScope(req, 'host:org:manage');
+      const from = typeof req.query.from === 'string' ? req.query.from : '';
+      const to = typeof req.query.to === 'string' ? req.query.to : '';
+      try {
+        const result = await analyticsQuery.eventCountsByTypeAndDay({ tenantId, from, to });
+        res.setHeader('Cache-Control', 'private, no-store');
+        res.json({ from: result.from, to: result.to, files: result.files, rows: result.rows });
+      } catch (err) {
+        if (err instanceof AnalyticsRangeError) throw new OpenwopError('invalid_request', err.message, 400, {});
+        if (err instanceof AnalyticsBudgetError) throw new OpenwopError('invalid_request', err.message, 422, { reason: 'analytics_range_too_large', bytes: err.bytes, maxBytes: err.maxBytes });
+        if (err instanceof AnalyticsBusyError) {
+          if (err.kind === 'rate') {
+            res.setHeader('Retry-After', String(err.retryAfterSeconds));
+            throw new OpenwopError('rate_limited', err.message, 429, { reason: 'analytics_query_rate', retryAfterSeconds: err.retryAfterSeconds });
+          }
+          throw new OpenwopError('service_unavailable', err.message, 503, { reason: 'analytics_query_busy', retryAfterSeconds: err.retryAfterSeconds });
+        }
+        if (err instanceof AnalyticsDeadlineError) throw new OpenwopError('service_unavailable', 'The analytics query ran out of time; narrow the range or retry.', 503, { reason: 'analytics_query_timeout', retryAfterSeconds: 10 });
+        if (err instanceof AnalyticsEngineUnavailableError) throw new OpenwopError('service_unavailable', 'The analytics engine is not installed on this server.', 503, { reason: 'analytics_engine_unavailable' });
+        throw err;
+      }
+    } catch (err) { next(err); }
   });
 
   // ── ADR 0512 — workspace navigation telemetry (counts-only, tenant-scoped) ──

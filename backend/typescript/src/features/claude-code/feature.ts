@@ -19,7 +19,8 @@ import type { BackendFeature } from '../types.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
 import { registerClaudeCodeApprovalPolicy } from './approvalPolicy.js';
 import { CLAUDE_CODE_TOGGLE } from './constants.js';
-import { eraseClaudeCodeSubjectKey } from './pairingService.js';
+import { registerSubjectExporter } from '../../host/subjectExport.js';
+import { eraseClaudeCodeSubjectKey, exportClaudeCodeSubjectKey } from './pairingService.js';
 import { registerClaudeCodeRoutes } from './routes.js';
 import { registerClaudeCodeSockets } from './terminalSockets.js';
 import { registerClaudeCodeMcpNodes } from './mcpTools.js';
@@ -33,6 +34,7 @@ export const claudeCodeFeature: BackendFeature = {
     if (!erasureWired) {
       erasureWired = true;
       registerSubjectEraser(eraseClaudeCodeSubjectKey);
+      registerSubjectExporter(exportClaudeCodeSubjectKey, { mirrors: ['eraseClaudeCodeSubjectKey'] }); // ADR 1170 P2
       registerClaudeCodeApprovalPolicy(); // ADR 0785 P4
     }
     registerClaudeCodeRoutes(deps);

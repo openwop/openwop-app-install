@@ -16,6 +16,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { optionalCleanString } from '../../host/boundedStrings.js';
 import { bucketOf } from '../../host/variantAssignment.js';
@@ -25,6 +26,10 @@ import { listProductsPage, getProducts, getProduct, listOrders, isPubliclyListed
 import { resolveSegmentMembers } from '../crm/segmentsService.js';
 import { createLogger } from '../../observability/logger.js';
 import { tenantFeatureCheck } from '../../host/tenantFeatureGate.js';
+import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
+import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
+import { reattributeSubjectActors, exportRowsNamingSubject } from '../../host/subjectActorReattribution.js';
 
 const log = createLogger('recommendations');
 
@@ -60,6 +65,14 @@ export interface RecoAffinity {
 
 const placements = new DurableCollection<RecoPlacement>('reco:placement', (p) => p.placementId, undefined, (p) => p.tenantId);
 const affinity = new DurableCollection<RecoAffinity>('reco:affinity', (a) => a.key, undefined, (a) => a.tenantId);
+declareCollection('reco:placement', { // ADR 1169 P2
+  owner: 'recommendations', description: 'A recommendation placement of an org: storefront slot, recommendation source, CRM segment target, holdout percentage, active flag and the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the merchant deletes it' },
+  references: [{ field: 'segmentId', target: 'crm:segment', onDelete: 'keep' }],
+});
+declareCollection('reco:affinity', { // ADR 1169 P2
+  owner: 'recommendations', description: 'The derived co-purchase and trending row of one product, mined from settled orders', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'a derived cache: each rebuild rewrites it and removes rows for products no longer in settled orders; an org with no active placement is never rebuilt' },
+  references: [{ field: 'productId', target: 'commerce:product', onDelete: 'keep' }, { field: 'related.relatedId', target: 'commerce:product', onDelete: 'keep' }],
+});
 
 const affKey = (tenantId: string, orgId: string, productId: string): string => `${tenantId}::${orgId}::${productId}`;
 
@@ -472,3 +485,27 @@ async function anchorFacetPool(tenantId: string, orgId: string, anchor: Product 
   }
   return [...out.values()];
 }
+
+// ── CAT-11 (ADR 1169/1170) — subject erasure and access export ──────────────
+// A placement is the org's storefront configuration: erasure RE-ATTRIBUTES
+// `createdBy` to `ERASED_USER_REF` and keeps it. The literal `agent` creator
+// (`surface.ts`) is not a person and never matches a key form.
+const PLACEMENT_ACTOR_FIELDS = ['createdBy'] as const;
+
+export async function eraseRecommendationsSubject(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
+  if (!tenantId || !subjectKey) return { rowsTouched: 0 };
+  const rows = (await placements.listForTenantIndexed(tenantId)).filter((p) => p.tenantId === tenantId);
+  return { rowsTouched: await reattributeSubjectActors(placements, (p) => p.placementId, rows, PLACEMENT_ACTOR_FIELDS, subjectKeyForms(subjectKey).forms, 'reco:placement') };
+}
+registerSubjectEraser(eraseRecommendationsSubject);
+
+/** ADR 1170 — the mirror of `eraseRecommendationsSubject`: the placements the
+ *  person created (id, org, slot, when). Read only. */
+export async function exportRecommendationsSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const rows = (await placements.listForTenantIndexed(tenantId)).filter((p) => p.tenantId === tenantId);
+  const out = exportRowsNamingSubject(rows, PLACEMENT_ACTOR_FIELDS, subjectKeyForms(subjectKey).forms,
+    (p) => ({ placementId: p.placementId, orgId: p.orgId, slot: p.slot, createdBy: p.createdBy, createdAt: p.createdAt, updatedAt: p.updatedAt }));
+  return out.length ? { recoPlacements: out } : {};
+}
+registerSubjectExporter(exportRecommendationsSubject, { mirrors: ['eraseRecommendationsSubject'] });

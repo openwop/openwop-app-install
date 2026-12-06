@@ -14,11 +14,17 @@
 import type { BackendFeature } from '../types.js';
 import { registerPublishingRoutes } from './routes.js';
 import { registerSeoAssetGrantProvider } from './assetGrantProvider.js';
+import { onCmsPageLifecycle } from '../../host/cmsPageLifecycle.js';
+import { deleteSeoForPage } from './publishingService.js';
 
 export const publishingFeature: BackendFeature = {
   id: 'publishing',
   registerRoutes: (deps) => {
     registerPublishingRoutes(deps);
     registerSeoAssetGrantProvider(); // ADR 1122 P1 — a published page's SEO image is public
+    // RI-13 — a deleted page's SEO row goes with it (cms stays ignorant of publishing).
+    onCmsPageLifecycle('publishing.seoCascade', async (e) => {
+      if (e.event === 'deleted') await deleteSeoForPage(e.tenantId, e.orgId, e.pageId);
+    });
   },
 };

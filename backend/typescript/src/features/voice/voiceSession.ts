@@ -7,11 +7,13 @@
  * on the hot turn loop (finding #2). GC-able + exempt from replay.
  */
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { getAgentProfile } from '../../host/agentProfileService.js';
 import { resolveAgentIdentity } from '../../host/agentIdentity.js';
 import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subjectErasure.js';
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 
 export interface VoiceSession {
   sessionId: string;
@@ -42,6 +44,10 @@ const sessions = new DurableCollection<VoiceSession>(
   undefined,
   (s) => s.tenantId,
 );
+declareCollection('voice:session', { // ADR 1169 P2
+  owner: 'voice', description: 'A live walkie voice session bound to a conversation: agent, opener subject, current stream handle, status and turn count', tenantKey: 'indexed', pii: ['subject'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no age-out: a call that is never closed keeps its row until the opener is erased or the tenant is torn down' },
+  references: [{ field: 'agentId', target: 'roster', onDelete: 'keep' }, { field: 'conversationId', target: 'chat:conversation', onDelete: 'keep' }],
+});
 
 const keyOf = (tenantId: string, sessionId: string): string => `${tenantId}:${sessionId}`;
 
@@ -151,5 +157,27 @@ export async function eraseSubjectVoiceSessions(tenantId: string, subjectKey: st
 /** Idempotent (the seam dedupes by reference). Called from `feature.ts`. */
 export function registerVoiceSessionErasure(): void {
   registerSubjectEraser(eraseSubjectVoiceSessions);
+  registerSubjectExporter(exportSubjectVoiceSessions, { mirrors: ['eraseSubjectVoiceSessions'] });
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectVoiceSessions`, matched
+ * the SAME way (`subjectKeyForms` against `subject`, this tenant's index).
+ *  - `voiceSessions`: each session the person opened: id, conversation, agent,
+ *    status, turn count and times.
+ * Left out: `streamRef`, the live-utterance handle (a capability to the audio
+ * stream, not data about the person). Read only.
+ */
+export async function exportSubjectVoiceSessions(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const forms = subjectKeyForms(subjectKey).forms;
+  const out = (await sessions.listForTenantIndexed(tenantId))
+    .filter((s) => s.tenantId === tenantId && s.subject !== undefined && forms.has(s.subject))
+    .map((s) => ({
+      sessionId: s.sessionId, subject: s.subject,
+      ...(s.conversationId ? { conversationId: s.conversationId } : {}), ...(s.agentId ? { agentId: s.agentId } : {}),
+      transport: s.transport, status: s.status, turns: s.turns, createdAt: s.createdAt, updatedAt: s.updatedAt,
+    }));
+  return out.length ? { voiceSessions: out } : {};
 }
 

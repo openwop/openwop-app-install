@@ -12,6 +12,7 @@
  * host/i18n pattern).
  */
 import { DurableCollection, hostExtStorage } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { LOCALE_RE, hostDefaultLocale } from './i18n/index.js';
 import { OpenwopError } from '../types.js';
 import { createLogger } from '../observability/logger.js';
@@ -36,6 +37,9 @@ const langSettings = new DurableCollection<ContentLanguageSettings>(
   'cms:langsettings',
   (s) => `${s.tenantId}:${s.orgId}`,
 );
+declareCollection('cms:langsettings', { // ADR 1169 P2
+  owner: 'host', description: 'The content-locale settings of an org: base locale, supported locales, auto-translate flag and the last editor', tenantKey: 'id-prefix', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per org, overwritten in place; erasure replaces the editor id' },
+});
 
 /** The org's content-locale settings, or a host-default skeleton (NOT persisted
  *  on read — an org that never configured localization has empty

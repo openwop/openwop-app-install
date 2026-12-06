@@ -32,7 +32,7 @@ import {
   listClients, updateClient, listAssets, listRequests, submitRequest, answerQuestions, reviseRequest,
   listChangeSets, getChangeSetDiff, requestApproval, listJobs, approveChangeSet, rejectChangeSet,
   CampaignOpsError, setUpHouseClient, orderClients,
-  type ClientAccount, type CampaignAsset, type ChangeRequest, type ChangeSet, type DiffEntry, type Job, type JobStep, type ExternalAgentsAccess,
+  type ApprovalPolicyMode, type ClientAccount, type CampaignAsset, type ChangeRequest, type ChangeSet, type DiffEntry, type Job, type JobStep, type ExternalAgentsAccess,
 } from './campaignOpsClient.js';
 import { useClientRegistration } from './useClientRegistration.js';
 import { ClientRegistrationDialog } from './ClientRegistrationDialog.js';
@@ -352,7 +352,7 @@ function OperationsInbox(): JSX.Element {
                 <Composer key={orgId} orgId={orgId} assets={data.assets} assetsFailed={data.assetsFailed} onStatus={clientStatus} onDone={refresh} />
                 {data.failed ? <Notice variant="warning" announce={t('listsFailed')}>{t('listsFailed')}</Notice> : null}
                 {!data.loaded && !data.failed ? <StateCard loading title={t('loading')} /> : null}
-                {data.loaded ? <Columns orgId={orgId} clientApproves={client?.approvalPolicy === 'client'} data={data} onStatus={clientStatus} onDone={refresh} /> : null}
+                {data.loaded ? <Columns orgId={orgId} policy={client?.approvalPolicy ?? 'agency'} data={data} onStatus={clientStatus} onDone={refresh} /> : null}
               </div>
             ) : (
               <Suspense fallback={<StateCard loading title={t('loading')} />}>
@@ -577,7 +577,7 @@ function Composer({ orgId, assets, assetsFailed, onStatus, onDone }: {
   );
 }
 
-function Columns({ orgId, clientApproves, data, onStatus, onDone }: { orgId: string; clientApproves: boolean; data: OrgData; onStatus: (s: string) => void; onDone: () => void }): JSX.Element {
+function Columns({ orgId, policy, data, onStatus, onDone }: { orgId: string; policy: ApprovalPolicyMode; data: OrgData; onStatus: (s: string) => void; onDone: () => void }): JSX.Element {
   const { t } = useTranslation('campaign-ops');
   // One row per request version; keep only the newest row per request.
   const latest = useMemo(() => {
@@ -607,13 +607,13 @@ function Columns({ orgId, clientApproves, data, onStatus, onDone }: { orgId: str
       <div className="u-grid-3 u-gap-4 u-items-start">
         <Column id="review" title={t('colReview')} count={review.length} empty={t('colReviewEmpty')}>
           {review.map((cs) => (
-            <li key={cs.changeSetId}><ChangeSetCard orgId={orgId} clientApproves={clientApproves} cs={cs} requestText={requestText.get(cs.requestId)} onStatus={onStatus} onDone={onDone} /></li>
+            <li key={cs.changeSetId}><ChangeSetCard orgId={orgId} policy={policy} cs={cs} requestText={requestText.get(cs.requestId)} onStatus={onStatus} onDone={onDone} /></li>
           ))}
         </Column>
         <Column id="progress" title={t('colProgress')} count={progressCount} empty={t('colProgressEmpty')}>
           {working.map((r) => <li key={r.requestId}><RequestCard orgId={orgId} req={r} onStatus={onStatus} onDone={onDone} /></li>)}
           {proposed.map((cs) => (
-            <li key={cs.changeSetId}><ChangeSetCard orgId={orgId} clientApproves={clientApproves} cs={cs} requestText={requestText.get(cs.requestId)} onStatus={onStatus} onDone={onDone} /></li>
+            <li key={cs.changeSetId}><ChangeSetCard orgId={orgId} policy={policy} cs={cs} requestText={requestText.get(cs.requestId)} onStatus={onStatus} onDone={onDone} /></li>
           ))}
           {runningJobs.map((j) => <li key={j.jobId}><JobCard job={j} /></li>)}
         </Column>
@@ -744,9 +744,13 @@ function RequestCard({ orgId, req, onStatus, onDone }: { orgId: string; req: Cha
   );
 }
 
-function ChangeSetCard({ orgId, clientApproves, cs, requestText, onStatus, onDone }: {
-  orgId: string; clientApproves: boolean; cs: ChangeSet; requestText: string | undefined; onStatus: (s: string) => void; onDone: () => void;
+function ChangeSetCard({ orgId, policy, cs, requestText, onStatus, onDone }: {
+  orgId: string; policy: ApprovalPolicyMode; cs: ChangeSet; requestText: string | undefined; onStatus: (s: string) => void; onDone: () => void;
 }): JSX.Element {
+  // ADR 0924 D4 / P2b — who acts on an in-review change: the agency approves
+  // (`agency`), sends the client the link (`client`), or both (`client_and_agency`).
+  const agencyApproves = policy !== 'client';
+  const clientApproves = policy !== 'agency';
   const { t } = useTranslation('campaign-ops');
   const [diff, setDiff] = useState<DiffEntry[] | null>(null);
   const [diffFailed, setDiffFailed] = useState(false);
@@ -773,14 +777,14 @@ function ChangeSetCard({ orgId, clientApproves, cs, requestText, onStatus, onDon
     return out.approvalId;
   };
 
-  const act = async (kind: 'review' | 'approve' | 'reject', fn: () => Promise<unknown>, done: string): Promise<void> => {
+  const act = async (kind: 'review' | 'approve' | 'reject', fn: () => Promise<unknown>, done: string | ((out: unknown) => string)): Promise<void> => {
     setBusy(kind); setError(null); onStatus(t('sending'));
-    try { await fn(); onStatus(done); setRejecting(false); }
+    try { const out = await fn(); onStatus(typeof done === 'function' ? done(out) : done); setRejecting(false); }
     catch (e) { setError(errorText(e, t)); onStatus(''); }
     finally { setBusy(null); onDone(); }
   };
 
-  const label = t(`changeSet_${cs.status}`, { defaultValue: cs.status });
+  const label = cs.rejectedAs === 'changes_requested' ? t('changeSet_changes_requested') : t(`changeSet_${cs.status}`, { defaultValue: cs.status });
   return (
     <article className="surface-card u-grid u-gap-2" aria-label={label}>
       <span className={`chip ${cs.status === 'in_review' ? 'chip--accent' : 'chip--muted'} u-self-start`}>{label}</span>
@@ -799,13 +803,15 @@ function ChangeSetCard({ orgId, clientApproves, cs, requestText, onStatus, onDon
         ) : null}
         {cs.status === 'in_review' ? (
           <>
-            {/* ADR 0924 D4 — under client approval the agency sends the link; it cannot approve. */}
-            {clientApproves ? <SendToClient orgId={orgId} changeSetId={cs.changeSetId} disabled={busy !== null || diff === null} /> : (
+            {/* ADR 0924 D4 — under client approval the agency sends the link and cannot
+                approve; under both-party approval it does both (P2b). */}
+            {agencyApproves ? (
               <Button size="sm" variant="primary" loading={busy === 'approve'} disabled={busy !== null || diff === null}
-                onClick={() => void act('approve', async () => approveChangeSet(await ensureApproval(), cs.hash), t('approved'))}>
+                onClick={() => void act('approve', async () => approveChangeSet(await ensureApproval(), cs.hash), (out) => (out === 'pending' ? t('approvedWaitingClient') : t('approved')))}>
                 {t('approve')}
               </Button>
-            )}
+            ) : null}
+            {clientApproves ? <SendToClient orgId={orgId} changeSetId={cs.changeSetId} disabled={busy !== null || diff === null} /> : null}
             <Button size="sm" variant="danger" disabled={busy !== null} onClick={() => { setError(null); setRejecting(true); }}>
               {t('reject')}
             </Button>

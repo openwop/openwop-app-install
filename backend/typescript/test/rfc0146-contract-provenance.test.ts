@@ -36,11 +36,23 @@
 import http from 'node:http';
 import { readFileSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
-import Ajv2020 from 'ajv/dist/2020.js';
+import { createRequire } from 'node:module';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
 import { corpusSchema } from './support/corpusSchema.js';
 import { corpusStampPath, contractProvenance, readContractProvenanceFrom, __resetContractProvenance } from '../src/host/contractProvenance.js';
+
+/** Every `{key, anchor}` family entry in the v2 declaration, wherever it nests. */
+function findFamilies(node: unknown): Array<{ key: string; anchor?: string }> {
+  if (Array.isArray(node)) return node.flatMap(findFamilies);
+  if (node === null || typeof node !== 'object') return [];
+  const out: Array<{ key: string; anchor?: string }> = [];
+  for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+    if (k === 'families' && Array.isArray(v)) out.push(...(v as Array<{ key: string; anchor?: string }>).filter((f) => f && typeof f.key === 'string'));
+    else out.push(...findFamilies(v));
+  }
+  return out;
+}
 
 let BASE = '';
 let server: http.Server;
@@ -68,7 +80,7 @@ beforeAll(async () => {
 afterAll(async () => { await new Promise<void>((r) => server?.close(() => r())); });
 
 describe('RFC 0146 — contractProvenance', () => {
-  it('leg 1: the derivation validates against the declaration; the closed v2 root does not carry it', async () => {
+  it('leg 1: the derivation is an object; the closed v2 root does not carry it, and v2 deleted the family', async () => {
     __resetContractProvenance();
     const provenance = contractProvenance();
     expect(provenance).toBeTypeOf('object');
@@ -78,19 +90,19 @@ describe('RFC 0146 — contractProvenance', () => {
     expect(doc.contractProvenance).toBeUndefined();
     expect(doc['host.contractProvenance']).toBeUndefined();
 
-    // Compile the FAMILY's sub-schema, not the whole document: capabilities.schema.json
-    // $refs siblings (prompt-kind.schema.json et al) that ajv would have to resolve, and
-    // this leg is about contractProvenance's declared shape, not the rest of the document.
-    // Same approach as artifact-types-advert-conformance.test.ts.
+    // RFC 0266 §D — this leg ALSO compiled the flat v1 `capabilities.schema.json`
+    // §contractProvenance and validated the derivation against it. That
+    // declaration has no v2 counterpart to port to: v2 DELETED the family
+    // (RFC 0169 §A.5, "unfalsifiable self-declaration"), and spec-artifacts
+    // 2.50.0 ships no v1 schema. What v2 does say is pinned instead: the v2
+    // capabilities schema does not declare it, and the v2 declaration records
+    // it as deleted — so the absence above is the corpus's ruling, not an
+    // omission this host could be asked to fill.
     const caps = corpusSchema('capabilities.schema.json');
-    const declared = (caps.properties ?? {})['contractProvenance'] as Record<string, unknown> | undefined;
-    expect(declared, 'the installed corpus declares contractProvenance (i.e. the bump landed)').toBeTruthy();
-
-    const ajv = new Ajv2020({ strict: false, allErrors: true });
-    const validate = ajv.compile(declared!);
-    if (!validate(provenance)) {
-      throw new Error(`contractProvenance failed its declaration: ${ajv.errorsText(validate.errors)}`);
-    }
+    expect(Object.keys(caps.properties ?? {}), 'the v2 capabilities schema declares no contractProvenance').not.toContain('contractProvenance');
+    const declaration: unknown = createRequire(`${process.cwd()}/`)('@openwop/spec-artifacts/spec/v2/declaration.json');
+    const families = findFamilies(declaration);
+    expect(families.find((f) => f.key === 'contractProvenance')?.anchor, 'spec/v2/declaration.json records contractProvenance as deleted').toBe('deleted');
   });
 
   it('leg 2 (NON-VACUITY): the field is actually present, so the conformance leg is applicable', async () => {

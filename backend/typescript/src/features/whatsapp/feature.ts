@@ -21,13 +21,14 @@
  */
 import type { BackendFeature } from '../types.js';
 import { buildWhatsAppSurface, WHATSAPP_SURFACE_POLICY } from './surface.js';
-import { bindWhatsAppStorage, recordInboundMessage, extractWaInbound, eraseWhatsAppSubject, cleanupWhatsAppConnection, claimInboundMessage, extractWaStatuses, recordDeliveryStatus } from './whatsappService.js';
+import { bindWhatsAppStorage, recordInboundMessage, extractWaInbound, eraseWhatsAppSubject, exportWhatsAppSubject, cleanupWhatsAppConnection, claimInboundMessage, extractWaStatuses, recordDeliveryStatus } from './whatsappService.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { registerSubjectExporter } from '../../host/subjectExport.js';
 import { onConnectionRevoked } from '../../host/connectionLifecycle.js';
 import { registerInboundObserver, registerInboundGate, registerInboundStatusObserver } from '../connections/inboundWebhooks.js';
 import { getConnection } from '../connections/connectionsService.js';
 import { createLogger } from '../../observability/logger.js';
-import { applyInboundKeyword, whatsappDispatchAllowed } from './compliance.js';
+import { applyInboundKeyword, whatsappDispatchAllowed, eraseWhatsAppAttestationSubject, exportWhatsAppAttestationSubject } from './compliance.js';
 import { registerWhatsAppRoutes } from './routes.js';
 import { sendWhatsApp } from './whatsappService.js';
 import { registerReplyTransport, type ChannelReply, type ReplyTransportResult } from '../connections/messagingOutbound.js';
@@ -91,6 +92,10 @@ export const whatsappFeature: BackendFeature = {
     // GRADE-DATA 2026-07-17 — a WhatsApp subjectKey is an E.164 phone number:
     // GDPR erasure must purge the conversation/dispatch rows carrying it.
     registerSubjectEraser(eraseWhatsAppSubject);
+    registerSubjectExporter(exportWhatsAppSubject, { mirrors: ['eraseWhatsAppSubject'] });
+    // Census wave E — a member subject: the admin who signed the no-training attestation.
+    registerSubjectEraser(eraseWhatsAppAttestationSubject);
+    registerSubjectExporter(exportWhatsAppAttestationSubject, { mirrors: ['eraseWhatsAppAttestationSubject'] });
     // GRADE-DATA 2026-07-17 — a revoked connection drops its number binding +
     // conversation windows (a stale pairing misreported "bound" to health).
     onConnectionRevoked('whatsapp', async ({ tenantId, connectionId }) => {

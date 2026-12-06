@@ -16,7 +16,7 @@ cp .env.example .env
 # Generate the secrets (POSTGRES_PASSWORD is hex — it goes into the DSN, so it
 # must be URL-safe; session/BYOK keys may be base64):
 echo "OPENWOP_SESSION_SECRET=$(openssl rand -base64 32)" >> .env
-echo "OPENWOP_BYOK_ENCRYPTION_KEY=$(openssl rand -base64 32)" >> .env
+echo "OPENWOP_BYOK_ENCRYPTION_KEY=$(openssl rand -hex 32)" >> .env
 echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)" >> .env
 
 docker compose up --build
@@ -73,3 +73,27 @@ OPENWOP_SURFACE_BLOB=s3 docker compose --profile blob up --build
   durable adapter to use one: add `OPENWOP_SURFACE_OBSERVABILITY=memory` (no
   durable adapter exists) and either `--profile blob` with `OPENWOP_SURFACE_BLOB=s3`
   or `OPENWOP_SURFACE_BLOB=memory` + `OPENWOP_ALLOW_INMEMORY_SURFACES=blob`.
+
+## Backup and restore
+
+**Compose is for evaluation and small teams** (ADR 1201 D9). It does not offer
+the production recovery tier: that needs point-in-time recovery, which on
+Compose would mean running WAL archiving (WAL-G or pgBackRest) to off-host
+storage yourself. For production, point `OPENWOP_STORAGE_DSN` at a managed
+Postgres with HA and point-in-time recovery, and declare
+`OPENWOP_RECOVERY_TIER=production` for that database.
+
+The default stack takes **no backups**, so it runs at the `evaluation` tier,
+which promises no recovery. Add the backup sidecar to reach `small-team`:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.backup.yml up -d
+```
+
+The override also sets `OPENWOP_RECOVERY_TIER=small-team` on the backend. It
+writes a `pg_dump` every 6 hours into the `pgbackups` volume and keeps 7 days.
+That volume is on the same host as the database, so set
+`OPENWOP_BACKUP_COPY_CMD` to copy each dump somewhere else. This is not
+point-in-time recovery: you can lose up to one interval. Rehearse a restore with
+`scripts/restore-drill.sh --tier small-team --newest-backup --dump <newest dump>`;
+see [`../RESTORE.md`](../RESTORE.md).

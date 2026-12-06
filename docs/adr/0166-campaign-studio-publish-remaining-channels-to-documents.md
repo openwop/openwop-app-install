@@ -115,3 +115,22 @@ Single phase (contained). `/architect` before · `/code-review` after. `/ux-revi
 | Phase | Status | Evidence |
 |---|---|---|
 | 1 | ✅ Done | `documentsService.createDocument` gained an optional deterministic `documentId` short-circuit (above the cap check). `documents/surface.ts` gained `createDraftDocument` (content guard → deterministic `createDocument` → idempotency-keyed `addVersion`, all owned; the `/architect` fix #3) + forwards `documentId` on the existing `createDocument` (fix #1). `feature.campaign-channels.nodes` gained `publish-ad-variants` / `publish-creative-briefs` / `publish-social-posts` `role:"action"` nodes (draft→Markdown mappers, reusing `pickDraft`/`resolveOrgId`, fail-closed on a zero-item draft, deterministic `runId:nodeId` idem keys). Strategist tool-allowlist + prompt updated. **`campaign-channels-publish-docs.test.ts` 7/7** (mappers; fail-closed; empty-draft; real-surface delegation; DRAFT status; replay idempotency — one container, one version; tenant isolation; empty-content guard → no orphan). tsc clean; full backend suite green except the 2 env-only WASI reds. `/architect` (GO-with-fixes — all 4 applied) · `/code-review`. |
+
+### Proposed correction — 2026-11-22: distinguish retry, replay and branch
+
+The historical `doc:<runId:nodeId>` and `idempotencyKey` explanation above is
+retained, but its universal "on fork" convergence claim is not an Accepted
+replay contract. Those keys converge within the same run. Accepted RFC 0140 /
+ADR 0341 serve recorded outcomes for classified side-effecting replay nodes;
+a missing source terminal is a typed refusal, never permission to write anew.
+A branch tail is an independent live execution, while an inherited completed
+prefix does not execute that node again. A common node+brief editable-entity key
+cannot be inferred from that contract, particularly when branch intent changes.
+
+The present bounded landing-page proposal (ADR 0162 correction) does not repair
+or qualify every document writer. The sibling direct-call `it.fails` in
+`campaign-channels-publish-docs.test.ts` remains frozen pending its own genuine
+mode-specific document/loader/fork witness and classification/backstop review.
+Two direct calls are neither a replay execution nor evidence of a served defect.
+No external ad/social dispatch, new identity recipe, historical-status promotion
+or runtime qualification is authorized by this source correction.

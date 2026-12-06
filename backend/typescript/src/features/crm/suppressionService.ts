@@ -13,6 +13,7 @@
  * the datum; reason + timestamps only, never message content).
  */
 
+import { declareCollection } from '../../host/dataCatalog.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { OpenwopError } from '../../types.js';
 import { cleanString } from '../../host/boundedStrings.js';
@@ -50,6 +51,9 @@ export interface SuppressionEntry {
 }
 
 const suppressions = new DurableCollection<SuppressionEntry>('crm:suppression', (s) => s.key);
+declareCollection('crm:suppression', { // ADR 1169 P2
+  owner: 'crm', description: 'A suppressed address (unsubscribe, bounce or complaint) for a channel and sender, with reason, note and actor', tenantKey: 'id-prefix', pii: ['email', 'address', 'note', 'actor'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the record that honours a refusal; an erasure keeps the address and removes the note and actor' },
+});
 
 const DEFAULT_MAX_PER_TENANT = 50_000;
 /** The per-tenant cap (env-overridable for ops tuning + tests). */
@@ -71,6 +75,9 @@ interface SuppressionCount { key: string; count: number }
 // tenantOf: the row key IS the tenantId (`{ key: tenantId, count }`), so tenant
 // teardown reaches this count row (else it orphans — the RATCHET-BLINDSPOT class).
 const suppressionCounts = new DurableCollection<SuppressionCount>('crm:suppression-count', (c) => c.key, undefined, (c) => c.key);
+declareCollection('crm:suppression-count', { // ADR 1169 P2
+  owner: 'crm', description: 'A per-tenant counter of suppression list length, keyed by tenant', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one counter per tenant' },
+});
 
 // ADR 0837 (prefix sweep) — filtered on the row's tenant too: a prefix is not an identity.
 const actualCount = async (tenantId: string): Promise<number> => (await suppressions.listByPrefix(`${tenantId}::`)).filter((s) => s.tenantId === tenantId).length;

@@ -13,13 +13,16 @@
  *
  * @see docs/adr/0130-rule-based-model-router.md
  */
+import { declarePiiFields } from '../../host/dataClassification.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { createLogger } from '../../observability/logger.js';
 import type { ModelRouterConfig, RoutingRule, RoutingTarget, RuleCondition } from './routeTurn.js';
 import { ROUTABLE_PROVIDERS, isListedModel, isRoutableProvider } from './routableProviders.js';
 import { ERASED_USER_REF, subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 import type { SubjectEraseReport } from '../../host/subjectErasure.js';
+import type { SubjectExportSections } from '../../host/subjectExport.js';
 
 export { ROUTABLE_PROVIDERS, isRoutableProvider } from './routableProviders.js';
 
@@ -49,6 +52,9 @@ export interface StoredRouterConfig {
 }
 
 const configs = new DurableCollection<StoredRouterConfig>('modelrouter:config', (c) => `${c.tenantId}:${c.orgId}`, undefined, (c) => c.tenantId);
+declareCollection('modelrouter:config', { // ADR 1169 P2
+  owner: 'model-router', description: 'The model routing rule set of a workspace: rules, targets, the enabled switch and the user who last saved it (legacy rows keyed per org)', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per workspace, overwritten in place; legacy per-org rows are never deleted' },
+});
 
 /** ADR 1016 D1 — the one key per workspace, the key the chat exchange reads. */
 const workspaceKey = (tenantId: string): string => `${tenantId}:${tenantId}`;
@@ -189,4 +195,20 @@ export async function eraseRouterConfigSubject(tenantId: string, subjectKey: str
   if (!stored || !subjectKeyForms(subjectKey).forms.has(stored.updatedBy)) return { rowsTouched: 0 };
   await configs.put({ ...stored, updatedBy: ERASED_USER_REF });
   return { rowsTouched: 1 };
+}
+
+// Census wave G — the member who saved the config; the model-router eraser tombstones it.
+declarePiiFields('modelrouter:config', ['updatedBy'], { maskGloballyByFieldName: false });
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseRouterConfigSubject`, read the
+ * SAME way (the one workspace row, `updatedBy` in `subjectKeyForms`).
+ *  - `modelRouterConfigSaved`: that the person last saved this workspace's
+ *    routing config, and when, with whether it is on. The rules are the
+ *    workspace's configuration, not the person's, and are left out. Read only.
+ */
+export async function exportRouterConfigSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey || subjectKey === ERASED_USER_REF) return {};
+  const stored = await configs.get(workspaceKey(tenantId));
+  if (!stored || stored.tenantId !== tenantId || !subjectKeyForms(subjectKey).forms.has(stored.updatedBy)) return {};
+  return { modelRouterConfigSaved: [{ updatedBy: stored.updatedBy, enabled: stored.enabled, updatedAt: stored.updatedAt }] };
 }

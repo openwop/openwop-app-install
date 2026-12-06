@@ -5,6 +5,7 @@
  * record holds only the opaque `credentialRef`.
  */
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { registerCredentialRefConsumer } from '../../../host/credentialRefRegistry.js';
 import type { RealtimeProvider, RealtimeProviderId } from './types.js';
 import { openaiRealtimeProvider } from './openaiRealtime.js';
@@ -29,6 +30,10 @@ export function realtimeProvider(id: RealtimeProviderId): RealtimeProvider {
 }
 
 const configs = new DurableCollection<TenantRealtimeConfig>('voice:realtime-config', (c) => c.tenantId);
+declareCollection('voice:realtime-config', { // ADR 1169 P2
+  owner: 'voice', description: 'The realtime voice config of a tenant: provider, BYOK credential ref and model override', tenantKey: 'field', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one config row per tenant' },
+  references: [{ field: 'credentialRef', target: 'sql:byok_secrets', onDelete: 'refuse' }],
+});
 
 /** The tenant's realtime config (point-get). Defaults to `off`. */
 export async function getRealtimeConfig(tenantId: string): Promise<TenantRealtimeConfig> {

@@ -10,6 +10,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { DurableCollection, hostExtStorage } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { cleanContent, cleanString, optionalCleanString } from '../../host/boundedStrings.js';
 import { createLogger } from '../../observability/logger.js';
@@ -17,6 +18,7 @@ import { emitHostEvent } from '../../host/hostEventDispatcher.js';
 import { deleteVocForBrief } from './vocService.js';
 import { deleteAnglesForBrief } from './angleService.js';
 import { deleteTargetingForBrief } from './targetingService.js';
+import { tombstoneSubjectFields } from '../../host/subjectFieldTombstone.js';
 import {
   CAMPAIGN_CHANNELS, EMPTY_MESSAGING, defaultChannels,
   type BriefBudget, type BriefChannel, type BriefMessaging, type BriefUtm, type BriefValidationResult, type BriefVersion, type CampaignBrief,
@@ -25,8 +27,26 @@ import {
 
 const log = createLogger('campaign-brief');
 
+// The constructor below spells its key inline: the teardown-reachability gate reads
+// the constructor's key text for `.tenantId`. Keep the two formulas the same.
+const briefKey = (b: CampaignBrief): string => `${b.tenantId}::${b.id}`;
+const briefVersionKey = (v: BriefVersion): string => v.versionId;
 const briefs = new DurableCollection<CampaignBrief>('campaign-brief:brief', (b) => `${b.tenantId}::${b.id}`);
+declareCollection('campaign-brief:briefversion', { // ADR 1169 P2
+  owner: 'campaign-brief', description: 'An immutable revision snapshot of a campaign brief with the acting user and time', tenantKey: 'id-prefix', pii: ['actor'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the newest 50 revisions per brief are kept; older ones and every revision of a deleted brief are deleted' }, references: [{ field: 'briefId', target: 'campaign-brief:brief', onDelete: 'cascade' }],
+});
+declareCollection('campaign-brief:brief', { // ADR 1169 P2
+  owner: 'campaign-brief', description: 'A campaign brief of an org: name, objective, brand, persona ids, knowledge collection, competitors, product, channels, messaging, budget, UTM schema, status, kernel and the creating user', tenantKey: 'id-prefix', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the brief, which also deletes its revisions, evidence, angles and targeting packs' },
+});
 const briefVersions = new DurableCollection<BriefVersion>('campaign-brief:briefversion', (v) => v.versionId);
+
+/** Census wave F — subject erasure keeps briefs and their version snapshots and
+ *  tombstones the author (`createdBy`) and the snapshot's `actor`. Not an edit:
+ *  no `version` bump and no new snapshot. */
+export async function tombstoneBriefActors(tenantId: string, forms: ReadonlySet<string>): Promise<number> {
+  return (await tombstoneSubjectFields(briefs, briefKey, tenantId, forms, ['createdBy'], { list: 'key-prefix' }))
+    + (await tombstoneSubjectFields(briefVersions, briefVersionKey, tenantId, forms, ['actor'], { list: 'key-prefix' }));
+}
 
 /** Cap snapshots per brief (the CMS `MAX_VERSIONS` precedent). */
 const MAX_BRIEF_VERSIONS = 50;
@@ -557,4 +577,14 @@ export async function markKernelsStaleForDoc(tenantId: string, documentId: strin
     affected.push(next);
   }
   return affected;
+}
+
+/** ADR 1170 P2 — the rows `eraseCampaignBriefSubject` re-attributes, for the access export. */
+export async function listBriefsAuthoredBy(tenantId: string, forms: ReadonlySet<string>): Promise<unknown[]> {
+  return (await briefs.listByPrefix(`${tenantId}::`)).filter((r) => forms.has(r.createdBy));
+}
+
+/** ADR 1170 P2 — the rows `eraseCampaignBriefSubject` re-attributes, for the access export. */
+export async function listBriefVersionsAuthoredBy(tenantId: string, forms: ReadonlySet<string>): Promise<unknown[]> {
+  return (await briefVersions.list()).filter((r) => r.tenantId === tenantId).filter((r) => forms.has(r.actor));
 }

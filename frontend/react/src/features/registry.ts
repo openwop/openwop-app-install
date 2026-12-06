@@ -13,6 +13,7 @@ import type { ReactNode } from 'react';
  */
 import type { FeatureRoute } from '../chrome/featureTypes.js';
 import type { FeatureOffline } from '../sw/offlineTypes.js';
+import type { PublicChrome } from '../chrome/publicChrome.js';
 import { crmFeature } from './crm/routes.js';
 import { cdpFeature } from './cdp/routes.js';
 import { csmFeature } from './csm/routes.js';
@@ -126,6 +127,16 @@ export interface FrontendFeature {
    * `match` is a pure pathname test; `render` returns the (lazy) element.
    */
   publicRoutes?: { match: (pathname: string) => boolean; render: () => ReactNode }[];
+  /**
+   * #6288 (ADR 0630 note of 2026-11-27) — public pages whose header contents and
+   * footer this feature replaces, e.g. capability-token pages a white-label serves
+   * under its customer's name. The first matching declaration across all features
+   * wins, and two declarations may not claim the same path
+   * (`chrome/__tests__/publicChrome.test.tsx`). `PublicShell` keeps its skip link,
+   * `<main>`, error boundary, page-action slots and the legal row. Keep `Header` /
+   * `Footer` `lazy(...)`: this metadata ships in the entry chunk.
+   */
+  publicChrome?: PublicChrome[];
   /**
    * ADR 0873 D1 — offline declaration. Set it to the `offline` export of the
    * feature's data-only `offline.ts` sibling (the build reads that file);

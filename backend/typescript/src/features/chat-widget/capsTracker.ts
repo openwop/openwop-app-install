@@ -9,8 +9,10 @@
  *
  * @see docs/adr/0127-public-embeddable-chat-widget.md
  */
+import { declarePiiFields } from '../../host/dataClassification.js';
 import { createHash } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { registerRetentionPurger, purgeRowsByAge } from '../../host/retentionPurger.js';
 import { registerKvAgeOut } from '../../host/kvAgeOut.js';
 import type { WidgetConfig } from './widgetService.js';
@@ -41,9 +43,23 @@ interface WidgetAnonWriteDay { wKey: string; writes: number; tenantId: string; u
 interface WidgetAnonAutoWriteSession { aKey: string; writes: number; tenantId: string; updatedAt: string }
 
 const sessions = new DurableCollection<WidgetSession>('chatwidget:session', (s) => s.sKey);
+declareCollection('chatwidget:session', { // ADR 1169 P2
+  owner: 'chat-widget', description: 'The turn count of one visitor session on a public chat widget, keyed by widget and a hash of the session id', tenantKey: 'field', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 2 },
+});
 const dayCounts = new DurableCollection<WidgetDayCount>('chatwidget:day', (d) => d.dKey);
+// Census wave G — `members` are 12-hex hashes of anonymous session keys: pseudonymous, so declared. No eraser can map a DSAR key to them; the 2-day age-out below reclaims them (REVIEWED_EXEMPT in the census).
+declarePiiFields('chatwidget:day', ['members'], { maskGloballyByFieldName: false });
+declareCollection('chatwidget:day', { // ADR 1169 P2
+  owner: 'chat-widget', description: 'The new-session count of one public chat widget on one day, with hashes of the sessions it admitted', tenantKey: 'field', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 2 },
+});
 const anonWriteDay = new DurableCollection<WidgetAnonWriteDay>('chatwidget:anonwrite:day', (w) => w.wKey);
+declareCollection('chatwidget:anonwrite:day', { // ADR 1169 P2
+  owner: 'chat-widget', description: 'The held anonymous write count of one public chat widget on one day', tenantKey: 'field', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 2 },
+});
 const anonAutoWriteSession = new DurableCollection<WidgetAnonAutoWriteSession>('chatwidget:anonautowrite:session', (a) => a.aKey);
+declareCollection('chatwidget:anonautowrite:session', { // ADR 1169 P2
+  owner: 'chat-widget', description: 'The automatic anonymous write count of one visitor session on a public chat widget on one day', tenantKey: 'field', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 2 },
+});
 
 // ADR 1018 D7 — SIZE hygiene, default ON. The opt-in retention purger below stays the
 // governance lane; this one bounds the rows whether or not an operator opted in. Every

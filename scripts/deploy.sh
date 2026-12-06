@@ -41,6 +41,18 @@
 #                                                # after verify (ADR 0802; opt-in)
 #   scripts/deploy.sh --ignore-hour-window       # do NOT hold a backend build that
 #                                                # would boot near the top of an hour
+#   scripts/deploy.sh --no-canary                # manual deploys: no canary window, and
+#                                                # auto-rollback back to opt-in (ADR 1169 F5)
+#   scripts/deploy.sh --no-migration-guard       # manual deploys: skip the migration
+#                                                # guardrails (ADR 1169 F6); LOUD
+#
+# After verify, a headless-Chromium SMOKE loads OPENWOP_SMOKE_ROUTES on BASE
+# (OPENWOP_DEPLOY_SMOKE=auto|required|off), then a backend deploy watches its
+# CANARY (OPENWOP_CANARY_MIN, default 15). With OPENWOP_DEPLOY_AUTO_ROLLBACK=1 —
+# the default whenever the canary runs — a verify, smoke or canary failure ROLLS
+# BACK both shipped halves to what served before, through ONE executor
+# (scripts/lib/deploy-rollback.sh), never the backend across a migration. Exit:
+# 0 ok · 1 failed · 3 rolled back and re-verified · 4 not confirmed (look now).
 
 set -uo pipefail
 
@@ -51,14 +63,24 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEPLOY_START_EPOCH="$(date -u +%s)"
 export DEPLOY_START_EPOCH
 ENV_FILE="$ROOT/scripts/deploy.env"
+# ADR 1166 D11 — the frontend half's identity. See the helper for why a signed-in
+# firebase user beats the key and why `--account <sa>` makes firebase refuse.
+. "$ROOT/scripts/lib/firebase-identity.sh"
 
 # --help BEFORE the config check. Asking a script what it does is the first thing
 # anyone types, and answering "your config file is missing" is a non-answer to
 # the question actually asked — especially for the reader most likely to ask it,
 # who has not configured anything yet.
 for arg in "$@"; do
-  case "$arg" in -h|--help) sed -n '2,42p' "$0" | sed 's/^#[[:space:]]\{0,1\}//'; exit 0 ;; esac
+  case "$arg" in -h|--help) sed -n '2,55p' "$0" | sed 's/^#[[:space:]]\{0,1\}//'; exit 0 ;; esac
 done
+
+# ADR 1169 F7 — the user's off switch for their own automation. Paused, this
+# deploy refuses before it builds anything. It is not a freeze on anyone else
+# (scripts/factory-switch.sh says why). Guarded: a test fixture may copy this alone.
+if [ -f "$ROOT/scripts/factory-switch.sh" ]; then
+  bash "$ROOT/scripts/factory-switch.sh" check "deploy.sh" || exit 3
+fi
 
 if [ ! -f "$ENV_FILE" ]; then
   echo "deploy: $ENV_FILE not found." >&2
@@ -93,7 +115,7 @@ while IFS= read -r line || [ -n "$line" ]; do
 done < "$ENV_FILE"
 
 DO_BACKEND=1; DO_FRONTEND=1; PREFLIGHT_ONLY=0; DO_CERTIFY=1; DO_PUBLISH_EVIDENCE=0; PREFLIGHT_ARGS=()
-RETIRE_PREVIOUS=0; HOLD_FOR_HOUR=1
+RETIRE_PREVIOUS=0; HOLD_FOR_HOUR=1; DO_CANARY=1; DO_MIGRATION_GUARD=1
 for arg in "$@"; do
   case "$arg" in
     --backend-only)  DO_FRONTEND=0; PREFLIGHT_ARGS+=("$arg") ;;
@@ -128,10 +150,31 @@ for arg in "$@"; do
     --retire-previous) RETIRE_PREVIOUS=1 ;;
     --keep-previous) RETIRE_PREVIOUS=0 ;;   # the default; kept so old commands still parse
     --ignore-hour-window) HOLD_FOR_HOUR=0 ;;
+    # ADR 1169 F5/F6. On by default: an unattended deploy watches its canary and
+    # rolls itself back, and a release that adds migrations passes the guard
+    # first. The user's own manual deploys may opt out of either, by name.
+    --no-canary) DO_CANARY=0 ;;
+    --no-migration-guard) DO_MIGRATION_GUARD=0 ;;
     -h|--help) ;;  # handled before the config check above
     *) echo "deploy: unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
+
+# ── ONE switch for "may this deploy undo itself" (ADR 1169 × ADR 1198) ───────
+# OPENWOP_DEPLOY_AUTO_ROLLBACK governs every automatic rollback: verify, smoke
+# and canary. ADR 1198 made it opt-in; the user decided (ADR 1169 F5) that an
+# unattended deploy watches its canary and rolls itself back. So when it is UNSET
+# and the canary will run (a backend deploy without --no-canary — what the night
+# driver and heartbeat run), it defaults to 1. --no-canary and frontend-only
+# deploys keep ADR 1198's opt-in. An explicit value always wins: =0 keeps the
+# canary as a judge that reports a breach and undoes nothing.
+if [ -z "${OPENWOP_DEPLOY_AUTO_ROLLBACK:-}" ] && [ "$DO_CANARY" -eq 1 ] && [ "$DO_BACKEND" -eq 1 ]; then
+  OPENWOP_DEPLOY_AUTO_ROLLBACK=1
+  echo "▶ auto-rollback: ON (the canary runs; OPENWOP_DEPLOY_AUTO_ROLLBACK=0 or --no-canary to turn it off)"
+elif [ "$DO_CANARY" -eq 1 ] && [ "$DO_BACKEND" -eq 1 ] && [ "$OPENWOP_DEPLOY_AUTO_ROLLBACK" != 1 ]; then
+  echo "▶ auto-rollback: OFF (OPENWOP_DEPLOY_AUTO_ROLLBACK=$OPENWOP_DEPLOY_AUTO_ROLLBACK) — the canary will judge, and a breach is reported, not undone"
+fi
+export OPENWOP_DEPLOY_AUTO_ROLLBACK="${OPENWOP_DEPLOY_AUTO_ROLLBACK:-0}"
 
 missing=()
 for v in OPENWOP_DEPLOY_SERVICE OPENWOP_DEPLOY_PROJECT OPENWOP_DEPLOY_REGION \
@@ -223,18 +266,46 @@ if [ -f "$ROOT/scripts/lib/release-bus.sh" ]; then
         "$1" "$SHA" "${CREATED:-}" "$BUS_TARGETS" "$([ "$1" -eq 0 ] && echo VERIFIED || echo "FAILED rc=$1")"
     }
     DEPLOY_BUS_ID="deploy-$(hostname -s 2>/dev/null || hostname)-$$"
+    # ADR 1232 D1 — this machine's per-target lock, taken by EVERY deploy path
+    # (a hand deploy here, the heartbeat's deploy-queued.sh, whose child we
+    # may be: then we inherit its lock). It holds even when the bus is down.
+    # Guarded for fixtures; OPENWOP_DEPLOY_LOCAL_LOCK=off skips it.
+    if [ "${OPENWOP_DEPLOY_LOCAL_LOCK:-on}" != off ] && [ -f "$ROOT/scripts/lib/deploy-target-lock.sh" ]; then
+      # shellcheck source=lib/deploy-target-lock.sh
+      . "$ROOT/scripts/lib/deploy-target-lock.sh"
+      trap 'cancel_owned_builds; deploy_target_unlock' EXIT
+      DTL_RC=0
+      deploy_target_lock "${OPENWOP_DEPLOY_LOCK_DIR:-${OPENWOP_CFG_DIR:-$HOME/.config/openwop}/night-reports/deploy-target-locks}" \
+        "deploy.sh:$(basename "$ROOT")" "$BUS_TARGETS" || DTL_RC=$?
+      if [ "$DTL_RC" -ne 0 ]; then
+        echo "deploy: gave up waiting for this machine's other deploy to the same target (rc $DTL_RC)." >&2
+        exit "$DTL_RC"
+      fi
+    fi
     # The certify this deploy may run (--publish-evidence) must not queue behind
-    # its own parent. Exact id, never a prefix.
-    export OPENWOP_RELEASE_BUS_PARENT="$DEPLOY_BUS_ID"
-    # The lease outlives a slow deploy (certify + the ADR 0802 hour hold + build):
+    # its own parent. Exact ids, never a prefix — and APPENDED: when the
+    # heartbeat's deploy-queued.sh started us it already holds a lease on these
+    # targets, and replacing its id made us queue behind our own parent for the
+    # full lease (ADR 1232 review BLOCKER).
+    export OPENWOP_RELEASE_BUS_PARENT="$DEPLOY_BUS_ID${OPENWOP_RELEASE_BUS_PARENT:+,$OPENWOP_RELEASE_BUS_PARENT}"
+    # The lease outlives a slow deploy (certify + the ADR 0802 hour hold + build,
+    # and since ADR 1169 a migration rehearsal and the 15-minute canary):
     # a STALE lease never blocks, so a short one would let a second deploy in.
     release_bus_acquire_hold "$DEPLOY_BUS_ID" deploy deploy_bus_end --commit "$SHA" \
-      --targets "$BUS_TARGETS" --expected-min 30 --ttl-min 75
+      --targets "$BUS_TARGETS" --expected-min 45 --ttl-min 105
     release_bus publish "{\"kind\":\"deploy\",\"phase\":\"start\",\"commit\":\"$SHA\",\"backend\":$DO_BACKEND,\"targets\":\"$BUS_TARGETS\"}"
   fi
 else
   release_bus() { return 0; }
   RUN_TARGET=""
+fi
+
+# ADR 1166 D10 — the deployer-role fence (guarded for fixtures that copy only this script).
+if [ -f "$ROOT/scripts/lib/deploy-role.sh" ]; then
+  # shellcheck source=lib/deploy-role.sh
+  . "$ROOT/scripts/lib/deploy-role.sh"
+else
+  deploy_role_check() { return 0; }
 fi
 
 echo "▶ preflight"
@@ -246,6 +317,15 @@ fi
 if [ "$PREFLIGHT_ONLY" -eq 1 ]; then
   echo "preflight-only: stamped and gated; deploying nothing."
   exit 0
+fi
+
+# The post-ship gate: verify → browser smoke → (opt-in) automatic rollback. Its
+# preflight runs HERE, before anything ships: with OPENWOP_DEPLOY_AUTO_ROLLBACK=1
+# a deploy that could not be judged, or not be undone, must not start.
+# shellcheck source=lib/deploy-rollback.sh
+. "$ROOT/scripts/lib/deploy-rollback.sh"
+if ! rollback_preflight; then
+  exit 1
 fi
 
 # ── Both halves must be BUILDABLE before either half SHIPS ────────────────────
@@ -346,9 +426,18 @@ if [ "$DO_FRONTEND" -eq 1 ]; then
   # build command as well as exporting it from deploy.env: this makes the
   # artifact identity visible at the mutation point and prevents a refactor of
   # config parsing from silently falling back to the default distribution.
+  # ADR 1232 D1: deploys no longer take the heavy slot, so this build may run
+  # beside a gate. At reduced priority it cannot starve it.
+  # OPENWOP_DEPLOY_BUILD_PRIORITY: nice (default) | background (taskpolicy -b) | normal.
+  FE_PRIO=()
+  case "${OPENWOP_DEPLOY_BUILD_PRIORITY:-nice}" in
+    normal|off) ;;
+    background) if command -v taskpolicy >/dev/null 2>&1; then FE_PRIO=(taskpolicy -b); else FE_PRIO=(nice -n 15); fi ;;
+    *) FE_PRIO=(nice -n 10) ;;
+  esac
   OPENWOP_BUILD_COMMIT="$SHA" \
       OPENWOP_DISTRIBUTION="$OPENWOP_DISTRIBUTION" \
-      node "$ROOT/scripts/lib/owned-process.mjs" "$ROOT/frontend/react" npm run build > "$FE_BUILD_LOG" 2>&1 &
+      "${FE_PRIO[@]+"${FE_PRIO[@]}"}" node "$ROOT/scripts/lib/owned-process.mjs" "$ROOT/frontend/react" npm run build > "$FE_BUILD_LOG" 2>&1 &
   FE_BUILD_PID=$!
   [ "${OPENWOP_DEPLOY_FRONTEND_PARALLEL:-1}" = "0" ] && await_frontend_build
 fi
@@ -436,6 +525,34 @@ fi
 await_frontend_build
 
 if [ "$DO_BACKEND" -eq 1 ]; then
+  # ── ADR 1169 F5 / ADR 1198 D3 — remember what serves NOW: the rollback target ──
+  # Read before the deploy: afterwards the same field names the new revision.
+  # Read HERE, before the migration guard (it compares against this commit) and
+  # again right before the build (below), through the one recorder the rollback
+  # executor uses. ADR 0802's retire step deletes it only after the canary.
+  PREV_IMAGE=""
+  echo
+  rollback_record backend || exit 1
+  PREV_REVISION="$RB_PREV_REVISION"; PREV_COMMIT="$RB_PREV_BACKEND_COMMIT"
+  echo "▶ rollback target: ${PREV_REVISION:-NONE} (commit ${PREV_COMMIT:-unknown})"
+  if [ "$DO_CANARY" -eq 1 ] && { [ -z "$PREV_REVISION" ] || [ -z "$PREV_COMMIT" ]; }; then
+    echo "deploy: the canary needs a rollback target — exactly one untagged revision serving, with a commit stamp —" >&2
+    echo "        and could not name one. Nothing was deployed. Deploy by hand with --no-canary if that is intended." >&2
+    exit 1
+  fi
+  # ── ADR 1169 F6 — the migration guardrails, before anything is built ────────
+  MIGRATION_STATE="$(mktemp "${TMPDIR:-/tmp}/owp-migration-state.XXXXXX")"
+  echo '{"ran":false}' > "$MIGRATION_STATE"
+  RB_MIGRATION_STATE="$MIGRATION_STATE"   # rollback_run prints its restore command (never runs it)
+  if [ "$DO_MIGRATION_GUARD" -eq 1 ]; then
+    if ! node "$ROOT/scripts/migration-guard.mjs" preflight --base "$PREV_COMMIT" --sha "$SHA" --state-file "$MIGRATION_STATE"; then
+      echo "deploy: held by the migration guard (ADR 1169 F6) — nothing was deployed or shifted." >&2
+      exit 1
+    fi
+  else
+    echo
+    echo "▶ migration guard: SKIPPED (--no-migration-guard) — any new migration runs at boot with NO verified backup and NO rehearsal"
+  fi
   # ── ADR 0802 — do not BOOT near the top of an hour ──────────────────────────
   # The hourly scheduled jobs queue the 4-connection pool for ~10 minutes
   # (MEASURED 2026-10-02 18:00Z: 449 queued callers, 0.5 s reads on one idle
@@ -479,18 +596,23 @@ if [ "$DO_BACKEND" -eq 1 ]; then
     done
     if [ "$cut_waited" -gt 0 ]; then echo "  cut lock released — building now"; fi
   fi
-  # ── ADR 0802 — remember what serves NOW, to retire it after verify ──────────
-  # Read before the deploy: afterwards the same field names the new revision.
-  PREV_REVISION=""; PREV_IMAGE=""
-  if [ "$RETIRE_PREVIOUS" -eq 1 ]; then
-    PREV_REVISION=$(gcloud run services describe "$OPENWOP_DEPLOY_SERVICE" --region "$OPENWOP_DEPLOY_REGION" \
-      --project "$OPENWOP_DEPLOY_PROJECT" --account "$OPENWOP_DEPLOY_ACCOUNT" --format=json \
-      | node "$ROOT/scripts/lib/deploy-timing.mjs" previous-serving "" || true)
-    if [ -n "$PREV_REVISION" ]; then
-      PREV_IMAGE=$(gcloud run revisions describe "$PREV_REVISION" --region "$OPENWOP_DEPLOY_REGION" \
-        --project "$OPENWOP_DEPLOY_PROJECT" --account "$OPENWOP_DEPLOY_ACCOUNT" --format='value(status.imageDigest)' || true)
-    fi
+  # ── ADR 0802 — the image of what serves NOW, to print a rollback after retire ──
+  if [ "$RETIRE_PREVIOUS" -eq 1 ] && [ -n "$PREV_REVISION" ]; then
+    PREV_IMAGE=$(gcloud run revisions describe "$PREV_REVISION" --region "$OPENWOP_DEPLOY_REGION" \
+      --project "$OPENWOP_DEPLOY_PROJECT" --account "$OPENWOP_DEPLOY_ACCOUNT" --format='value(status.imageDigest)' || true)
   fi
+  # The rollback targets, read immediately before the first half ships — BOTH
+  # halves here, so a target that cannot be named refuses before anything is live
+  # (the release-bus lease keeps another deploy off these targets meanwhile).
+  # The backend is read a SECOND time: the hour hold and the cut lock can sit
+  # between the first read and here, and the migration guard judged THAT commit.
+  rollback_record backend || exit 1
+  if [ "$RB_PREV_REVISION" != "$PREV_REVISION" ] || [ "$RB_PREV_BACKEND_COMMIT" != "$PREV_COMMIT" ]; then
+    echo "deploy: the serving revision changed while this deploy waited (${PREV_REVISION:-none}@${PREV_COMMIT:-?} → ${RB_PREV_REVISION:-none}@${RB_PREV_BACKEND_COMMIT:-?})." >&2
+    echo "        The migration guard and the rollback target were read for the old one. Nothing was built; deploy again." >&2
+    exit 1
+  fi
+  if [ "$DO_FRONTEND" -eq 1 ]; then rollback_record frontend || exit 1; fi
   echo
   echo "▶ backend → Cloud Run ($OPENWOP_DEPLOY_SERVICE)"
   # --update-env-vars MERGES. Never --set-env-vars: that replaces the whole map
@@ -525,11 +647,25 @@ if [ "$DO_BACKEND" -eq 1 ]; then
     | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const r=JSON.parse(s);const e=(r.spec.containers[0].env||[]).find(x=>x.name==="OPENWOP_BUILD_COMMIT");const ready=(r.status.conditions||[]).find(c=>c.type==="Ready");process.stdout.write(((e&&e.value)||"")+" "+(ready?ready.status:"?"))})')
   if [ "${REV_COMMIT%% *}" != "$SHA" ] || [ "${REV_COMMIT##* }" != "True" ]; then
     echo "deploy: the revision this deploy created ($CREATED) carries commit '${REV_COMMIT%% *}' Ready=${REV_COMMIT##* }; expected $SHA True — NOT shifting traffic." >&2
+    # ADR 1169 F6 (f). A revision that never got Ready after migrations ran is a
+    # production migration failure. Traffic never moved, so the code needs no
+    # rollback; the schema is not touched; the restore command is printed only.
+    if grep -q '"ran": *true' "$MIGRATION_STATE" 2>/dev/null; then
+      node "$ROOT/scripts/migration-guard.mjs" failed --state-file "$MIGRATION_STATE" --sha "$SHA" --base "$PREV_COMMIT" \
+        --reason "revision $CREATED not Ready after its migrations ran (traffic never left $PREV_REVISION)" || true
+    fi
     exit 1
   fi
+  # ADR 1166 D10 / ADR 1169 F5 — the deployer-role fence, IMMEDIATELY before the shift.
+  if ! deploy_role_check; then exit 1; fi
   echo "▶ traffic → $CREATED (by name; commit $SHA verified on the revision)"
-  gcloud run services update-traffic "$OPENWOP_DEPLOY_SERVICE" --to-revisions "$CREATED=100" \
-    --region "$OPENWOP_DEPLOY_REGION" --project "$OPENWOP_DEPLOY_PROJECT" --account "$OPENWOP_DEPLOY_ACCOUNT" --quiet
+  if ! gcloud run services update-traffic "$OPENWOP_DEPLOY_SERVICE" --to-revisions "$CREATED=100" \
+      --region "$OPENWOP_DEPLOY_REGION" --project "$OPENWOP_DEPLOY_PROJECT" --account "$OPENWOP_DEPLOY_ACCOUNT" --quiet; then
+    echo "deploy: the traffic shift to $CREATED FAILED — $PREV_REVISION should still serve; check before anything else." >&2
+    exit 1
+  fi
+  SHIFT_AT="$(date -u +%s)"
+  rollback_mark_shipped backend "$CREATED"
 fi
 
 if [ "$DO_FRONTEND" -eq 1 ]; then
@@ -538,6 +674,7 @@ if [ "$DO_FRONTEND" -eq 1 ]; then
   # before the backend, so this is a no-op unless the backend half was skipped.
   await_frontend_build
   echo
+  if [ "$RB_RECORDED_FRONTEND" -eq 0 ]; then rollback_record frontend || exit 1; fi
   echo "▶ frontend → Firebase Hosting ($OPENWOP_DEPLOY_HOSTING_TARGET)"
   # --account is NOT optional here. Without it the Firebase half takes its
   # identity from AMBIENT CLI state (whatever `firebase login:use` last selected,
@@ -549,12 +686,21 @@ if [ "$DO_FRONTEND" -eq 1 ]; then
   # the backend had already shipped, pointing at a cause (permissions) that was
   # not the cause (identity selection). That is the shape that gets "fixed"
   # wrongly, by granting access nobody needed.
-  if ! firebase deploy --only "hosting:$OPENWOP_DEPLOY_HOSTING_TARGET" \
-      --project "$OPENWOP_DEPLOY_FIREBASE_PROJECT" \
-      --account "$OPENWOP_DEPLOY_ACCOUNT"; then
+  # MEASURED 2026-11-27: `--account <service-account-email>` makes firebase look
+  # the address up in its own USER store and refuse ("Account … not found"),
+  # after the backend half has already shipped — the exact between-the-halves
+  # failure this flag was added to prevent (2026-09-09), inverted. With a key
+  # configured, ADC is the identity and no account flag is passed.
+  FB_DEPLOY_ARGS=(deploy --only "hosting:$OPENWOP_DEPLOY_HOSTING_TARGET"
+                  --project "$OPENWOP_DEPLOY_FIREBASE_PROJECT")
+  if [ -z "${GOOGLE_APPLICATION_CREDENTIALS:-}" ] && [ -n "${OPENWOP_DEPLOY_ACCOUNT:-}" ]; then
+    FB_DEPLOY_ARGS+=(--account "$OPENWOP_DEPLOY_ACCOUNT")
+  fi
+  if ! openwop_firebase "${FB_DEPLOY_ARGS[@]}"; then
     echo "deploy: frontend deploy FAILED." >&2
     exit 1
   fi
+  rollback_mark_shipped frontend
 fi
 
 echo
@@ -583,11 +729,33 @@ if [ -z "${PEER_BUILD_WINDOW_MIN:-}" ]; then
   export PEER_BUILD_WINDOW_MIN="$VERIFY_ARGS_ELAPSED_MIN"
   echo "  peer-build window: ${PEER_BUILD_WINDOW_MIN}m (this deploy took $(( VERIFY_ARGS_ELAPSED_MIN - 5 ))m)"
 fi
-if ! bash "$ROOT/scripts/verify-deploy.sh" "${VERIFY_ARGS[@]}"; then
-  echo "deploy: DEPLOYED BUT NOT VERIFIED — see above." >&2
-  exit 1
+# verify-deploy.sh, then the browser smoke; on a failure with
+# OPENWOP_DEPLOY_AUTO_ROLLBACK=1, the rollback (exit 3 confirmed / 4 not).
+# rollback_run announces production and sends the fix request (ADR 1169 F5).
+deploy_post_ship_gate "${VERIFY_ARGS[@]}"
+POST_SHIP_RC=$?
+if [ "$POST_SHIP_RC" -ne 0 ]; then
+  exit "$POST_SHIP_RC"
 fi
-# ADR 0991 — verified: tell the other machines what serves (advisory).
+# ── ADR 1169 F5 — the canary window, a JUDGE after verify and the smoke ──────
+# The new revision serves 100%, verify and the smoke passed. Watch it for
+# OPENWOP_CANARY_MIN minutes against the previous revision's own baseline. A
+# breach goes to the SAME rollback executor as a failed verify (ADR 1198's
+# rollback_run: by name, owner-checked, never the backend across a migration).
+if [ "$DO_BACKEND" -eq 1 ]; then
+  if [ "$DO_CANARY" -eq 1 ]; then
+    deploy_canary_gate --new-rev "$CREATED" --prev-rev "$PREV_REVISION" --sha "$SHA" --shift-at "$SHIFT_AT"
+    CANARY_RC=$?
+    if [ "$CANARY_RC" -ne 0 ]; then
+      exit "$CANARY_RC"
+    fi
+  else
+    echo
+    echo "▶ canary: SKIPPED (--no-canary) — no canary window; the previous revision is ${PREV_REVISION:-unknown}"
+    node "$ROOT/scripts/deploy-canary.mjs" record --commit "$SHA" --revision "${CREATED:-}" --healthy true --canary false || true
+  fi
+fi
+# ADR 0991 — verified (and, with the canary, healthy): tell the other machines what serves (advisory).
 if [ "$DO_BACKEND" -eq 1 ]; then release_bus set-production --commit "$SHA" --revision "${CREATED:-}" ${RUN_TARGET:+--target "$RUN_TARGET"}; fi
 
 # ── ADR 0802 — retire the revision this deploy superseded ───────────────────
@@ -603,8 +771,8 @@ if [ "$DO_BACKEND" -eq 1 ]; then release_bus set-production --commit "$SHA" --re
 # nothing else, and it is OPT-IN (`--retire-previous`). On db-custom-1-3840 the
 # overlap measured harmless (p50 26 ms with both instances alive).
 #
-# Only after VERIFY: until the new revision is proven, the old one is the
-# rollback. Only the ONE revision that was serving, never by pattern. Deleting
+# Only after VERIFY and the canary (ADR 1169 F5): until the new revision is
+# proven, the old one is the rollback. Only the ONE revision that was serving, never by pattern. Deleting
 # a revision does not delete its image, so rollback stays one command — printed
 # below — at the cost of a ~1 minute boot instead of an instant traffic shift.
 if [ "$DO_BACKEND" -eq 1 ] && [ "$RETIRE_PREVIOUS" -eq 1 ]; then

@@ -26,7 +26,8 @@ import { resolveUserNamedSecret } from '../byok/userNamedSecret.js';
 import { isListedSuperadminTenant } from './superadmin.js';
 import { listSelectableProviderIds } from '../providers/catalog.js';
 import { dispatchChat, type ChatMessage, type ProviderId } from '../providers/dispatch.js';
-import { dispatchManagedChat, dispatchManagedToolsRound } from '../providers/managedProvider.js';
+import { dispatchManagedChat, dispatchManagedToolsRound, managedUnderlyingProvider, MANAGED_FREE_REF } from '../providers/managedProvider.js';
+import { providerSupports, type HeadlessDispatch } from './headlessAi.js';
 import { toolsRoundDispatcher } from '../aiProviders/aiProvidersHost.js';
 import { checkByokChatBudget, recordByokChatUsage } from '../aiProviders/byokChatBudget.js';
 import type { ToolDef, ToolUseBlock } from '../providers/dispatchAnthropicTools.js';
@@ -102,4 +103,18 @@ export async function outsiderToolsRound(
   const r = await toolsRoundDispatcher(cred.provider)({ model: cred.model, apiKey: cred.apiKey, messages, tools });
   void recordByokChatUsage(tenantId, cred.provider, r.inputTokens ?? 0, r.outputTokens ?? 0);
   return { text: r.text, toolUses: r.toolUses, ...(r.finishReason ? { finishReason: r.finishReason } : {}) };
+}
+
+/**
+ * ADR 1197 D4 — the AI that OCRs a file an outsider sent, by the same rule as their
+ * turn: the firm's own key, or managed only for a listed operator tenant. Null when
+ * the credential is refused or its provider takes no `kind` input, so the caller
+ * answers `ocr_unavailable`; never a fallback to the managed key.
+ */
+export async function resolveOutsiderMediaAi(tenantId: string, kind: 'image' | 'audio', spend: OutsiderSpend): Promise<HeadlessDispatch | null> {
+  const cred = await resolveOutsiderCredential(tenantId);
+  if (cred.kind === 'refused') return null;
+  const provider = cred.kind === 'managed' ? managedUnderlyingProvider(MANAGED_FREE_REF) : cred.provider;
+  if (!provider || !providerSupports(provider, kind)) return null;
+  return (messages, opts) => outsiderChat(tenantId, cred, [...messages], opts.maxTokens, spend);
 }

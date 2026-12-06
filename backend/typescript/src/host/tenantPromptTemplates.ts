@@ -19,6 +19,7 @@
  */
 import { createHash } from 'node:crypto';
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { getTemplate, isGlobalTemplateId, semverCompare, type GetResult, type PromptTemplate } from './promptStore.js';
 
 interface TenantTemplateRow {
@@ -36,6 +37,9 @@ const rows = new DurableCollection<TenantTemplateRow>(
   undefined,
   (r) => r.tenant,
 );
+declareCollection('proposal-installed-prompts', { // ADR 1169 P2
+  owner: 'host', description: 'One immutable version of a tenant prompt template (RFC 0028), written by the prompts API or the proposal installer', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'tenant content, kept until the template is deleted' },
+});
 
 /** Ids the tenant layer may never hold: they belong to an immutable global layer. */
 const RESERVED_PREFIXES = ['chainmint-'];

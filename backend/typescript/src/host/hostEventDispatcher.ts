@@ -29,6 +29,9 @@ import { randomUUID } from 'node:crypto';
 import { OpenwopError } from '../types.js';
 import { createLogger } from '../observability/logger.js';
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
+import { ERASED } from './subjectErasureRedaction.js';
+import { rewriteRowsWithCas } from './subjectActorReattribution.js';
 import { hostEventTypeSpellings, v2HostEventType } from './hostEventNames.js';
 import { hostEventEntryForEmitted, hostEventsV2Enabled } from './hostEventTypes.js';
 import { tenantMayUseFeature } from './tenantFeatureGate.js';
@@ -97,11 +100,34 @@ export interface HostEventBinding {
 // CRM/CSM/email mutation — the binding lookup must be a bounded per-tenant
 // slice, never a full cross-tenant scan.
 const bindings = new DurableCollection<HostEventBinding>('hostevent:binding', (b) => b.bindingId, undefined, (b) => b.tenantId);
+declareCollection('hostevent:binding', { // ADR 1169 P2
+  owner: 'host', description: 'One binding from a host event type to the workflow it starts, with who created it', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'tenant configuration, kept until the binding is deleted' }, references: [{ field: 'workflowId', target: 'wfreg', onDelete: 'keep' }],
+});
 
 export const MAX_BINDINGS_PER_TENANT = 200;
 
 export async function listHostEventBindings(tenantId: string): Promise<HostEventBinding[]> {
   return bindings.listForTenantIndexed(tenantId);
+}
+
+/**
+ * ADR 1169/1170 CAT-10 — DSAR erasure: the binding is tenant automation and is
+ * KEPT; a `createdBy` naming the subject becomes `[erased]`. That value is also
+ * the fire's `orgScopeSubject` (ADR 0832 D3), and `[erased]` holds no org
+ * membership, so the binding keeps firing with the narrowest org scope — fail
+ * closed, the same as a binding whose creator left the workspace.
+ */
+export async function eraseHostEventBindingSubject(tenantId: string, forms: ReadonlySet<string>): Promise<number> {
+  // Compare-and-swap: an edit or delete of the binding between the read and the write wins.
+  return rewriteRowsWithCas(bindings, (b) => b.bindingId, (await listHostEventBindings(tenantId)).filter((b) => b.tenantId === tenantId && forms.has(b.createdBy)),
+    (cur) => (cur.tenantId === tenantId && forms.has(cur.createdBy) ? { ...cur, createdBy: ERASED } : null), 'host-event binding erasure');
+}
+
+/** ADR 1170 — the read twin of `eraseHostEventBindingSubject`. Read only. */
+export async function listHostEventBindingsForSubjectExport(tenantId: string, forms: ReadonlySet<string>): Promise<unknown[]> {
+  return (await listHostEventBindings(tenantId))
+    .filter((b) => b.tenantId === tenantId && forms.has(b.createdBy))
+    .map((b) => ({ ...b }));
 }
 
 export async function createHostEventBinding(input: {

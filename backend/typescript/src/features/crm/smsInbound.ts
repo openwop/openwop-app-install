@@ -25,6 +25,7 @@
  * correction). Twilio sends no timestamp, so a captured signed request could be replayed
  * to undo a STOP: every message is applied at most once, by `MessageSid`.
  */
+import { declareCollection } from '../../host/dataCatalog.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { emitHostEvent } from '../../host/hostEventDispatcher.js';
 import { createLogger } from '../../observability/logger.js';
@@ -41,6 +42,9 @@ export const SMS_STOP_ACTOR = 'sms:keyword-stop';
 
 interface SeenMessage { key: string; tenantId: string; at: string }
 const seen = new DurableCollection<SeenMessage>('crm:sms-inbound-seen', (m) => m.key, undefined, (m) => m.tenantId);
+declareCollection('crm:sms-inbound-seen', { // ADR 1169 P2
+  owner: 'crm', description: 'A replay dedup row for one inbound SMS keyword message, keyed by tenant and message SID', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'no code prunes the dedup rows' },
+});
 
 export interface SmsKeywordOutcome { kind: KeywordKind | null; orgId?: string; duplicate?: boolean }
 

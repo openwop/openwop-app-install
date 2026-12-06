@@ -16,6 +16,8 @@
  */
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import type { AgentDraft } from './agentAuthorService.js';
 
 export interface StashedAgentDraft {
@@ -33,6 +35,9 @@ const stash = new DurableCollection<StashedAgentDraft>(
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('agent-author:draft-stash', { // ADR 1169 P2
+  owner: 'agent-author', description: 'One user\'s stashed, validated Agent Author draft awaiting the manual wizard, keyed by tenant and user', tenantKey: 'indexed', pii: ['userId', 'draft'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per user, overwritten on re-stash and deleted on consume or dismiss; no age-out' },
+});
 
 const keyOf = (tenantId: string, userId: string): string => `${tenantId}:${userId}`;
 
@@ -61,3 +66,19 @@ export async function eraseAgentDraftStashForSubject(tenantId: string, subjectKe
 }
 
 registerSubjectEraser(eraseAgentDraftStashForSubject);
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseAgentDraftStashForSubject`,
+ * read the SAME way (a point read of `${tenantId}:${subjectKey}`, the row's own
+ * fields checked).
+ *  - `agentAuthorDraftStash`: the agent draft the person stashed for the manual
+ *    wizard, and when.
+ * Read only.
+ */
+export async function exportAgentDraftStashForSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const row = await stash.get(keyOf(tenantId, subjectKey));
+  if (!row || row.tenantId !== tenantId || row.userId !== subjectKey) return {};
+  return { agentAuthorDraftStash: [{ userId: row.userId, draft: row.draft, stashedAt: row.stashedAt }] };
+}
+registerSubjectExporter(exportAgentDraftStashForSubject, { mirrors: ['eraseAgentDraftStashForSubject'] });

@@ -14,6 +14,8 @@
  */
 
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { onOrgDeleted } from '../../host/accessControlService.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import type { BrokeredEgressDeps } from '../../host/brokeredEgress.js';
 import { createLogger } from '../../observability/logger.js';
 import { listActivitiesByIdPrefix } from '../crm/crmEntitiesService.js';
@@ -30,6 +32,9 @@ export const WEBINAR_SYNC_COOLDOWN_MS = 15 * 60 * 1000;
 
 interface SyncStateRow { key: string; tenantId: string; lastSyncAt: string }
 const syncState = new DurableCollection<SyncStateRow>('webinars:sync-state', (r) => r.key);
+declareCollection('webinars:sync-state', { // ADR 1169 P2
+  owner: 'webinars', description: 'The last sync time of one webinar in one org, the cooldown claim against a repeated sync', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per webinar, overwritten on each sync; deleted to release a failed sync and with its webinar (ADR 1169 RI-10) and with its org (RI-13)' }, references: [{ field: 'key', target: 'webinars:event', onDelete: 'cascade' }],
+});
 const stateKey = (tenantId: string, orgId: string, eventId: string): string => `${tenantId}::${orgId}::${eventId}`;
 
 /** Atomic cooldown claim at sync START (the campaign-connectors AUDIT-7 pattern). */
@@ -56,6 +61,33 @@ export async function claimWebinarSync(tenantId: string, orgId: string, eventId:
  *  race just means a concurrent sync now owns the window. */
 export async function releaseWebinarSyncClaim(tenantId: string, orgId: string, eventId: string): Promise<void> {
   await syncState.delete(stateKey(tenantId, orgId, eventId)).catch(() => undefined);
+}
+
+/**
+ * RI-13 (ADR 1161) — an org's sync claims go with the org. The row carries no
+ * `orgId` field (the org is only in its key), so `deleteOrg`'s guard never saw
+ * it and nothing removed it. A key-prefix read, exact-filtered. Idempotent.
+ */
+export async function deleteWebinarSyncStateForOrg(tenantId: string, orgId: string): Promise<number> {
+  const prefix = `${tenantId}::${orgId}::`;
+  let n = 0;
+  for (const r of await syncState.listByPrefix(prefix)) {
+    if (r.tenantId === tenantId && r.key.startsWith(prefix) && (await syncState.delete(r.key))) n += 1;
+  }
+  return n;
+}
+
+/** RI-13 (ADR 1161) — register the org-delete hook for the sync claims. ADR 1191
+ *  review M4: the org is in the row KEY (`<tenant>::<org>::<event>`), so the
+ *  store is covered by key, not by a catalog reference. Called by the feature's
+ *  `registerRoutes`; exported so a test can register the real hook. */
+export function registerWebinarSyncOrgDeletedHook(): void {
+  onOrgDeleted('webinars.sync-state', (d) => deleteWebinarSyncStateForOrg(d.tenantId, d.orgId), { collections: ['webinars:sync-state'], keyedByOrg: true });
+}
+
+/** Test-only: whether a sync-state row exists for (tenant, org, event). */
+export async function __hasWebinarSyncStateForTest(tenantId: string, orgId: string, eventId: string): Promise<boolean> {
+  return (await syncState.get(stateKey(tenantId, orgId, eventId))) !== null;
 }
 
 export interface EventCounts { registrantCount: number; attendeeCount: number; noShowCount: number }

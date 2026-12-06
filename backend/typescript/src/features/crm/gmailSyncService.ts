@@ -29,6 +29,7 @@
  * @see docs/adr/0252-gmail-inbox-crm-activity-sync.md
  */
 
+import { declareCollection } from '../../host/dataCatalog.js';
 import { randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { OpenwopError } from '../../types.js';
@@ -130,6 +131,9 @@ export interface GmailSync {
 
 // Tenant-prefixed id ⇒ `listForTenant` is a bounded scan (mirrors knowledge-sync's SyncSource).
 const syncs = new DurableCollection<GmailSync>('crm:gmailsync', (s) => `${s.tenantId}:${s.syncId}`);
+declareCollection('crm:gmailsync', { // ADR 1169 P2
+  owner: 'crm', description: 'One app user Gmail sync: the bound connection, cadence, scheduler job and message cursor', tenantKey: 'id-prefix', pii: ['userId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept while the sync is enabled; deleted with its job when removed or the user is erased' },
+});
 
 function cronForCadence(cadence: GmailSyncCadence): string {
   switch (cadence) {

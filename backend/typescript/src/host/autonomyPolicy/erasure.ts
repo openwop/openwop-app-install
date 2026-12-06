@@ -6,9 +6,10 @@
  */
 import { registerSubjectEraser, type SubjectEraseReport } from '../subjectErasure.js';
 import { subjectKeyForms, ERASED_USER_REF } from '../subjectErasureRedaction.js';
-import { eraseAutonomyActors } from './store.js';
-import { eraseDigestItemsFor } from './notify.js';
-import { eraseVetoSubjects } from './veto.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../subjectExport.js';
+import { autonomyActorRows, eraseAutonomyActors } from './store.js';
+import { digestItemsFor, eraseDigestItemsFor } from './notify.js';
+import { eraseVetoSubjects, vetoesCastBy } from './veto.js';
 
 export async function eraseAutonomyPolicySubject(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
   if (!tenantId || !subjectKey || subjectKey === ERASED_USER_REF) return { rowsTouched: 0 };
@@ -17,6 +18,30 @@ export async function eraseAutonomyPolicySubject(tenantId: string, subjectKey: s
   return { rowsTouched: (await eraseAutonomyActors(tenantId, forms, ERASED_USER_REF)) + (await eraseDigestItemsFor(tenantId, forms)) + (await eraseVetoSubjects(tenantId, forms, ERASED_USER_REF)) };
 }
 
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseAutonomyPolicySubject`, through
+ * the read half of each helper the eraser calls (same forms, same tenant):
+ *  - `autonomyBindingsSet`: each client or campaign binding the person saved.
+ *  - `autonomyPoliciesSaved`: each custom policy version they saved (name, not rules).
+ *  - `autonomyDigestNotices`: the daily-digest notices queued for them.
+ *  - `autonomyVetoesCast`: each veto they cast, with their reason.
+ * Read only.
+ */
+export async function exportAutonomyPolicySubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey || subjectKey === ERASED_USER_REF) return {};
+  const forms = subjectKeyForms(subjectKey).forms;
+  const { bindings, policies } = await autonomyActorRows(tenantId, forms);
+  const digest = await digestItemsFor(tenantId, forms);
+  const vetoes = await vetoesCastBy(tenantId, forms);
+  return {
+    ...(bindings.length ? { autonomyBindingsSet: bindings } : {}),
+    ...(policies.length ? { autonomyPoliciesSaved: policies } : {}),
+    ...(digest.length ? { autonomyDigestNotices: digest } : {}),
+    ...(vetoes.length ? { autonomyVetoesCast: vetoes } : {}),
+  };
+}
+
 export function registerAutonomyPolicyErasure(): void {
   registerSubjectEraser(eraseAutonomyPolicySubject);
+  registerSubjectExporter(exportAutonomyPolicySubject, { mirrors: ['eraseAutonomyPolicySubject'] }); // ADR 1170 P2
 }

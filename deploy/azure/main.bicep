@@ -21,6 +21,45 @@ param image string
 @description('PostgreSQL administrator login.')
 param dbAdminUser string = 'openwop'
 
+// ── Recovery tier (ADR 1201, deploy/RESTORE.md) ──
+// One setting picks the database's recovery posture AND tells the app its tier
+// (OPENWOP_RECOVERY_TIER), so the two start equal.
+//   small-team  — zero extra spend: Burstable SKU, one zone, 7 days of backups
+//                 (Flexible Server keeps point-in-time restore inside them).
+//   production  — General Purpose SKU, zone-redundant HA (about 2x), 30 days.
+@description('Recovery tier: small-team (no extra spend) or production (zone-redundant HA, 30 days of backups).')
+@allowed(['small-team', 'production'])
+param recoveryTier string = 'small-team'
+
+@description('Days of automated database backups (point-in-time restore window), 7 to 35. 0 = the tier\'s value (7 small-team, 30 production). A value below the tier\'s floor is raised to it.')
+@minValue(0)
+@maxValue(35)
+param dbBackupRetentionDays int = 0
+
+@description('Keep a copy of the backups in the paired region. Can only be chosen when the server is created.')
+param dbGeoRedundantBackup bool = false
+
+@description('Database high availability. Empty = the tier\'s value (Disabled small-team, ZoneRedundant production). ZoneRedundant needs a non-Burstable SKU.')
+@allowed(['', 'Disabled', 'SameZone', 'ZoneRedundant'])
+param dbHighAvailabilityMode string = ''
+
+@description('Put a CanNotDelete lock on the database server. On in every tier: it is free. Remove the lock to delete the server.')
+param dbDeleteLock bool = true
+
+var recoveryProduction = recoveryTier == 'production'
+// No tier goes below its targets: an override can raise retention, not lower it
+// under 30 days (production) or 7 days (small-team, ADR 1201 D2), and the
+// production HA mode is always ZoneRedundant (Bicep has no plan-time refusal, so
+// the floor is applied rather than checked).
+var effectiveBackupRetentionDays = recoveryProduction
+  ? max(30, dbBackupRetentionDays)
+  : (dbBackupRetentionDays == 0 ? 7 : max(7, dbBackupRetentionDays))
+var effectiveHaMode = recoveryProduction ? 'ZoneRedundant' : (empty(dbHighAvailabilityMode) ? 'Disabled' : dbHighAvailabilityMode)
+// HA needs a non-Burstable SKU, so production moves to General Purpose.
+var dbSku = recoveryProduction || effectiveHaMode != 'Disabled'
+  ? { name: 'Standard_D2ds_v4', tier: 'GeneralPurpose' }
+  : { name: 'Standard_B1ms', tier: 'Burstable' }
+
 @description('PostgreSQL administrator password. MUST be URL-safe (it is embedded in the postgres:// DSN — no + / @ : ? #) AND meet Azure complexity (upper+lower+digit). A base64url value works: openssl rand -base64 24 | tr \'+/\' \'-_\'')
 @secure()
 param dbAdminPassword string
@@ -92,19 +131,31 @@ resource vaultRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
 resource pg 'Microsoft.DBforPostgreSQL/flexibleServers@2023-06-01-preview' = {
   name: '${namePrefix}-pg-${uniqueString(resourceGroup().id)}'
   location: location
-  sku: {
-    name: 'Standard_B1ms'
-    tier: 'Burstable'
-  }
+  sku: dbSku
   properties: {
     version: '16'
     administratorLogin: dbAdminUser
     administratorLoginPassword: dbAdminPassword
     storage: { storageSizeGB: 32 }
-    // PROD-HARDENING (CC-6): eval default. For production set
-    // highAvailability.mode = 'ZoneRedundant' (with a non-Burstable SKU) so a
-    // zone loss doesn't take the database offline.
-    highAvailability: { mode: 'Disabled' }
+    // Recovery (deploy/RESTORE.md). Flexible Server always keeps automated
+    // backups and supports point-in-time restore inside this window.
+    backup: {
+      backupRetentionDays: effectiveBackupRetentionDays
+      geoRedundantBackup: dbGeoRedundantBackup ? 'Enabled' : 'Disabled'
+    }
+    // The tier chooses the mode; HA forces the General Purpose SKU above.
+    highAvailability: { mode: effectiveHaMode }
+  }
+}
+
+// Deletion protection (ADR 1201: every tier). Flexible Server has no
+// deletion-protection flag, so a management lock does the job.
+resource pgDeleteLock 'Microsoft.Authorization/locks@2020-05-01' = if (dbDeleteLock) {
+  name: '${pg.name}-no-delete'
+  scope: pg
+  properties: {
+    level: 'CanNotDelete'
+    notes: 'OpenWOP recovery tier (ADR 1201): remove this lock to delete the database server.'
   }
 }
 
@@ -180,6 +231,10 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
             { name: 'NODE_ENV', value: 'production' }
             { name: 'PORT', value: '8080' }
             { name: 'OPENWOP_DEPLOY_POSTURE', value: deployPosture }
+            // ADR 1201 — the tier this server was provisioned at. Flexible Server
+            // always keeps point-in-time restore inside the backup window.
+            { name: 'OPENWOP_RECOVERY_TIER', value: recoveryTier }
+            { name: 'OPENWOP_RECOVERY_PITR', value: 'true' }
             { name: 'OPENWOP_COOKIE_SECURE', value: 'true' }
             { name: 'OPENWOP_SURFACE_BACKEND', value: 'durable' }
             { name: 'OPENWOP_CORS_ORIGINS', value: corsOrigins }

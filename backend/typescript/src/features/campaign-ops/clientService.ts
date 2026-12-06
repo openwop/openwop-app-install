@@ -6,6 +6,7 @@
  * @see docs/adr/0921-campaign-ops-agency-client-accounts.md
  */
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { randomUUID } from 'node:crypto';
 import { createOrg, getOrg, getWorkspace, isWorkspaceRootPair } from '../../host/accessControlService.js';
 import { cleanString } from '../../host/boundedStrings.js';
@@ -23,6 +24,9 @@ const clients = new DurableCollection<ClientAccount>(
   undefined,
   (c) => c.tenantId,
 );
+declareCollection('campaign-ops:client', { // ADR 1169 P2
+  owner: 'campaign-ops', description: 'The campaign ops record of a client org: display name, status, mode, approval policy, house and synthetic flags, outside agent access and the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the client is deleted, which frees the house slot and deletes its autonomy bindings' },
+});
 
 /**
  * The house-client ADR — the one-house-client-per-workspace claim, keyed by tenant.
@@ -47,6 +51,9 @@ const housePointers = new DurableCollection<HouseClientPointer>(
   undefined,
   (p) => p.tenantId,
 );
+declareCollection('campaign-ops:house', { // ADR 1169 P2
+  owner: 'campaign-ops', description: 'The one house client pointer of a tenant: claim ids and times, the house org id and a copied brand id', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per tenant, deleted when its house client is deleted' },
+});
 
 const nowIso = (): string => new Date().toISOString();
 
@@ -172,6 +179,14 @@ export async function eraseClientCreators(tenantId: string, forms: ReadonlySet<s
     if (await clients.compareAndSwap(c, { ...c, createdBy: tombstone })) n++;
   }
   return n;
+}
+
+/** ADR 1170 P2 — read half of `eraseClientCreators`: the client accounts this
+ *  person created (same tenant, same forms). Read only. */
+export async function clientsCreatedBy(tenantId: string, forms: ReadonlySet<string>): Promise<Array<{ orgId: string; displayName: string; createdAt: string }>> {
+  return (await listClients(tenantId))
+    .filter((c) => c.tenantId === tenantId && forms.has(c.createdBy))
+    .map((c) => ({ orgId: c.orgId, displayName: c.displayName, createdAt: c.createdAt }));
 }
 
 /** Delete the campaign-ops record of a client (the org itself is accessControl's). */

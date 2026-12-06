@@ -23,10 +23,13 @@
  */
 
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
+import { HostExtValueSchemaError } from './hostExtSchema.js';
 import { revisionHashOf } from './definitionHash.js';
 import { getOwned } from './workflowOwnership.js';
 import { onWorkflowDeleted } from './workflowsRegistry.js';
 import { registerSubjectEraser } from './subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 import { ERASED, subjectKeyForms } from './subjectErasureRedaction.js';
 import type { WorkflowDefinition } from '../executor/types.js';
 import { createLogger } from '../observability/logger.js';
@@ -114,6 +117,31 @@ const store = new DurableCollection<WorkflowRevisionRecord>(
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('workflow:revision', { // ADR 1169 P2
+  owner: 'host', description: 'One stored revision of a workflow definition: content hash, the full definition, name, node count, sequence, the revision it superseded and the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the newest 50 revisions per workflow are kept, plus the published one, the head and the newest of each day; deleted with the workflow' }, references: [{ field: 'workflowId', target: 'wfreg', onDelete: 'cascade' }],
+  // ADR 1182 P5 (DOC-7) — the row shape, checked on every write (warn outside the
+  // test runner). Mirrors `WorkflowRevisionRecord`; `definition` is the wire
+  // shape and is validated where it is registered, so only its presence is checked.
+  schema: {
+    type: 'object',
+    required: ['key', 'workflowId', 'tenantId', 'revisionHash', 'definition', 'nodeCount', 'createdAt', 'seq'],
+    additionalProperties: false,
+    properties: {
+      key: { type: 'string', minLength: 1 },
+      workflowId: { type: 'string', minLength: 1 },
+      tenantId: { type: 'string', minLength: 1 },
+      revisionHash: { type: 'string', minLength: 1 },
+      definition: { type: 'object' },
+      name: { type: 'string' },
+      nodeCount: { type: 'integer', minimum: 0 },
+      createdAt: { type: 'string', minLength: 1 },
+      seq: { type: 'integer', minimum: 1 },
+      supersedes: { type: 'string' },
+      createdBy: { type: 'string' },
+      declaredFields: { type: 'array', items: { type: 'string' } },
+    },
+  },
+});
 
 // Review L2 — WORKFLOW_ID_PATTERN admits ':', so raw `${workflowId}:${hash}`
 // keys are prefix-ambiguous (`a` vs `a:b`). Encode the id component (the
@@ -134,7 +162,10 @@ const headHash = new Map<string, string>();
  * Append (idempotently) the revision for a tenant-content write. Same content
  * ⇒ same key ⇒ refresh-only upsert (no duplicate history). Never throws into
  * the write path — history must not break saves (failures are logged; the
- * pairing test + list route surface systemic breakage).
+ * pairing test + list route surface systemic breakage). ONE exception (ADR 1182
+ * P5): a `HostExtValueSchemaError`, which only enforce mode throws (the test
+ * runner, or an explicit OPENWOP_HOSTEXT_SCHEMA_MODE=enforce), so a writer that
+ * drifts from the declared row schema fails the suite that runs it.
  *
  * Concurrency (review L1, accepted): read-latest-then-put means two concurrent
  * writes can mint duplicate `seq` / fork the `supersedes` chain — the
@@ -196,6 +227,11 @@ export async function recordRevision(
     await pruneRevisions(tenantId, def.workflowId);
     return hash;
   } catch (err) {
+    // Review MEDIUM 3 (ADR 1182 P5) — a schema refusal is only ever thrown in
+    // enforce mode (the test runner, or an explicit opt-in). Swallowing it here
+    // made enforce unable to fail a drifted revision writer, so it propagates;
+    // in the default warn mode the write is stored and nothing throws.
+    if (err instanceof HostExtValueSchemaError) throw err;
     log.warn('workflow_revision_record_failed', {
       workflowId: def.workflowId,
       error: err instanceof Error ? err.message : String(err),
@@ -271,4 +307,28 @@ export async function eraseSubjectWorkflowRevisions(tenantId: string, subjectKey
 /** ADR 0464 — called from `registerHostSubjectErasers()` (one explicit boot list). */
 export function registerWorkflowRevisionErasure(): void {
   registerSubjectEraser(eraseSubjectWorkflowRevisions);
+  registerSubjectExporter(exportSubjectWorkflowRevisions, { mirrors: ['eraseSubjectWorkflowRevisions'] }); // ADR 1170 P2
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectWorkflowRevisions`,
+ * matched the SAME way (this tenant's indexed rows, `subjectKeyForms` on
+ * `createdBy`):
+ *  - `workflowRevisionsCreated`: each workflow revision the person saved: the
+ *    workflow id, revision hash, name, node count, sequence and when. The
+ *    definition is the workspace's workflow, not the person's data, and is left
+ *    out.
+ * Read only.
+ */
+export async function exportSubjectWorkflowRevisions(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const out = (await store.listForTenantIndexed(tenantId))
+    .filter((r) => r.tenantId === tenantId && !!r.createdBy && forms.has(r.createdBy))
+    .sort((a, b) => a.workflowId.localeCompare(b.workflowId) || a.seq - b.seq)
+    .map((r) => ({
+      workflowId: r.workflowId, revisionHash: r.revisionHash, ...(r.name !== undefined ? { name: r.name } : {}),
+      nodeCount: r.nodeCount, seq: r.seq, createdBy: r.createdBy, createdAt: r.createdAt,
+    }));
+  return out.length ? { workflowRevisionsCreated: out } : {};
 }

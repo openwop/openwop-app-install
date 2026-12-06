@@ -69,7 +69,7 @@ for (const sig of ['SIGTERM', 'SIGINT']) test(`owned supervisor cancels resistan
 function deployFixture(mode) {
   const f = fixture(); const repo = path.join(f.temp, 'repo'), bin = path.join(f.temp, 'bin');
   fs.mkdirSync(path.join(repo, 'scripts/lib'), { recursive: true }); fs.mkdirSync(bin);
-  for (const name of ['scripts/deploy.sh', 'scripts/lib/owned-process.mjs']) fs.copyFileSync(path.join(root, name), path.join(repo, name));
+  for (const name of ['scripts/deploy.sh', 'scripts/lib/owned-process.mjs', 'scripts/lib/deploy-rollback.sh', 'scripts/lib/firebase-identity.sh']) fs.copyFileSync(path.join(root, name), path.join(repo, name));
   for (const name of ['write-build-commit.mjs', 'check-deploy-conformance-install.mjs']) fs.writeFileSync(path.join(repo, 'scripts', name), 'process.exit(0);');
   fs.writeFileSync(path.join(repo, 'scripts/preflight-deploy.sh'), '#!/bin/bash\n[ "$TEST_MODE" != preflight-fail ]\n');
   fs.writeFileSync(path.join(repo, 'scripts/check-conformance-major2.sh'), '#!/bin/bash\nexec npm run fixture-major2\n');
@@ -95,7 +95,11 @@ function deployFixture(mode) {
 }
 for (const mode of ['frontend-fail', 'frontend-serial-fail', 'image-fail', 'image-cancel', 'major2-fail', 'major2-cancel', 'cancel', 'success', 'preflight', 'preflight-fail']) test(`actual deploy wrapper ${mode} honors build/write/cancellation boundary`, async () => {
   const f = deployFixture(mode);
-  const args = ['scripts/deploy.sh', '--ignore-hour-window'];
+  // ADR 1169: this suite is about the build/write/cancellation boundary, and its
+  // fake gcloud answers nothing, so the canary (which needs a rollback target) and
+  // the migration guard (which needs the serving commit) are opted out here. They
+  // are tested in scripts/test-healthy-deploys.mjs and test-deploy-gates.sh.
+  const args = ['scripts/deploy.sh', '--ignore-hour-window', '--no-canary', '--no-migration-guard'];
   if (!mode.startsWith('image-') && !mode.startsWith('major2-')) args.push('--skip-certify');
   if (mode === 'preflight') args.push('--preflight-only');
   const p = launch('bash', args, { cwd: f.repo, env: f.env, detached: true });

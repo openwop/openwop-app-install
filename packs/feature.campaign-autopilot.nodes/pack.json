@@ -1,15 +1,16 @@
 {
   "name": "feature.campaign-autopilot.nodes",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "kind": "node",
-  "description": "Campaign autopilot node pack (ADR 0961). `preflight` reads the typed checklist of what the run's campaign still needs; `start-stage` starts a stage (v0.1: the drafting stage) as its own campaign run. Both go through ctx.features['campaign-autopilot'], which takes the campaign only from the run's own tag, never an input. While a blocking preflight item is missing the run waits on a checklist card (a clarification interrupt) until \"Check again\" finds it ready (1.1.0, ADR 0961 P1).",
+  "description": "Campaign autopilot node pack (ADR 0961). `preflight` reads the typed checklist of what the run's campaign still needs; `start-stage` starts a stage (v0.1: the drafting stage) as its own campaign run. Both go through ctx.features['campaign-autopilot'], which takes the campaign only from the run's own tag, never an input. While a blocking preflight item is missing the run waits on a checklist card (a clarification interrupt) until \"Check again\" finds it ready (1.1.0, ADR 0961 P1). The launch run (1.3.0, ADR 1154 D8): `launch-check` refuses a campaign whose drafts are not approved, `launch-ads` asks to turn on each paused platform campaign through the ads.launch spend gate, `launch-pages` submits each drafted landing page for review (approving it publishes it), `launch-emails` submits each draft email campaign for send review marked send-on-approval (approving it sends it), and `mark-active` sets the campaign active. The run itself never publishes or sends; a person approves each.",
   "author": "OpenWOP App",
   "license": "Apache-2.0",
   "keywords": [
     "feature",
     "campaign-studio",
     "campaign-autopilot",
-    "preflight"
+    "preflight",
+    "launch"
   ],
   "engines": {
     "openwop": ">=1.0.0 <3.0.0"
@@ -29,6 +30,53 @@
       "version": "1.0.0",
       "label": "Campaign autopilot: Start stage",
       "description": "Starts one autopilot stage as its own campaign run, tagged with the same campaign (role `stage`), and completes with that run's id. config.stage names the stage (`drafts`: the campaign spine, which drafts the messaging kernel and every channel behind their review gates). Inputs: { provider?, model? }. Output: { stage, runId, workflowId }. A retry resolves the same run; a replay starts nothing.",
+      "category": "integration",
+      "role": "side-effect",
+      "capabilities": []
+    },
+    {
+      "typeId": "feature.campaign-autopilot.nodes.launch-check",
+      "version": "1.0.0",
+      "label": "Campaign launch: Check",
+      "description": "Reads the launch plan of the run's campaign: blockers (a channel whose newest run is drafting, awaiting review or rejected; a completed or archived campaign), the paused platform campaigns to turn on, and the channels handed off as drafts. Read-only. Fails typed `launch_not_ready` with the blockers. Output: { plan }.",
+      "category": "data",
+      "role": "read",
+      "capabilities": []
+    },
+    {
+      "typeId": "feature.campaign-autopilot.nodes.launch-ads",
+      "version": "1.0.0",
+      "label": "Campaign launch: Turn on ads",
+      "description": "Asks to turn on each paused platform campaign of the run's campaign through ctx.ads.setDeliveryStatus (status active), which the host gates as ads.launch: caps first, then the spend approval. Waits on a pending approval. A writer that is not sandbox-verified, or a missing connection, leaves the ad paused and is reported in notActivated; a refusal or a failure fails the step. Output: { activated[], notActivated[], total }.",
+      "category": "integration",
+      "role": "action",
+      "capabilities": [
+        "side-effectful"
+      ]
+    },
+    {
+      "typeId": "feature.campaign-autopilot.nodes.launch-pages",
+      "version": "1.0.0",
+      "label": "Campaign launch: Submit landing pages",
+      "description": "Submits each landing page the campaign's channel runs drafted for review, through ctx.features.cms.submitPage (the same approval path as the editor's Submit). Approving a submitted page publishes it; this node never publishes. A page already in review or published is left as it is. Output: { submitted[], unchanged[], failed[] }; skipped when the CMS surface is absent.",
+      "category": "integration",
+      "role": "side-effect",
+      "capabilities": []
+    },
+    {
+      "typeId": "feature.campaign-autopilot.nodes.launch-emails",
+      "version": "1.0.0",
+      "label": "Campaign launch: Submit emails",
+      "description": "Submits each draft email campaign of the run's campaign for send review through ctx.features.email.submitForReview with sendOnApproval, so approving the review sends it under the approver's own connection. This node never approves or sends. A campaign already in review, approved or sent is left as it is; one that cannot be submitted is listed in failed. Output: { submitted[], unchanged[], failed[] }; skipped when Email is off.",
+      "category": "integration",
+      "role": "side-effect",
+      "capabilities": []
+    },
+    {
+      "typeId": "feature.campaign-autopilot.nodes.mark-active",
+      "version": "1.0.0",
+      "label": "Campaign launch: Mark active",
+      "description": "Sets the run's campaign status to active. Only the launch run may; an active campaign is unchanged and a completed or archived one is refused. Output: { status, changed }.",
       "category": "integration",
       "role": "side-effect",
       "capabilities": []

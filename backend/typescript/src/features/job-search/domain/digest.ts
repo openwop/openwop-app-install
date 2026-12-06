@@ -17,6 +17,7 @@
  * evidence for an application silently drift after the fact.
  */
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { registerRetentionPurger, purgeRowsByAge } from '../../../host/retentionPurger.js';
 
 /** What the JD says about sponsoring a work visa. `silent` is a FIRST-CLASS
@@ -68,6 +69,9 @@ export const jobDigests = new DurableCollection<JobDigest>(
   undefined,
   (d) => d.tenantId,
 );
+declareCollection('job-search:digest', { // ADR 1169 P2
+  owner: 'job-search', description: 'One parsed version of a job posting attached to a deal: title, company, location, skills, requirements, sponsorship and clearance quotes, salary and source URL', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant internal retention policy, when set, purges digests older than it, and deleting the deal deletes its digests' }, references: [{ field: 'dealId', target: 'crm:deal', onDelete: 'cascade' }],
+});
 
 // JS-DATA-5 (resolved-by-doctrine + retention). A digest is a parsed JOB
 // POSTING attached to a tenant deal — a business record about the job, not

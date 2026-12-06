@@ -16,9 +16,11 @@
 
 import { createHash } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { cleanContent, cleanString, optionalCleanString } from '../../host/boundedStrings.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
+import { tombstoneSubjectFields } from '../../host/subjectFieldTombstone.js';
 
 export const VOC_SENTIMENTS = ['pain', 'desire', 'objection', 'praise'] as const;
 export type VocSentiment = (typeof VOC_SENTIMENTS)[number];
@@ -59,7 +61,19 @@ export interface VocEvidence {
 // PII posture (ADR 0403 matrix row 8): a VOC quote can name a real person.
 declarePiiFields('campaign-brief.voc-evidence', ['quote']);
 
+// The constructor below spells its key inline: the teardown-reachability gate reads
+// the constructor's key text for `.tenantId`. Keep the two formulas the same.
+const evidenceKey = (e: VocEvidence): string => `${e.tenantId}::${e.briefId}::${e.id}`;
 const evidence = new DurableCollection<VocEvidence>('campaign-brief:voc-evidence', (e) => `${e.tenantId}::${e.briefId}::${e.id}`);
+declareCollection('campaign-brief:voc-evidence', { // ADR 1169 P2
+  owner: 'campaign-brief', description: 'A voice of customer quote extracted for a brief, with its source document locator, theme, sentiment, persona hint and the creating user', tenantKey: 'id-prefix', pii: ['createdBy', 'quote', 'personaHint'], erasure: 'tenant-only', retention: { kind: 'permanent', reason: 'kept until a user deletes the evidence or its brief' }, references: [{ field: 'briefId', target: 'campaign-brief:brief', onDelete: 'cascade' }],
+});
+
+/** Census wave F — subject erasure keeps the evidence and tombstones who saved it.
+ *  A third party's words in `quote` are not this subject's id and stay (stated limit). */
+export async function tombstoneVocActors(tenantId: string, forms: ReadonlySet<string>): Promise<number> {
+  return tombstoneSubjectFields(evidence, evidenceKey, tenantId, forms, ['createdBy'], { list: 'key-prefix' });
+}
 
 const QUOTE_MAX = 2000;
 const THEME_MAX = 200;
@@ -200,4 +214,9 @@ export async function deleteVocForBrief(tenantId: string, briefId: string): Prom
 /** Test-only. */
 export async function __resetVocStore(): Promise<void> {
   await evidence.__clear();
+}
+
+/** ADR 1170 P2 — the rows `eraseCampaignBriefSubject` re-attributes, for the access export. */
+export async function listEvidenceAuthoredBy(tenantId: string, forms: ReadonlySet<string>): Promise<unknown[]> {
+  return (await evidence.listByPrefix(`${tenantId}::`)).filter((r) => forms.has(r.createdBy));
 }

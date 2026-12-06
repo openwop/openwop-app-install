@@ -19,12 +19,14 @@
  * @see docs/adr/0044-twin-cross-subject-recall.md
  */
 
+import { declareCollection } from './dataCatalog.js';
 import { DurableCollection } from './hostExtPersistence.js';
 import { OpenwopError } from '../types.js';
 import type { Storage } from '../storage/storage.js';
 import { getAgentProfile, setAgentTwin } from './agentProfileService.js';
 import { getRosterEntry } from './rosterService.js';
 import { registerSubjectEraser } from './subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 import { subjectKeyForms } from './subjectErasureRedaction.js';
 
 export type TwinScope = 'memory' | 'knowledge';
@@ -72,6 +74,10 @@ export interface TwinGrant {
 // had to be written by hand. Armed in the same change as the tenancy fix, per the
 // GEN-TWIN-1 ordering constraint.
 const grants = new DurableCollection<TwinGrant>('twin-grant', (g) => g.key, undefined, (g) => g.tenantId);
+declareCollection('twin-grant', { // ADR 1169 P2
+  owner: 'host', description: 'A grant from a user letting a roster agent act as their digital twin, with scopes and status', tenantKey: 'indexed', pii: ['grantedByUserId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept while the grant exists; a revoked grant stays as the consent record; erased with the user' },
+});
+
 const grantKey = (tenantId: string, agentId: string, userId: string): string => `${tenantId}:${agentId}:${userId}`;
 
 function nowIso(): string { return new Date().toISOString(); }
@@ -230,6 +236,16 @@ export async function eraseSubjectTwinGrants(tenantId: string, subjectKey: strin
  *  reference). Called from the host-erasers boot step (host/hostSubjectErasers.ts). */
 export function registerTwinErasure(): void {
   registerSubjectEraser(eraseSubjectTwinGrants);
+  registerSubjectExporter(exportSubjectTwinGrants, { mirrors: ['eraseSubjectTwinGrants'] });
+}
+
+/** ADR 1170 — the twin grants the subject issued, for the access export: exactly
+ *  the rows `eraseSubjectTwinGrants` deletes. */
+export async function exportSubjectTwinGrants(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const rows = (await grants.listByPrefix(`${tenantId}:`)).filter((g) => forms.has(g.grantedByUserId));
+  return rows.length ? { twinGrants: rows } : {};
 }
 
 /** The ACTIVE grant for (agent, user), or null. The fail-closed gate Phase-2

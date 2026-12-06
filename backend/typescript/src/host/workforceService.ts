@@ -18,6 +18,7 @@
 import { createHash } from 'node:crypto';
 import { insertRunWithStartContext } from './runInsert.js';
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { CAS_RETRIES, entityEtag, staleWriteError } from './entityVersion.js';
 import { createLogger } from '../observability/logger.js';
 import type { Storage } from '../storage/storage.js';
@@ -53,6 +54,9 @@ const WEEKS = 6;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 const workforces = new DurableCollection<Workforce>('workforce', (w) => w.workforceId);
+declareCollection('workforce', { // ADR 1169 P2
+  owner: 'host', description: 'One seeded workforce template shared by every tenant: business function, purpose, autonomy level, agents, workflow catalog and decision boundaries', tenantKey: 'host-global', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'authored seed data reconciled from seed-data/workforces.json' },
+});
 
 const seedDefs = workforceSeed as unknown as Workforce[];
 
@@ -77,6 +81,9 @@ const statusOverlays = new DurableCollection<WorkforceStatusOverlay>(
   undefined,
   (o) => o.tenantId,
 );
+declareCollection('workforce-status', { // ADR 1169 P2
+  owner: 'host', description: 'One tenant cutover status (shadow, pilot, production) for a shared workforce', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'tenant decision, kept until the workforce demo data is cleared' }, references: [{ field: 'workforceId', target: 'workforce', onDelete: 'keep' }],
+});
 
 function withTenantStatus(wf: Workforce, overlay: WorkforceStatusOverlay | null | undefined): Workforce {
   return overlay ? { ...wf, status: overlay.status } : wf;
@@ -284,7 +291,9 @@ export async function seedWorkforceHistory(
     // Bulk-append every run's events in ONE round-trip (was N per-event appends —
     // ~3000 sequential Cloud SQL writes, the dominant reseed cost). appendEventsBatch
     // assigns the same monotonic per-run sequence, so the result is identical.
-    await storage.appendEventsBatch(history.runs.flatMap((gr) => gr.events));
+    // OUT-1 (ADR 1186, grade-data): the history is fabricated demo data, so it
+    // writes no analytics outbox rows — they would read as real run outcomes.
+    await storage.appendEventsBatch(history.runs.flatMap((gr) => gr.events), { analytics: 'skip' });
     seededWorkforces++;
     seededRuns += history.runs.length;
     log.info('workforce_history_seeded', {

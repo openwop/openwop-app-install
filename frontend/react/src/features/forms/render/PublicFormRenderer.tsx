@@ -506,6 +506,8 @@ export function PublicFormRenderer({ formId, context, onSubmitted, renderUnavail
           ...(err ? { error: err } : {}),
           // ADR 0951 D2 — the replay recorder refuses any page carrying this attribute.
           ...(f.sensitivity ? { 'data-owx-sensitivity': f.sensitivity } : {}),
+          // Issue 6237 (WCAG 1.3.5) — the authored autofill purpose.
+          ...(f.autocomplete && f.type !== 'checkbox' ? { autoComplete: f.autocomplete } : {}),
         };
         const onBlur = (): void => onBlurField(f.key);
         const ref = (el: HTMLElement | null): void => { controlRefs.current[f.key] = el; };

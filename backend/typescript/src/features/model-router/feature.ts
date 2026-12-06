@@ -16,7 +16,8 @@
 import type { BackendFeature } from '../types.js';
 import { registerModelRouterRoutes } from './routes.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
-import { eraseRouterConfigSubject } from './configService.js';
+import { registerSubjectExporter } from '../../host/subjectExport.js';
+import { eraseRouterConfigSubject, exportRouterConfigSubject } from './configService.js';
 
 export const modelRouterFeature: BackendFeature = {
   id: 'model-router',
@@ -24,6 +25,7 @@ export const modelRouterFeature: BackendFeature = {
     registerModelRouterRoutes(deps);
     // MR66CD-8 — `updatedBy` is tombstoned on a subject erasure (ADR 0464).
     registerSubjectEraser(eraseRouterConfigSubject);
+    registerSubjectExporter(exportRouterConfigSubject, { mirrors: ['eraseRouterConfigSubject'] });
   },
   toggleDefault: {
     id: 'model-router',

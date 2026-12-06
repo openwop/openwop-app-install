@@ -424,6 +424,11 @@ export default defineConfig(({ mode }) => {
               // ADR 1031 — an adopter's `src/adopter/features/<id>/` catalogs split the same way.
               const lazyFeature = n.match(/\/src\/(?:adopter\/)?features\/([^/]+)\/i18n\/(?:pt-BR|fr|es)\.ts$/);
               if (lazyFeature && !['comments', 'cad', 'campaign-studio'].includes(lazyFeature[1]!)) return undefined;
+              // The deferred AREA catalogs leave the locale chunk too, as they leave
+              // `i18n` for `en` below (2026-11-30: `i18n-fr` had reached the 150 kB
+              // chunk ceiling). Keep in sync with LAZY_AREA_NAMESPACES in
+              // src/i18n/resources.ts — namespaceSplit.test.ts pins the lists together.
+              if (/\/src\/(featureToggles|assistantAction|workforces|settings)\/i18n\/(?:pt-BR|fr|es)\.ts$/.test(n)) return undefined;
               const lazy = n.match(/\/i18n\/(?:locales\/)?(pt-BR|fr|es)(?:\/|\.ts$)/);
               if (lazy) return `i18n-${lazy[1]}`;
             }

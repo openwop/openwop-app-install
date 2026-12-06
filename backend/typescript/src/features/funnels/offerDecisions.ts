@@ -24,6 +24,7 @@
  */
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { readSessionSecret } from '../../middleware/cookieSession.js';
 import { registerDefaultWindowSweep } from '../../host/retentionPurger.js';
 import { resolveNextStepIx, type StepOutcome } from './funnelRouting.js';
@@ -83,6 +84,9 @@ export interface OfferDecision {
 }
 
 const decisions = new DurableCollection<OfferDecision>('funnels:offer-decision', (d) => d.key, undefined, (d) => d.tenantId);
+declareCollection('funnels:offer-decision', { // ADR 1169 P2
+  owner: 'funnels', description: 'The one recorded decision (charging, accepted or declined) on an upsell or downsell step for one paid parent order, with the child order it created', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 90 }, references: [{ field: 'parentOrderId', target: 'commerce:order', onDelete: 'keep' }, { field: 'childOrderId', target: 'commerce:order', onDelete: 'keep' }, { field: 'funnelId', target: 'funnels:funnel', onDelete: 'keep' }, { field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }],
+});
 const keyOf = (tenantId: string, parentOrderId: string, funnelId: string, stepId: string): string =>
   `${tenantId}::${parentOrderId}::${funnelId}::${stepId}`;
 

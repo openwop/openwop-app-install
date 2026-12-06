@@ -20,6 +20,7 @@
  * without an API change.
  */
 import { randomUUID } from 'node:crypto';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { OpenwopError } from '../../types.js';
 import { cleanString } from '../../host/boundedStrings.js';
@@ -53,6 +54,9 @@ export interface PriceList {
 }
 
 const priceLists = new DurableCollection<PriceList>('commerce:price-list', (p) => p.priceListId, undefined, (p) => p.tenantId);
+declareCollection('commerce:price-list', { // ADR 1169 P2
+  owner: 'commerce', description: 'A buyer-specific price list of a merchant org: product prices, assigned contact and company ids, priority, assortment flag and the creating user', tenantKey: 'indexed', pii: ['assignment', 'createdBy'], erasure: 'tenant-only', retention: { kind: 'permanent', reason: 'kept until an operator deletes it; no eraser removes a contact id from its assignment' },
+});
 
 export async function listPriceLists(tenantId: string, orgId: string): Promise<PriceList[]> {
   return (await priceLists.listForTenantIndexed(tenantId))
@@ -224,3 +228,13 @@ export async function resolveSellable(
   return carried ? { sellable: true, reason: 'in-assortment' } : { sellable: false, reason: 'not-in-assortment' };
 }
 
+/** Data A+ assessment — redact an erased person's user id in `createdBy`; the row
+ *  stays (the org's commercial record). Called by the commerce subject eraser. */
+export async function scrubPriceListCreator(tenantId: string, matches: (id: string) => boolean, marker: string): Promise<number> {
+  let n = 0;
+  for (const row of await priceLists.listForTenantIndexed(tenantId)) {
+    const v = row.createdBy;
+    if (typeof v === 'string' && v !== marker && matches(v)) { await priceLists.put({ ...row, createdBy: marker }); n += 1; }
+  }
+  return n;
+}

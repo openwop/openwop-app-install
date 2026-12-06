@@ -18,6 +18,8 @@
  */
 import { createHash } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
+import { declarePiiFields } from '../../host/dataClassification.js';
 import { cleanString } from '../../host/boundedStrings.js';
 import { OpenwopError } from '../../types.js';
 import { resolveAgentIdentity } from '../../host/agentIdentity.js';
@@ -37,6 +39,11 @@ const bindings = new DurableCollection<ClientAgentBinding>(
   undefined,
   (b) => b.tenantId,
 );
+declareCollection('campaign-ops:agent-binding', { // ADR 1169 P2
+  owner: 'campaign-ops', description: 'A client agent binding: the pinned agent, an optional workflow and node, the bound agent, an optional model with a stored key ref, and the last editor', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the binding' },
+});
+// Census wave E (ADR 0464 §9): eraseAgentBindingEditors re-attributes it.
+declarePiiFields('campaign-ops:agent-binding', ['updatedBy'], { maskGloballyByFieldName: false });
 
 const ID_MAX = 200;
 const MODEL_MAX = 200;
@@ -187,6 +194,14 @@ export async function eraseAgentBindingEditors(tenantId: string, forms: Readonly
     if (await bindings.compareAndSwap(b, { ...b, updatedBy: tombstone })) n++;
   }
   return n;
+}
+
+/** ADR 1170 P2 — read half of `eraseAgentBindingEditors`: bindings this person
+ *  last saved. Never the model's `credentialRef`. Read only. */
+export async function agentBindingsEditedBy(tenantId: string, forms: ReadonlySet<string>): Promise<Array<{ orgId: string; bindingId: string; pinnedAgentId: string; agentId: string; updatedAt: string }>> {
+  return (await bindings.listForTenantIndexed(tenantId))
+    .filter((b) => b.tenantId === tenantId && forms.has(b.updatedBy))
+    .map((b) => ({ orgId: b.orgId, bindingId: b.bindingId, pinnedAgentId: b.pinnedAgentId, agentId: b.agentId, updatedAt: b.updatedAt }));
 }
 
 // ADR 0499 — a binding can name a stored key, so deleting that key must SEE it

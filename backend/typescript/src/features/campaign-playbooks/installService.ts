@@ -15,6 +15,7 @@
  */
 import Ajv2020, { type ValidateFunction } from 'ajv/dist/2020.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { instantiateOwnedChain } from '../../host/chainInstantiation.js';
 import { revisionHashOf } from '../../host/definitionHash.js';
 import { OpenwopError } from '../../types.js';
@@ -33,6 +34,12 @@ import type { ConfigLayer, InstallationDrift, PlaybookAgencyLayer, PlaybookInsta
 const log = createLogger('features.campaign-playbooks.install');
 
 const installs = new DurableCollection<PlaybookInstallation>('campaign-playbooks:install', (i) => i.key, undefined, (i) => i.tenantId);
+declareCollection('campaign-playbooks:install-by-workflow', { // ADR 1169 P2
+  owner: 'campaign-playbooks', description: 'The index from an installed workflow to its org and playbook', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'no delete path in code' },
+});
+declareCollection('campaign-playbooks:install', { // ADR 1169 P2
+  owner: 'campaign-playbooks', description: 'A playbook installation for one client org: status, pinned version, hash, workflow, config layers, ring, pending upgrade, history and the installing user', tenantKey: 'indexed', pii: ['installedBy', 'history', 'pendingUpgrade'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no delete path in code' },
+});
 const byWorkflow = new DurableCollection<PlaybookWorkflowIndex>('campaign-playbooks:install-by-workflow', (i) => i.key, undefined, (i) => i.tenantId);
 
 const installKey = (tenantId: string, orgId: string, playbookId: string): string => `${tenantId}::${orgId}::${playbookId}`;
@@ -102,6 +109,9 @@ export function mergeSlots(client: ConfigLayer | undefined, agency?: ConfigLayer
 
 // ── D3 layer 1 — the agency's values per playbook ─────────────────────────────
 const agencyLayers = new DurableCollection<PlaybookAgencyLayer>('campaign-playbooks:agency-layer', (a) => a.key, undefined, (a) => a.tenantId);
+declareCollection('campaign-playbooks:agency-layer', { // ADR 1169 P2
+  owner: 'campaign-playbooks', description: 'The agency config layer of a playbook with the last editor', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no delete path in code' },
+});
 
 export async function getAgencyLayer(tenantId: string, playbookId: string): Promise<PlaybookAgencyLayer | null> {
   const row = await agencyLayers.get(`${tenantId}::${playbookId}`);
@@ -344,6 +354,30 @@ export async function listPlaybookInstallations(tenantId: string, playbookId: st
 export const ringOf = (row: PlaybookInstallation): PlaybookRing => row.ring ?? 'general';
 
 /** ADR 0464 — a person's erasure tombstones who installed; the installation stays. */
+/** ADR 1170 P2 — the read half of `eraseInstallers`: each installation a form
+ *  installed, upgraded or has a pending upgrade on (only the person's own history
+ *  entries; an installer who is someone else is `other-participant`), and each
+ *  agency layer a form last saved. The layer values are configuration and stay out. */
+export async function installerRows(tenantId: string, forms: ReadonlySet<string>): Promise<{
+  installs: Array<Record<string, unknown>>;
+  agencyLayers: Array<{ playbookId: string; updatedBy: string; updatedAt: string }>;
+}> {
+  const mask = (s: string): string => (forms.has(s) ? s : 'other-participant');
+  const i = (await installs.listForTenant(tenantId))
+    .filter((r) => r.tenantId === tenantId && (forms.has(r.installedBy) || r.history.some((h) => forms.has(h.by)) || (r.pendingUpgrade !== undefined && forms.has(r.pendingUpgrade.by))))
+    .sort((a, b) => a.claimedAt.localeCompare(b.claimedAt) || a.key.localeCompare(b.key))
+    .map((r) => ({
+      orgId: r.orgId, playbookId: r.playbookId, pinnedVersion: r.pinnedVersion, installedBy: mask(r.installedBy), claimedAt: r.claimedAt,
+      history: r.history.filter((h) => forms.has(h.by)).map((h) => ({ version: h.version, at: h.at, by: h.by })),
+      ...(r.pendingUpgrade !== undefined && forms.has(r.pendingUpgrade.by) ? { pendingUpgrade: { version: r.pendingUpgrade.version, at: r.pendingUpgrade.at, by: r.pendingUpgrade.by } } : {}),
+    }));
+  const a = (await agencyLayers.listForTenant(tenantId))
+    .filter((r) => r.tenantId === tenantId && forms.has(r.updatedBy))
+    .sort((x, y) => x.updatedAt.localeCompare(y.updatedAt) || x.playbookId.localeCompare(y.playbookId))
+    .map((r) => ({ playbookId: r.playbookId, updatedBy: r.updatedBy, updatedAt: r.updatedAt }));
+  return { installs: i, agencyLayers: a };
+}
+
 export async function eraseInstallers(tenantId: string, forms: ReadonlySet<string>, tombstone: string): Promise<number> {
   return (await redactRows(installs, tenantId, (r) => {
     const touches = forms.has(r.installedBy) || r.history.some((h) => forms.has(h.by)) || (r.pendingUpgrade !== undefined && forms.has(r.pendingUpgrade.by));

@@ -8,6 +8,7 @@
 import { randomUUID, createHash } from 'node:crypto';
 import { OpenwopError } from '../../types.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { looksLikePiiName } from '../../host/dataClassification.js';
 import { registerRetentionPurger, purgeRowsByAge } from '../../host/retentionPurger.js';
 import { validateEvent } from './eventSchemaService.js';
@@ -264,6 +265,9 @@ registerRetentionPurger({
 const watermarks = new DurableCollection<{ tenantId: string; purgedBefore: string }>(
   'cdp:retention-watermark', (w) => w.tenantId, undefined, (w) => w.tenantId,
 );
+declareCollection('cdp:retention-watermark', { // ADR 1169 P2
+  owner: 'cdp', description: 'Per tenant, the newest retention cutoff admitted for collected event deletion, so rollups report partial coverage', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per tenant, advanced in place and never deleted' },
+});
 
 async function advanceRetentionWatermark(tenantId: string, cutoffIso: string): Promise<void> {
   for (let attempt = 0; attempt < 5; attempt++) {

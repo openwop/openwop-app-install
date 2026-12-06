@@ -13,7 +13,9 @@
  */
 
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { OpenwopError } from '../../../types.js';
+import { deletePendingPushesForEvent } from '../pendingPush.js';
 
 export interface MarketingEvent {
   /** `${tenantId}:${provider}:${providerEventId}` — TENANT-scoped so two tenants
@@ -43,6 +45,9 @@ function isMarketingEvent(v: unknown): MarketingEvent | null {
 }
 
 const events = new DurableCollection<MarketingEvent>('webinars:event', (e) => e.eventId, isMarketingEvent, (e) => e.tenantId);
+declareCollection('webinars:event', { // ADR 1169 P2
+  owner: 'webinars', description: 'A provider webinar tracked by an org: provider and provider event id, title, start, the connection it syncs through, the bound registration form and the journey enrolled on attendance', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'no delete path in code' }, references: [{ field: 'formId', target: 'forms:def', onDelete: 'unlink' }, { field: 'connectionId', target: 'connections:connection', onDelete: 'keep' }],
+});
 
 export function marketingEventId(tenantId: string, provider: string, providerEventId: string): string {
   return `${tenantId}:${provider}:${providerEventId}`;
@@ -132,9 +137,22 @@ export async function upsertMarketingEvent(input: {
   throw new OpenwopError('conflict', 'The webinar changed while it was being saved. Try again.', 409, { reason: 'event_write_contended' });
 }
 
+/**
+ * Delete a webinar and what hangs off it (ADR 1169 RI-10): every form binding
+ * that registers people into it, its queued registrant pushes (raw emails), and
+ * its sync cooldown row. Without this, a bound form kept "registering" people
+ * into a webinar that no longer exists. The event row goes last, so a failure
+ * part-way leaves the event in place for a retry to finish.
+ */
 export async function deleteMarketingEvent(tenantId: string, orgId: string, eventId: string): Promise<boolean> {
   const e = await getMarketingEvent(tenantId, orgId, eventId);
   if (!e) return false;
+  for (const b of await formBindings.listForTenantIndexed(tenantId)) {
+    if (b.tenantId === tenantId && b.eventId === eventId) await formBindings.delete(b.formId);
+  }
+  await deletePendingPushesForEvent(tenantId, orgId, eventId);
+  const { releaseWebinarSyncClaim } = await import('../webinarSyncService.js');
+  await releaseWebinarSyncClaim(tenantId, orgId, eventId);
   return events.delete(eventId);
 }
 
@@ -153,6 +171,9 @@ async function clearEventForm(tenantId: string, orgId: string, eventId: string, 
 
 interface FormBinding { formId: string; tenantId: string; orgId: string; eventId: string; connectionId?: string }
 const formBindings = new DurableCollection<FormBinding>('webinars:form-binding', (b) => b.formId, undefined, (b) => b.tenantId);
+declareCollection('webinars:form-binding', { // ADR 1169 P2
+  owner: 'webinars', description: 'The binding of a registration form to the webinar it registers people into, with the connection the push goes through', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept until the form is unbound, rebound or deleted, or its webinar is deleted' }, references: [{ field: 'formId', target: 'forms:def', onDelete: 'cascade' }, { field: 'eventId', target: 'webinars:event', onDelete: 'cascade' }],
+});
 
 export async function bindFormToEvent(tenantId: string, orgId: string, formId: string, eventId: string, connectionId?: string): Promise<void> {
   // R2 WB-SP-3 — a rebind SUPERSEDES in both directions:

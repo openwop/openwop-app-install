@@ -49,6 +49,7 @@
 # Exit 0 = safe to deploy.
 
 set -uo pipefail
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/firebase-identity.sh"
 
 BASE="${BASE:-https://app.openwop.dev}"
 ALLOW_UNVERIFIED=0
@@ -563,7 +564,7 @@ elif command -v firebase >/dev/null 2>&1 && [ -n "${OPENWOP_DEPLOY_FIREBASE_PROJ
   fi
   if [ "$adc_error" -eq 1 ]; then
     fail=1
-  elif fb_out=$(firebase projects:list ${FB_ARGS[@]+"${FB_ARGS[@]}"} 2>&1); then
+  elif fb_out=$(openwop_firebase projects:list ${FB_ARGS[@]+"${FB_ARGS[@]}"} 2>&1); then
     # Match the project id as a whole token, so a longer id that merely CONTAINS
     # it does not read as a hit.
     if grep -qE "(^|[^A-Za-z0-9_.-])$(printf '%s' "$OPENWOP_DEPLOY_FIREBASE_PROJECT" | sed 's/[][\.^$*+?(){}|/-]/\\&/g')([^A-Za-z0-9_.-]|\$)" <<<"$fb_out"; then

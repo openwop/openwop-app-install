@@ -17,16 +17,19 @@
 
 import { randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { appendStrategyRevision, deleteStrategyRevisions } from './revisions.js';
 import { computeStrategyProgress, listCheckInsByStrategy, deleteCheckInsFor } from './checkIns.js';
 import { OpenwopError } from '../../types.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
 import { createLogger } from '../../observability/logger.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
-import { subjectKeyForms, ERASED_USER_REF } from '../../host/subjectErasureRedaction.js';
-import { eraseCheckInSubject } from './checkIns.js';
-import { eraseRevisionSubject } from './revisions.js';
-import { eraseCadenceSubject } from './cadence.js';
+import { subjectKeyForms, ERASED_USER_REF, freeTextMentionForms, mentionsSubject } from '../../host/subjectErasureRedaction.js';
+import { redactStrategyText, strategyTextMentions, STRATEGY_TEXT_FIELDS } from './erasureText.js';
+import type { SubjectExportSections } from '../../host/subjectExport.js';
+import { eraseCheckInSubject, listCheckInsForSubjectExport } from './checkIns.js';
+import { eraseRevisionSubject, listRevisionsForSubjectExport } from './revisions.js';
+import { eraseCadenceSubject, getCadenceForSubjectExport } from './cadence.js';
 import { cleanString, optionalCleanString } from '../../host/boundedStrings.js';
 import { resolveEffectiveAccess, type Scope } from '../../host/accessControlService.js';
 import { getProject, resolveProjectAccess } from '../projects/projectsService.js';
@@ -67,6 +70,9 @@ const log = createLogger('features.strategy');
 declarePiiFields('strategy.record', ['summary', 'rationale', 'accountableExecutive']);
 
 const strategies = new DurableCollection<Strategy>('strategy:record', (s) => `${s.tenantId}::${s.id}`);
+declareCollection('strategy:record', { // ADR 1169 P2
+  owner: 'strategy', description: 'A strategy: narrative summary and rationale, objectives and key results, initiatives and their owners, horizon, status, links, the owner, the accountable executive and the creating user', tenantKey: 'id-prefix', pii: ['createdBy', 'ownerUserId', 'initiatives', 'summary', 'rationale', 'accountableExecutive'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'long-lived planning data; delete archives, and only a hard delete removes the row' },
+});
 
 /** Test-only: drop all strategy rows. */
 export async function __clearStrategies(): Promise<void> {
@@ -617,7 +623,7 @@ export async function archiveStrategy(tenantId: string, id: string, actor?: stri
 /** The subject-erasure redaction of ONE strategy row (pure). */
 function redactStrategySubject(s: Strategy, forms: ReadonlySet<string>): Strategy {
   return {
-    ...s,
+    ...redactStrategyText(s, freeTextMentionForms(forms)),
     ...(forms.has(s.createdBy) ? { createdBy: ERASED_USER_REF } : {}),
     ...(s.ownerUserId !== undefined && forms.has(s.ownerUserId) ? { ownerUserId: ERASED_USER_REF } : {}),
     initiatives: s.initiatives.map((i) => (i.ownerUserId !== undefined && forms.has(i.ownerUserId) ? { ...i, ownerUserId: ERASED_USER_REF } : i)),
@@ -626,10 +632,14 @@ function redactStrategySubject(s: Strategy, forms: ReadonlySet<string>): Strateg
 
 export async function eraseSubjectStrategy(tenantId: string, subjectKey: string): Promise<void> {
   const forms = subjectKeyForms(subjectKey).forms;
+  const mention = freeTextMentionForms(forms);
   for (const s of await strategies.list()) {
     if (s.tenantId !== tenantId) continue;
-    const next = { ...s };
-    let touched = false;
+    // ADR 1169/1170 CAT-9 — summary / rationale / accountableExecutive that
+    // mention the subject (see `erasureText.ts`).
+    const textHit = strategyTextMentions(s, mention);
+    const next = textHit ? redactStrategyText(s, mention) : { ...s };
+    let touched = textHit;
     if (forms.has(s.createdBy)) { next.createdBy = ERASED_USER_REF; touched = true; }
     if (s.ownerUserId !== undefined && forms.has(s.ownerUserId)) { next.ownerUserId = ERASED_USER_REF; touched = true; }
     const initiatives = s.initiatives.map((i) => {
@@ -643,11 +653,15 @@ export async function eraseSubjectStrategy(tenantId: string, subjectKey: string)
     // (the redaction is a function of the CURRENT row, so a retry is safe).
     let base: Strategy | null = s;
     let row: Strategy = { ...next, initiatives };
+    let written: Strategy | null = null;
     for (let attempt = 0; base && attempt < 5; attempt++) {
-      if (await strategies.compareAndSwap(base, row)) break;
+      if (await strategies.compareAndSwap(base, row)) { written = row; break; }
       base = await getStrategy(tenantId, s.id);
       if (base) row = redactStrategySubject(base, forms);
     }
+    // The strategy's knowledge-base document copies summary and rationale, so it
+    // is re-indexed from the redacted row (best-effort; the row is the record).
+    if (written && textHit) await indexStrategy(tenantId, written, written.createdBy).catch(() => {});
   }
   await eraseCheckInSubject(tenantId, forms);
   await eraseRevisionSubject(tenantId, forms);
@@ -1116,4 +1130,54 @@ async function strategyContextAllowed(tenantId: string, subject: string | undefi
 export async function buildStrategyContextBlock(tenantId: string, strategyIds: string[], subject: string | undefined): Promise<{ block: string | null; droppedNonAuthz: number }> {
   const { entries, droppedNonAuthz } = await resolveStrategyContextRefs(tenantId, strategyIds, subject);
   return { block: formatStrategyContextBlock(entries), droppedNonAuthz };
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectStrategy`, matched the
+ * SAME way (`subjectKeyForms` on the same fields, and the same three sub-stores).
+ * A strategy is a business record and the eraser severs only the person-link, so
+ * the export is that link:
+ *  - `strategies`: id, org, title, status, and the roles the person holds
+ *    (creator, owner, the initiatives they own). Not the strategy body;
+ *  - `strategyCheckIns`: check-ins they recorded (an other decider becomes the
+ *    `other-participant` marker), and for ones they only decided, the decision;
+ *  - `strategyRevisions`: revisions they made or whose snapshot names them, as
+ *    references (the snapshot is the strategy body); an other actor is masked;
+ *  - `strategyCadence`: the cadence config they own.
+ * Read only.
+ */
+export async function exportSubjectStrategy(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const forms = subjectKeyForms(subjectKey).forms;
+  const mention = freeTextMentionForms(forms);
+  const mask = (v: string): string => (forms.has(v) ? v : 'other-participant');
+  const rows: unknown[] = [];
+  for (const s of await strategies.list()) {
+    if (s.tenantId !== tenantId) continue;
+    const created = forms.has(s.createdBy);
+    const owner = s.ownerUserId !== undefined && forms.has(s.ownerUserId);
+    const initiatives = s.initiatives.filter((i) => i.ownerUserId !== undefined && forms.has(i.ownerUserId));
+    // ADR 1169/1170 CAT-9 — the free-text fields that mention the person.
+    const mentioning = STRATEGY_TEXT_FIELDS.filter((f) => s[f] !== undefined && mentionsSubject(s[f], mention));
+    if (!created && !owner && !initiatives.length && !mentioning.length) continue;
+    rows.push({
+      strategyId: s.id, orgId: s.orgId, title: s.title, status: s.status, createdAt: s.createdAt, updatedAt: s.updatedAt,
+      ...Object.fromEntries(mentioning.map((f) => [f, s[f]])),
+      ...(created ? { createdBy: s.createdBy } : {}),
+      ...(owner ? { ownerUserId: s.ownerUserId } : {}),
+      ...(initiatives.length ? { initiativesOwned: initiatives.map((i) => ({ id: i.id, title: i.title, ownerUserId: i.ownerUserId })) } : {}),
+    });
+  }
+  const checkIns = (await listCheckInsForSubjectExport(tenantId, forms)).map((c) => (forms.has(c.actor)
+    ? { ...c, ...(c.decidedBy !== undefined ? { decidedBy: mask(c.decidedBy) } : {}) }
+    : { checkInId: c.checkInId, strategyId: c.strategyId, krId: c.krId, status: c.status, actor: 'other-participant', ...(c.decidedBy !== undefined ? { decidedBy: mask(c.decidedBy) } : {}), ...(c.decidedAt ? { decidedAt: c.decidedAt } : {}), ...(c.note !== undefined && mentionsSubject(c.note, mention) ? { note: c.note } : {}) }));
+  const revisions = (await listRevisionsForSubjectExport(tenantId, forms))
+    .map((r) => ({ revisionId: r.revisionId, strategyId: r.strategyId, n: r.n, actor: mask(r.actor), createdAt: r.createdAt }));
+  const cadence = await getCadenceForSubjectExport(tenantId, forms);
+  return {
+    ...(rows.length ? { strategies: rows } : {}),
+    ...(checkIns.length ? { strategyCheckIns: checkIns } : {}),
+    ...(revisions.length ? { strategyRevisions: revisions } : {}),
+    ...(cadence ? { strategyCadence: [cadence] } : {}),
+  };
 }

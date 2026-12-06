@@ -17,6 +17,7 @@
  * @see docs/adr/0930-ambient-work-graph-per-owner.md
  */
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { createLogger } from '../../observability/logger.js';
 import type { SuggestionStatus, WorkflowSuggestion } from './types.js';
 
@@ -26,6 +27,10 @@ const CAS_ATTEMPTS = 5;
 // CGOV-7: the 4th arg arms the tenant secondary index (GOV-1 / FEAT-1) so a tenant read is
 // a BOUNDED scan of one tenant's slice instead of a full cross-tenant `list()`.
 const store = new DurableCollection<WorkflowSuggestion>('ambient-work-graph:suggestions', (s) => s.suggestionId, undefined, (s) => s.tenantId);
+declareCollection('ambient-work-graph:suggestions', { // ADR 1169 P2
+  owner: 'ambient-work-graph', description: 'One person\'s mined workflow suggestion: the repeated tool sequence, match count, sample run ids, a sample goal text and the decision', tenantKey: 'indexed', pii: ['ownerPrincipal', 'sampleGoal', 'exampleRunIds'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'refreshed by each sweep and kept until the owner\'s erasure or forget; no age-out' },
+  references: [{ field: 'exampleRunIds', target: 'run', onDelete: 'keep' }],
+});
 
 /** Every row in a tenant, legacy ones included — the sweep's and the eraser's view. */
 export async function listSuggestions(tenantId: string): Promise<WorkflowSuggestion[]> {

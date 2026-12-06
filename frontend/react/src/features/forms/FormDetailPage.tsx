@@ -937,6 +937,33 @@ export function FormDetailPage(): JSX.Element {
                 <option value="health">{t('fieldSensitivityHealth')}</option>
               </select>
             </label>
+            {/* Issue 6237 (WCAG 1.3.5) — what the browser may autofill here. A
+                checkbox has no autofill purpose, so it gets no picker. */}
+            {f.type !== 'checkbox' ? (
+              <label className="u-label-sm">{t('fieldAutocomplete')}
+                <select
+                  value={f.autocomplete ?? ''}
+                  onChange={(e) => patchField(i, { autocomplete: (e.target.value || undefined) as FormField['autocomplete'] })}
+                  aria-label={t('fieldAutocompleteAria', { label: f.label || f.key || String(i + 1) })}
+                  className="u-w-auto"
+                >
+                  <option value="">{t('fieldAutocompleteNone')}</option>
+                  <option value="name">{t('fieldAutocompleteName')}</option>
+                  <option value="given-name">{t('fieldAutocompleteGivenName')}</option>
+                  <option value="family-name">{t('fieldAutocompleteFamilyName')}</option>
+                  <option value="email">{t('fieldAutocompleteEmail')}</option>
+                  <option value="tel">{t('fieldAutocompleteTel')}</option>
+                  <option value="organization">{t('fieldAutocompleteOrganization')}</option>
+                  <option value="organization-title">{t('fieldAutocompleteOrganizationTitle')}</option>
+                  <option value="street-address">{t('fieldAutocompleteStreetAddress')}</option>
+                  <option value="address-level2">{t('fieldAutocompleteCity')}</option>
+                  <option value="address-level1">{t('fieldAutocompleteRegion')}</option>
+                  <option value="postal-code">{t('fieldAutocompletePostalCode')}</option>
+                  <option value="country-name">{t('fieldAutocompleteCountry')}</option>
+                  <option value="url">{t('fieldAutocompleteUrl')}</option>
+                </select>
+              </label>
+            ) : null}
           </div>
         ))}
         <div className="u-flex u-justify-start">

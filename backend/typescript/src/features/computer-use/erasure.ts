@@ -19,7 +19,8 @@ import { subjectKeyForms, ERASED_USER_REF } from '../../host/subjectErasureRedac
 import { createLogger } from '../../observability/logger.js';
 import type { CuAction } from './adapter.js';
 import { listSessions, putSession, type CuSession } from './sessionStore.js';
-import { eraseBrowserPresence } from './browserPresence.js';
+import { eraseBrowserPresence, listBrowserPresenceForExport } from './browserPresence.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 
 const log = createLogger('computer-use.erasure');
 
@@ -59,6 +60,49 @@ export async function eraseComputerUseSubject(tenantId: string, subjectKey: stri
   return { rowsTouched };
 }
 
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseComputerUseSubject`, matched the
+ * SAME way (`listSessions`; the opener or the apply-context subject in
+ * `subjectKeyForms`).
+ *  - `computerUseSessions`: each session the person opened or that ran under
+ *    their job-search grant: the task, start URL, every step's action (kind,
+ *    description, URL) with its tier and decision, the pending action, take-over,
+ *    result summary, error, status, times. The opener or apply subject who is
+ *    someone else is `other-participant`.
+ *  - `computerUseBrowsers`: the person's attached-browser row (device, executor,
+ *    when).
+ * Left out: `requestHash` (a digest), `providerSessionId` (the provider's handle
+ * on a live browser) and the consumed approval ids. Read only.
+ */
+export async function exportComputerUseSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey || subjectKey === ERASED_USER_REF) return {};
+  const forms = subjectKeyForms(subjectKey).forms;
+  const sessions: unknown[] = [];
+  for (const s of await listSessions(tenantId)) {
+    if (s.tenantId !== tenantId) continue;
+    const opener = forms.has(s.createdBy);
+    const subject = s.applyContext ? forms.has(s.applyContext.subjectId) : false;
+    if (!opener && !subject) continue;
+    sessions.push({
+      sessionId: s.sessionId, orgId: s.orgId, status: s.status, task: s.task, startUrl: s.startUrl, allowedOrigins: s.allowedOrigins,
+      steps: s.steps.map((st) => ({ action: st.action, tier: st.tier, decidedBy: st.decidedBy, at: st.at })),
+      ...(s.pendingAction ? { pendingAction: s.pendingAction } : {}),
+      ...(s.takeover ? { takeover: s.takeover } : {}),
+      ...(s.applyContext ? { applyContext: { subjectId: subject ? s.applyContext.subjectId : 'other-participant', campaignId: s.applyContext.campaignId, tier: s.applyContext.tier } } : {}),
+      ...(s.resultSummary !== undefined ? { resultSummary: s.resultSummary } : {}),
+      ...(s.error !== undefined ? { error: s.error } : {}),
+      createdBy: opener ? s.createdBy : 'other-participant', ...(s.runId ? { runId: s.runId } : {}), createdAt: s.createdAt, updatedAt: s.updatedAt,
+    });
+  }
+  const browsers = (await listBrowserPresenceForExport(tenantId, forms))
+    .map((p) => ({ subject: p.subject, deviceId: p.deviceId, executorId: p.executorId, protocolVersion: p.protocolVersion, attachedAt: p.attachedAt }));
+  return {
+    ...(sessions.length ? { computerUseSessions: sessions } : {}),
+    ...(browsers.length ? { computerUseBrowsers: browsers } : {}),
+  };
+}
+
 export function registerComputerUseErasure(): void {
   registerSubjectEraser(eraseComputerUseSubject);
+  registerSubjectExporter(exportComputerUseSubject, { mirrors: ['eraseComputerUseSubject'] });
 }

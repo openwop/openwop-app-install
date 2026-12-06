@@ -3,8 +3,11 @@
  * unsubscribes for campaign sends. Plain-text-honest v1:
  *
  *  - **Clicks**: at send time each URL in the rendered body is rewritten to
- *    `<base>/v1/host/openwop-app/public-email/c/<token>` (an opaque server-side  // ADR 0812 KEEP: recognises /v1 links in email ALREADY SENT; they stay valid via the ADR 0806 forwarder
- *    token row — NO contact id or address ever rides a link). The public route
+ *    `<base>/host/openwop-app/public-email/c/<token>` (`vendorPublicBase`; an
+ *    opaque server-side token row — NO contact id or address ever rides a link).
+ *    Links in email sent before ADR 0656 carry the older versioned spelling; they
+ *    are recognised at send time (the KEEP line in `instrumentBodyWithUnsubscribe` below) and
+ *    answered by the ADR 0806 forward (corrected by ADR 1194 I1). The public route
  *    records the click and 302s to the original URL.
  *  - **Unsubscribe**: every send gets an appended unsubscribe line in the BODY.
  *    Following it records the event, revokes marketing consent
@@ -47,6 +50,7 @@
 import { randomUUID } from 'node:crypto';
 import { OpenwopError } from '../../types.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { registerRetentionPurger, purgeRowsByAge } from '../../host/retentionPurger.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { createLogger } from '../../observability/logger.js';
@@ -111,6 +115,9 @@ interface EngagementToken {
  * indexed call, not left orphaned.
  */
 const tokens = new DurableCollection<EngagementToken>('email:engagement-token', (t) => t.token, undefined, (t) => t.tenantId);
+declareCollection('email:engagement-token', { // ADR 1169 P2
+  owner: 'email', description: 'An opaque click, open, unsubscribe or preferences link token for one campaign recipient: contact id, lower-cased address, target URL and the claiming analytics session', tenantKey: 'indexed', pii: ['email', 'contactId', 'claimedBySession'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'click and open tokens are purged by a tenant confidential-pii retention policy when set; unsubscribe and preferences tokens are kept forever because they back the live opt-out links' },
+});
 
 export interface EngagementEvent {
   id: string;
@@ -131,6 +138,9 @@ export interface EngagementEvent {
   unenforced?: UnsubscribeGate[];
 }
 const events = new DurableCollection<EngagementEvent>('email:engagement', (e) => `${e.tenantId}::${e.id}`);
+declareCollection('email:engagement', { // ADR 1169 P2
+  owner: 'email', description: 'One engagement event of a campaign recipient: click, open or unsubscribe, with the contact, URL and time', tenantKey: 'id-prefix', pii: ['contactId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'opens and clicks are purged by a tenant confidential-pii retention policy when set; unsubscribes are kept forever as the opt-out record' },
+});
 
 /**
  * ADR 0955 P0 (J8) — the per-CONTACT engagement index: a denormalized copy of each event,
@@ -146,12 +156,18 @@ const byContact = new DurableCollection<EngagementEvent>(
   undefined,
   (e) => e.tenantId,
 );
+declareCollection('email:engagement-by-contact', { // ADR 1169 P2
+  owner: 'email', description: 'A per-contact copy of one engagement event, keyed so one contact\'s history is a prefix read', tenantKey: 'indexed', pii: ['contactId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'opens and clicks are purged by a tenant confidential-pii retention policy when set; unsubscribes are kept forever like the events they copy' },
+});
 const contactIndexKey = (e: Pick<EngagementEvent, 'tenantId' | 'contactId' | 'at' | 'id'>): string => `${e.tenantId}::${e.contactId}::${e.at}::${e.id}`;
 
 /** Per-tenant marker: the legacy rows have been copied into `byContact`. Written only
  *  AFTER the copy succeeds, so a failed backfill is retried by the next read. */
 interface ContactIndexMark { key: string; at: string }
 const contactIndexMarks = new DurableCollection<ContactIndexMark>('email:engagement-by-contact-mark', (m) => m.key, undefined, (m) => m.key);
+declareCollection('email:engagement-by-contact-mark', { // ADR 1169 P2
+  owner: 'email', description: 'A per-tenant marker that legacy engagement events were copied into the per-contact index', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per tenant, written once' },
+});
 
 // MKT-2 (ADR 0077/0081 retention seam) — PER-KIND retention for the two append-only
 // engagement stores (behavioral PII → `confidential-pii`, riding the operator opt-in
@@ -749,4 +765,12 @@ export async function deleteSubjectEngagement(tenantId: string, subjectKey: stri
     }
   }
   return { removed, failed };
+}
+
+/** ADR 1170 P2 — the engagement events recorded for a contact, for the access
+ *  export (the rows `deleteSubjectEngagement` removes by contact). The tokens
+ *  are NOT exported: each one is a live capability link. */
+export async function exportSubjectEngagementEvents(tenantId: string, contactId: string): Promise<EngagementEvent[]> {
+  if (!tenantId || !contactId) return [];
+  return (await events.listByPrefix(`${tenantId}::`)).filter((e) => e.contactId === contactId);
 }

@@ -14,8 +14,10 @@
  */
 import { randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { ERASED, subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 import { cleanOpaqueToken, refuseIfScrubbed } from '../../host/boundedStrings.js';
 import { OpenwopError } from '../../types.js';
@@ -24,9 +26,20 @@ import { getDocument } from '../documents/documentsService.js';
 import type { LedgerPatch, LedgerState, TeamLedger, TeamLedgerDelta } from './types.js';
 
 declarePiiFields('teamLedger.delta', ['why']);
+// Census wave F — the store namespaces, so the census sees both as subject data;
+// eraseTeamLedgerSubject tombstones each field. (A non-accepted patch is cleared too;
+// an accepted one is the project's state, not the person's id.)
+declarePiiFields('team-ledger:ledgers', ['ownerSubject'], { maskGloballyByFieldName: false });
+declarePiiFields('team-ledger:deltas', ['author', 'decidedBy', 'why'], { maskGloballyByFieldName: false });
 
 const ledgers = new DurableCollection<TeamLedger>('team-ledger:ledgers', (l) => `${l.tenantId}:project:${l.scope.id}`, undefined, (l) => l.tenantId);
+declareCollection('team-ledger:ledgers', { // ADR 1169 P2
+  owner: 'team-intent-ledger', description: 'The team intent ledger of a project: owner, version, open questions, scope lists, decision documents and tool policy', tenantKey: 'indexed', pii: ['ownerSubject'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per project; deleted with the project' }, references: [{ field: 'scope.id', target: 'projects:project', onDelete: 'cascade' }],
+});
 const deltas = new DurableCollection<TeamLedgerDelta>('team-ledger:deltas', (d) => d.deltaId, undefined, (d) => d.tenantId);
+declareCollection('team-ledger:deltas', { // ADR 1169 P2
+  owner: 'team-intent-ledger', description: 'One proposed, accepted or rejected change to a team ledger: the patch, why, author, source, base and result versions and state, and who decided', tenantKey: 'indexed', pii: ['author', 'why', 'decidedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the version log of the ledger; deleted with the ledger when its project is deleted' }, references: [{ field: 'ledgerId', target: 'team-ledger:ledgers', onDelete: 'cascade' }],
+});
 
 /** ADR 0831 D1 (item 4 groundwork) — the version each person last looked at, per
  *  ledger. Server-side, so "what changed since you last looked" follows the person
@@ -34,6 +47,9 @@ const deltas = new DurableCollection<TeamLedgerDelta>('team-ledger:deltas', (d) 
 export interface LedgerSeen { tenantId: string; ledgerId: string; subject: string; version: number; seenAt: string }
 const seenKey = (tenantId: string, ledgerId: string, subject: string): string => `${tenantId}:${ledgerId}:${subject}`;
 const seen = new DurableCollection<LedgerSeen>('team-ledger:seen', (r) => seenKey(r.tenantId, r.ledgerId, r.subject), undefined, (r) => r.tenantId);
+declareCollection('team-ledger:seen', { // ADR 1169 P2
+  owner: 'team-intent-ledger', description: 'The ledger version one person last marked as seen', tenantKey: 'indexed', pii: ['subject'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per person and ledger; deleted with the ledger or when the person is erased' }, references: [{ field: 'ledgerId', target: 'team-ledger:ledgers', onDelete: 'cascade' }],
+});
 
 export const LEDGER_LIMITS = {
   listItems: 50,
@@ -351,6 +367,7 @@ export async function eraseTeamLedgerSubject(tenantId: string, subjectKey: strin
 
 export function registerTeamLedgerErasure(): void {
   registerSubjectEraser(eraseTeamLedgerSubject);
+  registerSubjectExporter(exportTeamLedgerSubject, { mirrors: ['eraseTeamLedgerSubject'] });
 }
 
 
@@ -405,4 +422,52 @@ async function announceLedgerChanged(ledger: TeamLedger): Promise<void> {
   for (const fn of changeListeners) {
     try { await fn(ledger); } catch { /* a listener never fails the change */ }
   }
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseTeamLedgerSubject`, matched the
+ * SAME way (`subjectKeyForms`, the tenant's indexed rows):
+ *  - `teamLedgerSeen`: the version the person last looked at, per ledger;
+ *  - `teamLedgersOwned`: ledgers they own (id, project, version, times). The
+ *    ledger's content is the project's, so it is left out;
+ *  - `teamLedgerDeltas`: deltas they authored, with their `why` and patch, status
+ *    and versions; a decider who is someone else becomes `other-participant`.
+ *    On a delta someone else authored, only the decision the person made (id,
+ *    status, decidedAt), never the other author's text.
+ * Left out: `resultState` snapshots (the project's state after the change).
+ * Read only.
+ */
+export async function exportTeamLedgerSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const mask = (v: string | undefined): string | undefined => (v === undefined || forms.has(v) ? v : 'other-participant');
+  const seenRows = (await seen.listForTenantIndexed(tenantId))
+    .filter((r) => r.tenantId === tenantId && forms.has(r.subject))
+    .map((r) => ({ ledgerId: r.ledgerId, subject: r.subject, version: r.version, seenAt: r.seenAt }));
+  const owned = (await ledgers.listForTenantIndexed(tenantId))
+    .filter((l) => l.tenantId === tenantId && forms.has(l.ownerSubject))
+    .map((l) => ({ ledgerId: l.ledgerId, scope: l.scope, ownerSubject: l.ownerSubject, version: l.version, createdAt: l.createdAt, updatedAt: l.updatedAt }));
+  const deltaRows: unknown[] = [];
+  for (const d of await deltas.listForTenantIndexed(tenantId)) {
+    if (d.tenantId !== tenantId) continue;
+    const authored = forms.has(d.author.id);
+    const decided = d.decidedBy !== undefined && forms.has(d.decidedBy);
+    if (authored) {
+      deltaRows.push({
+        deltaId: d.deltaId, ledgerId: d.ledgerId, status: d.status, patch: d.patch, why: d.why, author: d.author,
+        ...(d.source ? { source: d.source } : {}), baseVersion: d.baseVersion,
+        ...(d.resultVersion !== undefined ? { resultVersion: d.resultVersion } : {}),
+        ...(d.decidedBy !== undefined ? { decidedBy: mask(d.decidedBy) } : {}),
+        ...(d.decidedAt !== undefined ? { decidedAt: d.decidedAt } : {}),
+        createdAt: d.createdAt,
+      });
+    } else if (decided) {
+      deltaRows.push({ deltaId: d.deltaId, ledgerId: d.ledgerId, status: d.status, decidedBy: d.decidedBy, ...(d.decidedAt !== undefined ? { decidedAt: d.decidedAt } : {}) });
+    }
+  }
+  return {
+    ...(seenRows.length ? { teamLedgerSeen: seenRows } : {}),
+    ...(owned.length ? { teamLedgersOwned: owned } : {}),
+    ...(deltaRows.length ? { teamLedgerDeltas: deltaRows } : {}),
+  };
 }

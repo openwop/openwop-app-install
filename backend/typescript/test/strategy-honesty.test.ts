@@ -32,6 +32,18 @@ import { bootPlanningApp, makeClient, enableToggle, type Client } from './planni
 import { eraseSubject } from '../src/host/subjectErasure.js';
 import { getApproval, listApprovals } from '../src/host/approvalService.js';
 import { syncSourcedKrs } from '../src/features/strategy/metricSync.js';
+import type { Strategy, StrategyHealthRow } from '../src/features/strategy/types.js';
+import type { User } from '../src/features/users/usersService.js';
+import type { Organization } from '../src/host/accessControlService.js';
+import type { PriorityList } from '../src/features/priority-matrix/types.js';
+import type { RankedIdea } from '../src/features/priority-matrix/priorityMatrixService.js';
+import type { IdeaIntake } from '../src/features/priority-matrix/intake.js';
+import type { HostErrorEnvelope } from '../src/types.js';
+
+/** The strategy PATCH body: the row plus its response-only markers. */
+type StrategyRes = Strategy & { autoRevertedToDraft?: boolean; autoRevertedFields?: string[] };
+type ImportRes = { imported: number; skipped: Array<{ line: number; reason: string }>; strategy: Strategy };
+type IdeasRes = { ideas: RankedIdea[] };
 
 let BASE = '';
 let closeApp: () => Promise<void>;
@@ -50,14 +62,14 @@ const S = '/host/openwop-app/strategy';
 async function login(): Promise<{ c: Client; orgId: string; tenantId: string; userId: string }> {
   const tenantId = `org:str2-${Date.now()}-${n++}`;
   const c = client();
-  const res = await c.post('/host/openwop-app/test/login', { email: `s2-${Date.now()}-${n++}@acme.test`, tenantId });
+  const res = await c.post<{ user: User }>('/host/openwop-app/test/login', { email: `s2-${Date.now()}-${n++}@acme.test`, tenantId });
   expect(res.status).toBe(201);
-  const orgId = (await c.post('/host/openwop-app/orgs', { name: 'Acme' })).body.orgId;
+  const orgId = (await c.post<Organization>('/host/openwop-app/orgs', { name: 'Acme' })).body.orgId;
   return { c, orgId, tenantId, userId: res.body.user.userId };
 }
 
-const mkStrategy = async (c: Client, orgId: string, over: Record<string, unknown> = {}): Promise<any> => {
-  const res = await c.post(S, { orgId, title: 'Grow', scope: 'org', planningHorizon: 'annual', ...over });
+const mkStrategy = async (c: Client, orgId: string, over: Record<string, unknown> = {}): Promise<Strategy> => {
+  const res = await c.post<Strategy>(S, { orgId, title: 'Grow', scope: 'org', planningHorizon: 'annual', ...over });
   expect(res.status, JSON.stringify(res.body)).toBe(201);
   return res.body;
 };
@@ -73,7 +85,7 @@ describe('STR2-B4 — a CSV import cannot report dropped rows as imported', () =
     const objectives = Array.from({ length: 49 }, (_, i) => ({ id: `o${i}`, title: `Existing ${i}`, keyResults: [] }));
     const s = await mkStrategy(c, orgId, { objectives });
     const csv = 'objective,keyResult,target,unit\nNew A,,,\nNew B,,,\nNew C,,,';
-    const res = await c.post(`${S}/${s.id}/import-objectives`, { csv });
+    const res = await c.post<ImportRes>(`${S}/${s.id}/import-objectives`, { csv });
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(res.body.imported).toBe(1);
     expect(res.body.skipped).toHaveLength(2);
@@ -84,7 +96,7 @@ describe('STR2-B4 — a CSV import cannot report dropped rows as imported', () =
   it('an import inside the caps still reports every row imported (the negative control)', async () => {
     const { c, orgId } = await login();
     const s = await mkStrategy(c, orgId);
-    const res = await c.post(`${S}/${s.id}/import-objectives`, { csv: 'objective,keyResult,target,unit\nA,KR1,10,%\nB,KR2,20,%' });
+    const res = await c.post<ImportRes>(`${S}/${s.id}/import-objectives`, { csv: 'objective,keyResult,target,unit\nA,KR1,10,%\nB,KR2,20,%' });
     expect(res.body.imported).toBe(2);
     expect(res.body.skipped).toHaveLength(0);
   });
@@ -103,11 +115,11 @@ describe('STR2-M1 — a budget total is denominated, or it is withheld', () => {
         { title: 'B', plan: { budgetAmount: 50_000, budgetCurrency: 'JPY' } },
       ],
     });
-    const row = (await c.get(`${S}/health`)).body.strategies.find((r: any) => r.id === s.id);
-    expect(row.signals.budgetPlanned).toBeUndefined();
-    expect(row.signals.budgetCurrency).toBeUndefined();
-    expect(row.signals.budgetMixedCurrency).toBe(true);
-    expect(row.signals.budgetCurrencies).toEqual(['JPY', 'USD']);
+    const row = (await c.get<{ strategies: StrategyHealthRow[] }>(`${S}/health`)).body.strategies.find((r) => r.id === s.id)!;
+    expect(row.signals!.budgetPlanned).toBeUndefined();
+    expect(row.signals!.budgetCurrency).toBeUndefined();
+    expect(row.signals!.budgetMixedCurrency).toBe(true);
+    expect(row.signals!.budgetCurrencies).toEqual(['JPY', 'USD']);
   });
 
   it('a single currency still reports its total (the negative control)', async () => {
@@ -118,10 +130,10 @@ describe('STR2-M1 — a budget total is denominated, or it is withheld', () => {
         { title: 'B', plan: { budgetAmount: 50_000, budgetCurrency: 'usd' } },   // case-normalised
       ],
     });
-    const row = (await c.get(`${S}/health`)).body.strategies.find((r: any) => r.id === s.id);
-    expect(row.signals.budgetPlanned).toBe(150_000);
-    expect(row.signals.budgetCurrency).toBe('USD');
-    expect(row.signals.budgetMixedCurrency).toBeUndefined();
+    const row = (await c.get<{ strategies: StrategyHealthRow[] }>(`${S}/health`)).body.strategies.find((r) => r.id === s.id)!;
+    expect(row.signals!.budgetPlanned).toBe(150_000);
+    expect(row.signals!.budgetCurrency).toBe('USD');
+    expect(row.signals!.budgetMixedCurrency).toBeUndefined();
   });
 });
 
@@ -147,7 +159,7 @@ describe('STR2-M3/M4 — an activation card must not outlive, or misreport, its 
     expect((await c.patch(`${S}/${s.id}`, { status: 'archived' })).status).toBe(200);
     const decide = await c.post(`/host/openwop-app/reviews/approval:${approvalId}/actions/approve`);
     expect(decide.status).toBe(409);
-    expect((await c.get(`${S}/${s.id}`)).body.status).toBe('archived');
+    expect((await c.get<Strategy>(`${S}/${s.id}`)).body.status).toBe('archived');
     // …and the card is back to pending, so it can still be rejected deliberately.
     expect((await listApprovals(tenantId, 'pending')).some((a) => a.approvalId === approvalId)).toBe(true);
     } finally { await enableToggle('strategy-approval-gate', 'off'); }
@@ -159,7 +171,7 @@ describe('STR2-M3/M4 — an activation card must not outlive, or misreport, its 
     try {
       const approvalId = await queueActivation(c, tenantId, s.id);
       expect((await c.post(`/host/openwop-app/reviews/approval:${approvalId}/actions/approve`)).status).toBe(200);
-      expect((await c.get(`${S}/${s.id}`)).body.status).toBe('active');
+      expect((await c.get<Strategy>(`${S}/${s.id}`)).body.status).toBe('active');
     } finally { await enableToggle('strategy-approval-gate', 'off'); }
   });
 });
@@ -175,7 +187,7 @@ describe('STR2-M5 — a save that DEACTIVATES the strategy says so', () => {
     // Editing a protected field on an ACTIVE strategy reverts it to draft. The marker rode
     // the event and the audit and never reached the client, so on screen the status chip
     // simply changed: the strategy was deactivated and nothing explained it.
-    const res = await c.patch(`${S}/${s.id}`, { objectives: [{ id: 'o1', title: 'New objective', keyResults: [] }] });
+    const res = await c.patch<StrategyRes>(`${S}/${s.id}`, { objectives: [{ id: 'o1', title: 'New objective', keyResults: [] }] });
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(res.body.status).toBe('draft');
     expect(res.body.autoRevertedToDraft).toBe(true);
@@ -192,7 +204,7 @@ describe('STR2-M5 — a save that DEACTIVATES the strategy says so', () => {
     expect((await c.patch(`${S}/${s.id}`, { status: 'active' })).status).toBe(200);
     await enableToggle('strategy-approval-gate', 'on');
     try {
-      const res = await c.patch(`${S}/${s.id}`, { title: 'Renamed' });
+      const res = await c.patch<StrategyRes>(`${S}/${s.id}`, { title: 'Renamed' });
       expect(res.status, JSON.stringify(res.body)).toBe(200);
       expect(res.body.status).toBe('active');
       expect(res.body.autoRevertedToDraft).toBeUndefined();
@@ -205,13 +217,13 @@ describe('review fold-in — the four findings that shipped untested, and two th
     const { c, orgId } = await login();
     const initiatives = Array.from({ length: 50 }, (_, i) => ({ title: `Existing ${i}` }));
     const s = await mkStrategy(c, orgId, { initiatives });
-    const listId = (await c.post('/host/openwop-app/priority-matrix/lists', { orgId, name: 'Ideas', presetId: 'weighted' })).body.id;
+    const listId = (await c.post<PriorityList>('/host/openwop-app/priority-matrix/lists', { orgId, name: 'Ideas', presetId: 'weighted' })).body.id;
     await c.post(`/host/openwop-app/priority-matrix/lists/${listId}/ideas`, { title: 'Rebuild onboarding' });
-    const card = (await c.get(`/host/openwop-app/priority-matrix/lists/${listId}/ideas`)).body.ideas[0].card;
+    const card = (await c.get<IdeasRes>(`/host/openwop-app/priority-matrix/lists/${listId}/ideas`)).body.ideas[0].card;
     // `parseInitiatives` slices the append away, and the code took `initiatives[length-1]`
     // — a pre-existing, unrelated initiative — stamped its id onto the idea's intake
     // overlay, moved the card to the terminal `done` lane, and returned 201 naming it.
-    const res = await c.post(`${S}/${s.id}/initiatives/from-idea`, { listId, cardId: card.id });
+    const res = await c.post<HostErrorEnvelope>(`${S}/${s.id}/initiatives/from-idea`, { listId, cardId: card.id });
     expect(res.status, JSON.stringify(res.body)).toBe(409);
     // Assert WHICH guard fired: a bare 409 cannot tell the cap refusal apart from the
     // "could not be created" fallback, and my first version of this test passed with the
@@ -220,21 +232,26 @@ describe('review fold-in — the four findings that shipped untested, and two th
     // actionable either.
     expect(res.body.details?.max).toBe(50);
     // …and the idea is untouched: still promotable once the operator makes room.
-    const after = (await c.get(`/host/openwop-app/priority-matrix/lists/${listId}/ideas`)).body.ideas[0];
-    expect(after.card.status).not.toBe('done');
+    const after = (await c.get<IdeasRes>(`/host/openwop-app/priority-matrix/lists/${listId}/ideas`)).body.ideas[0];
+    // This used to read `after.card.status`, which is not a KanbanCard field: it was always
+    // undefined, so the check could not fail (grade-tests b2). The lane is `status`, and the
+    // mis-attribution also stamped `intake.promotedTo`, so assert both.
+    expect(after.status.terminal, JSON.stringify(after.status)).toBe(false);
+    const intake = (await c.get<{ intake: IdeaIntake | null }>(`/host/openwop-app/priority-matrix/lists/${listId}/ideas/${card.id}/intake`)).body.intake;
+    expect(intake?.promotedTo, JSON.stringify(intake)).toBeUndefined();
   });
 
   it('B5: below the cap it promotes, and names the initiative it MINTED', async () => {
     const { c, orgId } = await login();
     const s = await mkStrategy(c, orgId, { initiatives: [{ title: 'Existing' }] });
-    const listId = (await c.post('/host/openwop-app/priority-matrix/lists', { orgId, name: 'Ideas', presetId: 'weighted' })).body.id;
+    const listId = (await c.post<PriorityList>('/host/openwop-app/priority-matrix/lists', { orgId, name: 'Ideas', presetId: 'weighted' })).body.id;
     await c.post(`/host/openwop-app/priority-matrix/lists/${listId}/ideas`, { title: 'Rebuild onboarding' });
-    const card = (await c.get(`/host/openwop-app/priority-matrix/lists/${listId}/ideas`)).body.ideas[0].card;
-    const res = await c.post(`${S}/${s.id}/initiatives/from-idea`, { listId, cardId: card.id });
+    const card = (await c.get<IdeasRes>(`/host/openwop-app/priority-matrix/lists/${listId}/ideas`)).body.ideas[0].card;
+    const res = await c.post<{ strategy: Strategy; initiativeId: string }>(`${S}/${s.id}/initiatives/from-idea`, { listId, cardId: card.id });
     expect(res.status, JSON.stringify(res.body)).toBe(201);
-    const minted = res.body.strategy.initiatives.find((i: any) => i.title === 'Rebuild onboarding');
+    const minted = res.body.strategy.initiatives.find((i) => i.title === 'Rebuild onboarding');
     expect(minted).toBeTruthy();
-    expect(res.body.initiativeId).toBe(minted.id);
+    expect(res.body.initiativeId).toBe(minted!.id);
     // NOTE — this does NOT discriminate the id-vs-position lookup: with the append not
     // sliced, `initiatives[length - 1]` IS the minted row, so both spellings agree. The
     // only shape where they diverge is a sliced append, which the cap refusal above now
@@ -277,7 +294,7 @@ describe('review fold-in — the four findings that shipped untested, and two th
     // three protected fields it edits could be changed on a live, approved strategy with
     // no revert, no approval and no marker — while ObjectivesEditor, which posts only
     // `objectives`, did revert. The gate was unenforced from the primary editor.
-    const res = await c.patch(`${S}/${s.id}`, { status: 'active', planningHorizon: 'quarter', accountableExecutive: 'Jane Doe' });
+    const res = await c.patch<StrategyRes>(`${S}/${s.id}`, { status: 'active', planningHorizon: 'quarter', accountableExecutive: 'Jane Doe' });
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(res.body.status).toBe('draft');
     expect(res.body.autoRevertedToDraft).toBe(true);
@@ -328,7 +345,7 @@ describe('review fold-in — the four findings that shipped untested, and two th
     // The LIST route returns metadata only (n/actor/title/status), so it cannot see a
     // snapshot at all — my first version of this assertion read that list and passed with
     // the snapshot redaction reverted. Read the snapshot itself.
-    const list = (await c.get(`${S}/${s.id}/versions`)).body.versions;
+    const list = (await c.get<{ versions: Array<{ n: number }> }>(`${S}/${s.id}/versions`)).body.versions;
     expect(list.length).toBeGreaterThan(0);
     for (const v of list) {
       const snap = (await c.get(`${S}/${s.id}/versions/${v.n}`)).body;
@@ -344,11 +361,11 @@ describe('STR2-M7 — subject erasure reaches the strategy rows', () => {
       ownerUserId: userId,
       initiatives: [{ title: 'A', ownerUserId: userId }],
     });
-    expect((await c.get(`${S}/${s.id}`)).body.createdBy).toBe(userId);
+    expect((await c.get<Strategy>(`${S}/${s.id}`)).body.createdBy).toBe(userId);
 
     await eraseSubject(tenantId, userId);
 
-    const after = (await c.get(`${S}/${s.id}`)).body;
+    const after = (await c.get<Strategy>(`${S}/${s.id}`)).body;
     expect(after.createdBy).toBe('user:[erased]');
     expect(after.ownerUserId).toBe('user:[erased]');
     expect(after.initiatives[0].ownerUserId).toBe('user:[erased]');
@@ -359,6 +376,6 @@ describe('STR2-M7 — subject erasure reaches the strategy rows', () => {
     const { c, orgId, tenantId, userId } = await login();
     const s = await mkStrategy(c, orgId, { ownerUserId: userId });
     await eraseSubject(tenantId, 'user:somebody-else');
-    expect((await c.get(`${S}/${s.id}`)).body.ownerUserId).toBe(userId);
+    expect((await c.get<Strategy>(`${S}/${s.id}`)).body.ownerUserId).toBe(userId);
   });
 });

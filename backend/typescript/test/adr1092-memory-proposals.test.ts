@@ -10,7 +10,7 @@ import { bootPlanningApp, makeClient, enableToggle, type Client } from './planni
 import { createProject, deleteProject, projectSubject } from '../src/features/projects/projectsService.js';
 import { createAgentToolProvider } from '../src/host/agentToolProvider.js';
 import { PROJECTS_MEMORY_PROPOSE_TOOL_ID } from '../src/features/projects/agentTools.js';
-import { PROPOSALS_PENDING_CAP, listMemoryProposals } from '../src/features/projects/memoryProposals.js';
+import { PROPOSALS_PENDING_CAP, listMemoryProposals, type MemoryProposal } from '../src/features/projects/memoryProposals.js';
 import { listSubjectNotes } from '../src/host/subjectMemory.js';
 import { eraseSubject } from '../src/host/subjectErasure.js';
 
@@ -24,10 +24,10 @@ afterAll(async () => { await closeApp(); });
 async function firm(): Promise<{ tenantId: string; owner: Client; ownerId: string; orgId: string; viewer: Client }> {
   const tenantId = `org:m1092-${Date.now()}-${n++}`;
   const owner = makeClient(() => BASE);
-  const ownerId = (await owner.post(`${H}/test/login`, { email: `o-${Date.now()}-${n++}@acme.test`, tenantId })).body.user.userId as string;
-  const orgId = (await owner.post(`${H}/orgs`, { name: 'Studio' })).body.orgId as string;
+  const ownerId = (await owner.post<{ user: { userId: string } }>(`${H}/test/login`, { email: `o-${Date.now()}-${n++}@acme.test`, tenantId })).body.user.userId;
+  const orgId = (await owner.post<{ orgId: string }>(`${H}/orgs`, { name: 'Studio' })).body.orgId;
   const viewer = makeClient(() => BASE);
-  const viewerId = (await viewer.post(`${H}/test/login`, { email: `v-${Date.now()}-${n++}@acme.test`, tenantId })).body.user.userId as string;
+  const viewerId = (await viewer.post<{ user: { userId: string } }>(`${H}/test/login`, { email: `v-${Date.now()}-${n++}@acme.test`, tenantId })).body.user.userId;
   await owner.post(`${H}/test/orgs/${encodeURIComponent(orgId)}/members`, { displayName: 'Vic', subject: viewerId, roles: ['viewer'] });
   return { tenantId, owner, ownerId, orgId, viewer };
 }
@@ -43,12 +43,12 @@ describe('ADR 1092 D2 — memory proposals', () => {
     expect(a).toMatchObject({ status: 'pending' });
     expect(await propose(f.tenantId, f.ownerId, { projectId: p.id, text: 'The client prefers unlacquered brass.' })).toMatchObject({ proposalId: a.proposalId }); // once
     expect((await listSubjectNotes(f.tenantId, projectSubject(p.id))).some((x) => String(x.content ?? x).includes('unlacquered'))).toBe(false);
-    const list = await f.viewer.get(`${H}/projects/${encodeURIComponent(p.id)}/memory-proposals`);
+    const list = await f.viewer.get<{ proposals: MemoryProposal[] }>(`${H}/projects/${encodeURIComponent(p.id)}/memory-proposals`);
     expect(list.status).toBe(200);
     expect(list.body.proposals).toHaveLength(1);
     expect((await f.viewer.post(`${H}/projects/${encodeURIComponent(p.id)}/memory-proposals/${a.proposalId}/approve`, {})).status).toBe(403);
     expect((await f.owner.post(`${H}/projects/${encodeURIComponent(p.id)}/memory-proposals/${a.proposalId}/sideways`, {})).status).toBe(404);
-    const ok = await f.owner.post(`${H}/projects/${encodeURIComponent(p.id)}/memory-proposals/${a.proposalId}/approve`, {});
+    const ok = await f.owner.post<{ proposal: MemoryProposal }>(`${H}/projects/${encodeURIComponent(p.id)}/memory-proposals/${a.proposalId}/approve`, {});
     expect(ok.status).toBe(200);
     expect(ok.body.proposal.status).toBe('approved');
     expect(JSON.stringify(await listSubjectNotes(f.tenantId, projectSubject(p.id)))).toContain('unlacquered brass');

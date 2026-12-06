@@ -10,12 +10,16 @@
  */
 import { currentEffectContext, assertEffectAllowed } from '../../host/runEffectContext.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { parseHostEmbedderConfig, registerHostEmbeddingAdmission } from '../../host/headlessAi.js';
 import { VERTEX_EMBEDDING_MAX_DIMS } from '../../host/vertexEmbedder.js';
 import { effectiveEmbedDims } from '../../aiProviders/localEmbedding.js';
 
 interface EmbedUsageRow { key: string; tenantId: string; dateUtc: string; tokens: number }
 const embedUsage = new DurableCollection<EmbedUsageRow>('kb:embedusage', (r) => r.key);
+declareCollection('kb:embedusage', { // ADR 1169 P2
+  owner: 'kb', description: 'The embedding tokens one tenant used on one UTC day, enforcing the daily embed budget', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 1 },
+});
 
 const dateUtc = (): string => new Date().toISOString().slice(0, 10);
 const keyFor = (tenantId: string, d: string): string => `${tenantId}:${d}`;

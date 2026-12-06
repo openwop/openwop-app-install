@@ -16,7 +16,8 @@ import { registerArtifactRoutes } from './artifactRoutes.js';
 import { buildDocumentsSurface, DOCUMENTS_SURFACE_POLICY } from './surface.js';
 import { setLaunchStudioDocumentResolver } from '../../host/launchStudioSurface.js';
 import { onCanvasDeleted } from '../../host/canvasLifecycle.js';
-import { getDocumentByIdForTenant, clearPromotedCanvasRefs, listDocumentsOwnedBy, deleteDocument } from './documentsService.js';
+import { getDocumentByIdForTenant, clearPromotedCanvasRefs, listDocumentsOwnedBy, deleteDocument, assetOwnerRefsOfDocuments } from './documentsService.js';
+import { registerAssetOwnerRefSource } from '../../host/assetOwnerRefSources.js';
 import { registerSubjectDependent } from '../../host/subjectDependents.js';
 import { registerDocumentsAgentTools } from './agentTools.js';
 import { registerDocumentsErasure } from './erasure.js';
@@ -24,6 +25,9 @@ import { registerDocumentsErasure } from './erasure.js';
 export const documentsFeature: BackendFeature = {
   id: 'documents',
   registerRoutes: (deps) => {
+    // ADR 1211 D6 — the owner backfill's `refs` source: the asset tokens each
+    // document version shows, with the document's org and project.
+    registerAssetOwnerRefSource('documents', assetOwnerRefsOfDocuments);
     registerDocumentsRoutes(deps);
     // ADR 0308 P1 — the `openwop:documents.draft` agent deliverable tool
     // (feature-registered builtin; allowlist default-deny + firewall unchanged;

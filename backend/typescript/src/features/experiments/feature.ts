@@ -17,7 +17,9 @@ import { buildExperimentsSurface } from './surface.js';
 import { registerRunStartContributor } from '../../host/runStartContext.js';
 import { experimentsRunStartContributor } from '../../host/experiments/runFreeze.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
-import { eraseExperimentFirstExposures } from '../../host/experiments/sticky.js';
+import { eraseExperimentFirstExposures, exportExperimentFirstExposures } from '../../host/experiments/sticky.js';
+import { eraseExperimentCreatorSubject, exportExperimentCreatorSubject } from '../../host/experiments/store.js';
+import { registerSubjectExporter } from '../../host/subjectExport.js';
 import { registerChainBackedWorkflow } from '../../host/chainBackedWorkflows.js';
 import { AUTO_PROMOTE_TOGGLE, PROMOTE_CHAIN_ID } from './promotionService.js';
 
@@ -33,6 +35,10 @@ export const experimentsFeature: BackendFeature = {
       registerRunStartContributor(experimentsRunStartContributor);
       // ADR 0949 P4 — Optimize first exposures are keyed by a subject's unit key.
       registerSubjectEraser(eraseExperimentFirstExposures);
+      registerSubjectExporter(exportExperimentFirstExposures, { mirrors: ['eraseExperimentFirstExposures'] }); // ADR 1170 P2
+      // ADR 1169/1170 CAT-9 — the experiment's creator attribution.
+      registerSubjectEraser(eraseExperimentCreatorSubject);
+      registerSubjectExporter(exportExperimentCreatorSubject, { mirrors: ['eraseExperimentCreatorSubject'] });
     }
     // ADR 0950 P2 — the promotion chain, same id, owned by the sub-toggle: every
     // launch resolves `experiments.auto-promote`, and the chain is internal.

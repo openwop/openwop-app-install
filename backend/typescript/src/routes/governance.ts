@@ -495,22 +495,32 @@ export function registerGovernanceRoutes(app: Express, deps: { storage: Storage 
       const actionPrefix = typeof req.query.actionPrefix === 'string' ? req.query.actionPrefix : 'assistant.';
       const limit = typeof req.query.limit === 'string' ? Number(req.query.limit) : 100;
       const sinceIso = typeof req.query.since === 'string' ? req.query.since : undefined;
+      // TENANT ISOLATION — a "superadmin" can be TENANT-SCOPED
+      // (OPENWOP_SUPERADMIN_TENANTS, the documented prod mechanism). Only the
+      // wildcard admin principal sees the unfiltered log; everyone else sees
+      // their own tenant's rows. Rows with no tenant are withheld (fail closed).
+      //
+      // ADR 1165 — the filter is now IN THE QUERY (`audit_log.tenant_id`, falling
+      // back to the payload stamp for rows not yet converted). It used to run in
+      // this handler AFTER the read, which had two faults: isolation depended on
+      // every reader remembering to filter, and a tenant-scoped admin saw only
+      // their rows among the newest `limit` of ALL tenants — so on a busy host
+      // their own history was truncated or empty.
+      const isWildcardAdmin = req.principal?.tenants?.includes('*') === true;
+      const tenantId = tenantOf(req);
       const items = await deps.storage.listAudit({
         actionPrefix,
         ...(Number.isFinite(limit) ? { limit } : {}),
         ...(sinceIso !== undefined ? { sinceIso } : {}),
+        ...(isWildcardAdmin ? {} : { tenantId }),
       });
-      // TENANT ISOLATION — `audit_log` has no tenant column, and a
-      // "superadmin" can be TENANT-SCOPED (OPENWOP_SUPERADMIN_TENANTS, the
-      // documented prod mechanism). Only the wildcard admin principal sees
-      // the unfiltered log; everyone else sees rows whose payload.tenantId
-      // matches their tenant — rows without a payload tenant stamp are
-      // withheld (fail closed) rather than leaked.
-      const isWildcardAdmin = req.principal?.tenants?.includes('*') === true;
-      const tenantId = tenantOf(req);
+      // Belt and braces: re-check what the adapter returned. A row that names
+      // another tenant here is an adapter bug, and must not be served. The
+      // column wins; the payload stamp covers rows not yet converted.
       const scoped = isWildcardAdmin
         ? items
         : items.filter((r) => {
+            if (r.tenantId !== undefined) return r.tenantId === tenantId;
             const p = r.payload as Record<string, unknown> | undefined;
             return p !== undefined && p !== null && typeof p === 'object' && p.tenantId === tenantId;
           });

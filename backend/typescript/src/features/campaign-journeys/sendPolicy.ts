@@ -14,8 +14,14 @@
  * (inside TCPA's 08:00–21:00), email unrestricted. This is configuration, not legal advice.
  */
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { isValidTimeZone, localClock, parseClockTime } from '../../host/localClock.js';
+import { declarePiiFields } from '../../host/dataClassification.js';
+import { tombstoneSubjectFields } from '../../host/subjectFieldTombstone.js';
+import { subjectKeyForms, ERASED_USER_REF } from '../../host/subjectErasureRedaction.js';
+import type { SubjectEraseReport } from '../../host/subjectErasure.js';
+import type { SubjectExportSections } from '../../host/subjectExport.js';
 
 export type WindowChannel = 'email' | 'sms';
 export interface SendWindow { start: string; end: string }
@@ -34,7 +40,37 @@ export interface ChannelSendPolicy {
 export const DEFAULT_WINDOWS: Readonly<Partial<Record<WindowChannel, SendWindow>>> = Object.freeze({ sms: { start: '09:00', end: '20:00' } });
 
 const policies = new DurableCollection<ChannelSendPolicy>('campaign-journeys:send-policy', (p) => p.key, undefined, (p) => p.tenantId);
+declareCollection('campaign-journeys:send-policy', { // ADR 1169 P2
+  owner: 'campaign-journeys', description: 'The send windows of a client org per channel, with a default time zone and the last editor', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per org, overwritten in place and never deleted' },
+});
 const keyOf = (tenantId: string, orgId: string): string => `${tenantId}::${orgId}`;
+// Census wave F — `updatedBy` is the member who last saved the policy.
+declarePiiFields('campaign-journeys:send-policy', ['updatedBy'], { maskGloballyByFieldName: false });
+
+/**
+ * Census wave F (user decision 2026-11-27) — the DSAR eraser for send policies. A
+ * policy keeps protecting a client's recipients (quiet hours) after its editor
+ * leaves, so the row is KEPT and `updatedBy` becomes the erased-user tombstone.
+ * Separate from `eraseJourneyEnrollmentSubject`, which answers only CRM contact
+ * keys: this one answers member keys. Tenant-scoped; a fresh-read CAS, retried,
+ * and a row that keeps losing throws rather than keeping the id.
+ */
+export async function eraseJourneySendPolicySubject(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
+  if (!tenantId || !subjectKey || subjectKey === ERASED_USER_REF) return { rowsTouched: 0 }; // never an unscoped sweep
+  const { forms } = subjectKeyForms(subjectKey);
+  return { rowsTouched: await tombstoneSubjectFields(policies, (p) => p.key, tenantId, forms, ['updatedBy']) };
+}
+
+/** ADR 1170 — the access-export mirror of `eraseJourneySendPolicySubject`: the send
+ *  policies this member last saved (which org, when). Read only. */
+export async function exportJourneySendPolicySubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const rows = (await policies.listForTenantIndexed(tenantId))
+    .filter((p) => p.tenantId === tenantId && forms.has(p.updatedBy))
+    .map((p) => ({ orgId: p.orgId, updatedAt: p.updatedAt }));
+  return rows.length ? { journeySendPoliciesSaved: rows } : {};
+}
 
 /** The stored policy, or the conservative default (never null: every send has a window). */
 export async function getSendPolicy(tenantId: string, orgId: string): Promise<Omit<ChannelSendPolicy, 'key' | 'updatedBy' | 'updatedAt'> & { stored: boolean }> {
@@ -127,4 +163,23 @@ export function nextSendWindow(input: { now: Date; window?: SendWindow; zones: r
     if (inWindowEverywhere(at, input.zones, startMin, endMin)) return at;
   }
   return null;
+}
+
+/** ADR 1170 P2 — the read half of `eraseSendPolicyEditors`: the policies whose
+ *  `updatedBy` is one of the forms (org, editor and when; the windows are org
+ *  configuration and stay out). */
+export async function sendPolicyEditsBy(tenantId: string, forms: ReadonlySet<string>): Promise<Array<{ orgId: string; updatedBy: string; updatedAt: string }>> {
+  return (await policies.listForTenantIndexed(tenantId))
+    .filter((p) => p.tenantId === tenantId && forms.has(p.updatedBy))
+    .sort((a, b) => a.key.localeCompare(b.key))
+    .map((p) => ({ orgId: p.orgId, updatedBy: p.updatedBy, updatedAt: p.updatedAt }));
+}
+
+/** Data A+ assessment (catalog batch 5 gaps) — redact an erased member's id; rows stay. */
+export async function eraseSendPolicyEditors(tenantId: string, forms: ReadonlySet<string>, tombstone: string): Promise<number> {
+  let n = 0;
+  for (const p of await policies.listForTenantIndexed(tenantId)) {
+    if (forms.has(p.updatedBy)) { await policies.put({ ...p, updatedBy: tombstone }); n += 1; }
+  }
+  return n;
 }

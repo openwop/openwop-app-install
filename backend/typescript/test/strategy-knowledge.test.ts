@@ -16,6 +16,10 @@
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { bootPlanningApp, makeClient, enableToggle, uniqEmail, type Client } from './planningHarness.js';
+import type { User } from '../src/features/users/usersService.js';
+import type { Organization } from '../src/host/accessControlService.js';
+import type { Strategy } from '../src/features/strategy/types.js';
+import type { KnowledgeCollection, KnowledgeDocument } from '../src/features/kb/kbService.js';
 
 let BASE = '';
 let closeApp: () => Promise<void>;
@@ -30,7 +34,7 @@ afterAll(async () => { await closeApp(); });
 const client = (): Client => makeClient(() => BASE);
 
 async function signup(c: Client, tenantId: string): Promise<{ userId: string }> {
-  const r = await c.post('/host/openwop-app/test/login', { email: uniqEmail('sk'), tenantId });
+  const r = await c.post<{ user: User }>('/host/openwop-app/test/login', { email: uniqEmail('sk'), tenantId });
   expect(r.status, JSON.stringify(r.body)).toBe(201);
   return r.body.user;
 }
@@ -40,7 +44,7 @@ const freshTenant = (): string => `org:sk-${Date.now()}-${n++}`;
 async function ownerWithOrg(): Promise<{ owner: Client; orgId: string }> {
   const owner = client();
   await signup(owner, freshTenant());
-  const org = await owner.post('/host/openwop-app/orgs', { name: 'Acme' });
+  const org = await owner.post<Organization>('/host/openwop-app/orgs', { name: 'Acme' });
   expect(org.status, JSON.stringify(org.body)).toBe(201);
   return { owner, orgId: org.body.orgId };
 }
@@ -48,7 +52,7 @@ async function ownerWithOrg(): Promise<{ owner: Client; orgId: string }> {
 /** The managed 'Strategy KB' doc ids for an org (the collection must exist). */
 async function kbDocIds(owner: Client, orgId: string): Promise<string[]> {
   const colId = `mgd-strategy-${orgId}`;
-  const docs = await owner.get(`/host/openwop-app/kb/orgs/${encodeURIComponent(orgId)}/collections/${encodeURIComponent(colId)}/documents`);
+  const docs = await owner.get<{ documents: Array<Omit<KnowledgeDocument, 'text'>> }>(`/host/openwop-app/kb/orgs/${encodeURIComponent(orgId)}/collections/${encodeURIComponent(colId)}/documents`);
   // No silent `[]`: a 404/403 here would make every `not.toContain` below pass vacuously.
   expect(docs.status, JSON.stringify(docs.body)).toBe(200);
   return (docs.body.documents as Array<{ documentId: string }>).map((d) => d.documentId);
@@ -57,11 +61,11 @@ async function kbDocIds(owner: Client, orgId: string): Promise<string[]> {
 describe('ADR 0100 P1 — strategy indexes into the managed Strategy KB', () => {
   it('indexes a shared (org) strategy on create, and the collection is marked managed', async () => {
     const { owner, orgId } = await ownerWithOrg();
-    const created = await owner.post(S, { orgId, title: 'North Star', summary: 'Win the market', objectives: [{ title: 'Grow ARR', keyResults: [{ title: 'ARR 10M', target: '10M' }] }] });
+    const created = await owner.post<Strategy>(S, { orgId, title: 'North Star', summary: 'Win the market', objectives: [{ title: 'Grow ARR', keyResults: [{ title: 'ARR 10M', target: '10M' }] }] });
     expect(created.status, JSON.stringify(created.body)).toBe(201);
 
     expect(await kbDocIds(owner, orgId)).toEqual([created.body.id]);
-    const cols = await owner.get(`/host/openwop-app/kb/orgs/${encodeURIComponent(orgId)}/collections`);
+    const cols = await owner.get<{ collections: KnowledgeCollection[] }>(`/host/openwop-app/kb/orgs/${encodeURIComponent(orgId)}/collections`);
     const managed = (cols.body.collections as Array<{ collectionId: string; managed?: string; name: string }>).find((c) => c.collectionId === `mgd-strategy-${orgId}`);
     expect(managed?.managed).toBe('strategy');
     expect(managed?.name).toBe('Strategy KB');
@@ -70,7 +74,7 @@ describe('ADR 0100 P1 — strategy indexes into the managed Strategy KB', () => 
   it('does NOT index a user-scoped (private) strategy — the RBAC carve-out', async () => {
     const { owner, orgId } = await ownerWithOrg();
     // Positive control in the SAME org: the collection exists and the shared one IS in it.
-    const shared = await owner.post(S, { orgId, title: 'Our shared bet' });
+    const shared = await owner.post<Strategy>(S, { orgId, title: 'Our shared bet' });
     expect(shared.status).toBe(201);
     const priv = await owner.post(S, { orgId, title: 'My private bet', scope: 'user' });
     expect(priv.status).toBe(201);
@@ -79,20 +83,20 @@ describe('ADR 0100 P1 — strategy indexes into the managed Strategy KB', () => 
 
   it('re-indexes on update (single doc, upserted by stable id)', async () => {
     const { owner, orgId } = await ownerWithOrg();
-    const s = await owner.post(S, { orgId, title: 'V1' });
+    const s = await owner.post<Strategy>(S, { orgId, title: 'V1' });
     await owner.patch(`${S}/${s.body.id}`, { title: 'V2 renamed' });
     expect(await kbDocIds(owner, orgId)).toEqual([s.body.id]); // still one doc, not duplicated
     // …and it carries the NEW content: one doc id alone was also the state with no re-index
     // at all (w19g3-kno-update-not-reindexed stayed green on this case).
     const colId = `mgd-strategy-${orgId}`;
-    const doc = await owner.get(`/host/openwop-app/kb/orgs/${encodeURIComponent(orgId)}/collections/${encodeURIComponent(colId)}/documents/${encodeURIComponent(s.body.id)}`);
+    const doc = await owner.get<KnowledgeDocument>(`/host/openwop-app/kb/orgs/${encodeURIComponent(orgId)}/collections/${encodeURIComponent(colId)}/documents/${encodeURIComponent(s.body.id)}`);
     expect(doc.status, JSON.stringify(doc.body)).toBe(200);
     expect(doc.body.title).toBe('V2 renamed');
   });
 
   it('REMOVES the doc when scope changes org→user', async () => {
     const { owner, orgId } = await ownerWithOrg();
-    const s = await owner.post(S, { orgId, title: 'Was shared' });
+    const s = await owner.post<Strategy>(S, { orgId, title: 'Was shared' });
     expect(await kbDocIds(owner, orgId)).toContain(s.body.id);
     const patched = await owner.patch(`${S}/${s.body.id}`, { scope: 'user' });
     expect(patched.status, JSON.stringify(patched.body)).toBe(200);
@@ -101,7 +105,7 @@ describe('ADR 0100 P1 — strategy indexes into the managed Strategy KB', () => 
 
   it('REMOVES the doc on archive', async () => {
     const { owner, orgId } = await ownerWithOrg();
-    const s = await owner.post(S, { orgId, title: 'To archive' });
+    const s = await owner.post<Strategy>(S, { orgId, title: 'To archive' });
     expect(await kbDocIds(owner, orgId)).toContain(s.body.id);
     const del = await owner.del(`${S}/${s.body.id}`); // shared ⇒ soft-archive
     expect(del.status === 200 || del.status === 204).toBe(true);

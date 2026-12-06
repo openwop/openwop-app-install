@@ -58,6 +58,9 @@
  */
 
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
+import { ERASED } from './subjectErasureRedaction.js';
+import { rewriteRowsWithCas } from './subjectActorReattribution.js';
 import { createLogger } from '../observability/logger.js';
 
 const log = createLogger('host.packRevocations');
@@ -82,6 +85,9 @@ export function revocationKey(packName: string, version: string): string {
 }
 
 const store = new DurableCollection<PackRevocation>('pack-revocation', (r) => r.key);
+declareCollection('pack-revocation', { // ADR 1169 P2
+  owner: 'host', description: 'One revoked pack version (or every version of a pack): who revoked it, when and why', tenantKey: 'host-global', pii: ['revokedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'host pack trust list, kept until the revocation is lifted; an erasure re-attributes revokedBy and never lifts a revocation' },
+});
 
 /** Exact `name@version` keys. */
 let cachedKeys = new Set<string>();
@@ -190,6 +196,26 @@ export async function unrevokePack(packName: string, version: string): Promise<b
   const existed = await store.delete(revocationKey(packName, version));
   await loadPackRevocations();
   return existed;
+}
+
+/**
+ * ADR 1169/1170 CAT-10 — DSAR erasure. A revocation must SURVIVE erasure (ADR
+ * 0555: deleting it would re-enable code believed compromised), so the row is
+ * KEPT and only a `revokedBy` naming the subject becomes `[erased]`. The
+ * operator's `reason` describes the pack, not a person, and is kept. Host-global:
+ * the rows carry no tenant, so the match is the subject's key forms alone (the
+ * feature-toggle precedent). The revocation SET is unchanged, so no cache reload.
+ */
+export async function erasePackRevocationSubject(forms: ReadonlySet<string>): Promise<number> {
+  // Compare-and-swap: a lift or re-revoke between the read and the write wins.
+  return rewriteRowsWithCas(store, (r) => r.key, (await store.list()).filter((r) => forms.has(r.revokedBy)),
+    (cur) => (forms.has(cur.revokedBy) ? { ...cur, revokedBy: ERASED } : null), 'pack-revocation erasure');
+}
+
+/** ADR 1170 — the read twin of `erasePackRevocationSubject`. Read only. */
+export async function listPackRevocationsForSubjectExport(forms: ReadonlySet<string>): Promise<unknown[]> {
+  return (await store.list()).filter((r) => forms.has(r.revokedBy))
+    .map((r) => ({ packName: r.packName, version: r.version, revokedBy: r.revokedBy, revokedAt: r.revokedAt, reason: r.reason }));
 }
 
 /** Test-only: clear revocations + cache. */

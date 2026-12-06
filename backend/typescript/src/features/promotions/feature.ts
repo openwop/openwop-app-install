@@ -16,7 +16,8 @@ import { registerPromotionsAgentTools } from './agentTools.js';
 import { setOrderDiscountHook, setOrderPromotionHoldHooks } from '../commerce/promotionSeam.js';
 import { onProductDeleted } from '../commerce/productLifecycleSeam.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
-import { applyPromotions, pruneProductRefs, erasePromotionSubject, commitBudgetHolds, releaseBudgetHolds } from './promotionsService.js';
+import { applyPromotions, pruneProductRefs, erasePromotionSubject, exportPromotionSubject, commitBudgetHolds, releaseBudgetHolds } from './promotionsService.js';
+import { registerSubjectExporter } from '../../host/subjectExport.js';
 import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
 import { exportPromotionsData } from './dataExport.js';
 
@@ -46,6 +47,7 @@ export const promotionsFeature: BackendFeature = {
     registerSubjectEraser(async function erasePromotions(tenantId, subjectKey) {
       await erasePromotionSubject(tenantId, subjectKey);
     });
+    registerSubjectExporter(exportPromotionSubject, { mirrors: ['erasePromotions'] }); // ADR 1170 P2
   },
   // ADR 1025 D3 — the write needs what its HTTP door and chat tool need; the ADR 0832
   // default floor is membership (workspace:read), which let a Viewer-acting run write.

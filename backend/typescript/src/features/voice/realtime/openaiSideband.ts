@@ -26,6 +26,7 @@ import {
   type DelegableAgent, type SpeakerSnapshot,
 } from './delegation.js';
 import { truncateFencedContent } from '../../../host/untrustedContent.js';
+import { boundConversationState } from './boundConversation.js';
 import { voiceAuthorityHolds, type VoiceAuthorityLapse, type VoiceAuthoritySnapshot, type VoiceAuthorityVerdict } from '../voiceAuthority.js';
 
 /** TOCC-4 (ADR 0604) — the budget for a tool result spoken back into a LIVE
@@ -139,7 +140,19 @@ export interface SidebandDeps {
   };
 }
 async function authorizeSession(s: SidebandSession): Promise<VoiceAuthorityVerdict> {
-  return s.authority ? voiceAuthorityHolds(s.authority) : { ok: false, reason: 'toggle_off' };
+  if (!s.authority) return { ok: false, reason: 'toggle_off' };
+  const verdict = await voiceAuthorityHolds(s.authority);
+  if (!verdict.ok) return verdict;
+  // ADR 1169 RI-12 — the conversation bound at connect must still exist and be visible to
+  // the opener before a tool runs in it or a transcript lands in it.
+  // A store error is `authority_unavailable` (refuse this event, keep the call), never a
+  // `conversation_lost` revoke: a DB blip must not end a live call.
+  if (s.conversationId) {
+    const state = await boundConversationState(s.tenantId, s.conversationId, s.userId);
+    if (state === 'unavailable') return { ok: false, reason: 'authority_unavailable' };
+    if (state === 'lost') return { ok: false, reason: 'conversation_lost' };
+  }
+  return verdict;
 }
 const DEFAULT_DEPS: SidebandDeps = { persist: persistTranscript, authorize: authorizeSession };
 

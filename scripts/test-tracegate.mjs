@@ -18,6 +18,7 @@ const fileURLToPathSafe = () => fileURLToPath(import.meta.url);
 
 const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'tracegate-selftest-'));
 const ledger = fs.mkdtempSync(path.join(os.tmpdir(), 'tracegate-ledger-'));
+delete process.env.OPENWOP_QUARANTINE_START_HEAD; delete process.env.OPENWOP_QUARANTINE_START_CLEAN; // ci.sh exports the gate's own (ADR 1231)
 process.env.OPENWOP_TRACEGATE_ROOT = repo;
 process.env.OPENWOP_TRACEGATE_LEDGER = ledger;
 process.env.OPENWOP_TRACEGATE_TEST_LIST = 'backend/typescript/test/x.test.ts';
@@ -354,6 +355,38 @@ check('...and a lane past the default 14-day bar audits at the normal 5%', tg.en
   fs.writeFileSync(ml, 'at\tlane\thead\tfile\treason\n' + [new Date(Date.now() - 3_600_000).toISOString(), 'backend', 'deadbeef0000', TEST, 'x'].join('\t') + '\n');
   check('...but a recent un-triaged MISS suspends a lane that otherwise meets the bar', !tg.entryBar('backend').ok && tg.effectiveMode('backend') === 'shadow', JSON.stringify(tg.entryBar('backend')));
   fs.rmSync(ml);
+}
+// ADR 1231 — the miss POLICY: flake never counts, hole suspends, un-triaged is a RATE.
+// 100 clean gates over 13 days, so one un-triaged gate is 1% (under the 2% default).
+{
+  const many = Array.from({ length: 100 }, (_, i) => [new Date(Date.now() - (13 - i * 0.12) * 86_400_000).toISOString(), 'backend', 'shadow', `h${i}`, 10, 1, 9, 0, '10.0', 0].join('\t'));
+  fs.writeFileSync(path.join(ledger, shadow), 'at\tlane\tmode\thead\tfiles\tmust_run\treusable\taudited\trun_time_pct\tmisses\n' + many.join('\n') + '\n');
+  const ml = path.join(ledger, 'misses-zz-rate.tsv'); const tl = path.join(ledger, 'triage-zz-rate.tsv');
+  const missRow = (hoursAgo, head, file = TEST) => [new Date(Date.now() - hoursAgo * 3_600_000).toISOString(), 'backend', head, file, 'x'].join('\t');
+  const writeMisses = (rows) => fs.writeFileSync(ml, 'at\tlane\thead\tfile\treason\n' + rows.join('\n') + '\n');
+  const writeTriage = (rows) => fs.writeFileSync(tl, 'at\tlane\tfile\thead\tverdict\n' + rows.map(([head, v]) => [new Date().toISOString(), 'backend', TEST, head, v].join('\t')).join('\n') + '\n');
+  const eb = () => tg.entryBar('backend');
+  // One gate, six un-triaged misses (a load storm the re-check never reached): ONE bad gate.
+  { const t = new Date(Date.now() - 5 * 3_600_000).toISOString(); writeMisses(['a', 'b', 'c', 'd', 'e', 'f'].map((f) => [t, 'backend', 'storm0000000', `backend/typescript/test/${f}.test.ts`, 'x'].join('\t'))); }
+  check('rate: six un-triaged misses in ONE gate are one bad gate of 100 (1% ≤ 2%) → the lane enters', eb().ok && eb().missGates === 1 && eb().untriaged === 6 && tg.effectiveMode('backend') === 'enforce', JSON.stringify(eb()));
+  process.env.OPENWOP_TRACEGATE_ENTRY_POLICY = 'single-miss';
+  check('OPENWOP_TRACEGATE_ENTRY_POLICY=single-miss: the old rule, any un-triaged miss suspends', !eb().ok && tg.effectiveMode('backend') === 'shadow', JSON.stringify(eb()));
+  delete process.env.OPENWOP_TRACEGATE_ENTRY_POLICY;
+  writeMisses([missRow(1, 'g1'), missRow(2, 'g2'), missRow(3, 'g3')]);
+  check('rate: three bad gates of 100 (3% > 2%) → suspended', !eb().ok && eb().missGates === 3 && /rate/.test(eb().suspendWhy), JSON.stringify(eb()));
+  process.env.OPENWOP_TRACEGATE_MISS_RATE_MAX = '0.05';
+  check('OPENWOP_TRACEGATE_MISS_RATE_MAX raises the threshold (3% ≤ 5%)', eb().ok, JSON.stringify(eb()));
+  delete process.env.OPENWOP_TRACEGATE_MISS_RATE_MAX;
+  writeTriage([['g1', 'flake'], ['g2', 'flake'], ['g3', 'flake']]);
+  check('rate: misses triaged FLAKE never count (0 bad gates)', eb().ok && eb().missGates === 0, JSON.stringify(eb()));
+  writeMisses(Array.from({ length: 20 }, (_, i) => missRow(1 + i, `fl${i}`)));
+  writeTriage(Array.from({ length: 20 }, (_, i) => [`fl${i}`, 'flake']));
+  check('rate: TWENTY flake-triaged miss gates of 100 still do not count', eb().ok, JSON.stringify(eb()));
+  writeMisses([missRow(1, 'hole00000000')]); writeTriage([['hole00000000', 'hole']]);
+  check('a single HOLE suspends at once, whatever the rate', !eb().ok && eb().holes === 1 && /HOLE/.test(eb().suspendWhy), JSON.stringify(eb()));
+  writeMisses([missRow(15 * 24, 'old000000000')]); writeTriage([['old000000000', 'hole']]);
+  check('a hole older than 14 days no longer suspends', eb().ok, JSON.stringify(eb()));
+  fs.rmSync(ml); fs.rmSync(tl);
 }
 fs.writeFileSync(path.join(ledger, shadow), 'at\tlane\tmode\thead\tfiles\tmust_run\treusable\taudited\trun_time_pct\tmisses\n' + rows.slice(-10).join('\n') + '\n');
 check('entry bar NOT met with 10 observations → auto = shadow', !tg.entryBar('backend').ok && tg.effectiveMode('backend') === 'shadow');
@@ -702,7 +735,100 @@ process.exit(0);
   // files from the background ingest's rm) and writes the packet on red.
   const ci = fs.readFileSync(path.join(path.dirname(fileURLToPathSafe()), 'ci.sh'), 'utf8');
   check('red: the gate keeps each red lane\'s files and writes its packet', ['be', 'fe'].every((l) => new RegExp(`tg_end "\\$${l}_rc"`).test(ci))
-    && /\{ tg_recheck_misses backend [^}]*tg_red_packet backend;/.test(ci) && /\{ tg_recheck_misses frontend [^}]*tg_red_packet frontend;/.test(ci));
+    && /\{ tg_recheck_reds backend [^}]*tg_red_packet backend;/.test(ci) && /\{ tg_recheck_reds frontend [^}]*tg_red_packet frontend;/.test(ci));
+  check('red: the gate\'s re-check is the vendored solo re-check, before the packet', ci.includes('node "$TG" red recheck --lane "$ln" --run "$TG_RED_RUN" --dir "$dir"'));
+}
+
+// ── 2026-12-01 (tracegate-ci 720b219): solo re-check of EVERY red, classes, verdict ──
+// A file that fails in the run and passes alone on a CONTENDED machine is `load`;
+// one that fails alone too is `real`. All-load → do-not-bisect:load; any real →
+// bisect; two sibling gates of one train (no PR in common) red on the same files →
+// do-not-bisect:environment. Fake runner: OPENWOP_TRACEGATE_RECHECK_CMD (exit 0 =
+// passes alone); fake machine: TRACEGATE_BROKER_SAMPLE_FILE.
+{
+  const LF = 'backend/typescript/test/red-load.test.ts', RLF = 'backend/typescript/test/red-real.test.ts';
+  w(LF, 'export {};\n'); w(RLF, 'export {};\n');
+  const HR = tg.head();
+  const sample = path.join(os.tmpdir(), `tg-sample-${process.pid}.json`);
+  fs.writeFileSync(sample, JSON.stringify({ cores: 10, load1: 31, loadPerCore: 3.1, freeMB: 500, pressure: 'warn', swapTotalMB: 4096, swapFreeMB: 100 }));
+  process.env.TRACEGATE_BROKER_SAMPLE_FILE = sample;
+  const calls = path.join(os.tmpdir(), `tg-recheck-calls-${process.pid}.log`);
+  process.env.OPENWOP_TRACEGATE_RECHECK_CMD = `echo "$PWD $1" >> ${JSON.stringify(calls)}; case "$1" in *red-real*) exit 1;; *) exit 0;; esac`;
+  const redRun = (files) => {
+    const rr = fs.mkdtempSync(path.join(os.tmpdir(), 'tracegate-red2-'));
+    fs.writeFileSync(path.join(rr, 'predict.json'), JSON.stringify({ head: HR, mode: 'shadow', decisions: {} }));
+    fs.writeFileSync(path.join(rr, 'results.json'), JSON.stringify({ testResults: files.map((file) => ({ name: path.join(repo, file), status: 'failed', message: '', assertionResults: [{ status: 'failed', fullName: `${file} case`, failureMessages: ['boom'] }] })) }));
+    return rr;
+  };
+  const gate = async (files, train = null) => {
+    for (const k of ['TRACEGATE_TRAIN_ID', 'TRACEGATE_TRAIN_PRS']) delete process.env[k];
+    if (train) { process.env.TRACEGATE_TRAIN_ID = train.id; process.env.TRACEGATE_TRAIN_PRS = train.prs; }
+    const rr = redRun(files);
+    const solo = await tg.redCmd('recheck', { lane: 'backend', run: rr, dir: 'backend/typescript' });
+    const pk = await tg.redCmd('write', { lane: 'backend', run: rr });
+    fs.rmSync(rr, { recursive: true, force: true });
+    return { solo, pk };
+  };
+  const cls = (pk, f) => pk.failed.find((x) => x.file === f)?.class;
+  fs.rmSync(calls, { force: true });
+  const a = await gate([LF, RLF]);
+  check('red recheck: EVERY failing file is re-run alone, not only misses', Object.keys(a.solo.results).sort().join() === [LF, RLF].sort().join(), JSON.stringify(a.solo.results));
+  const ran = fs.readFileSync(calls, 'utf8');
+  check('red recheck: each re-run is the lane-relative file, in the lane dir', ran.includes('/backend/typescript test/red-load.test.ts') && ran.includes('/backend/typescript test/red-real.test.ts'), ran);
+  check('red packet v2: the machine at failure and its contention are recorded', a.pk.machine?.pressure === 'warn' && a.pk.contention?.contended === true, JSON.stringify(a.pk.contention));
+  check('red packet v2: passes alone under contention = load; fails alone = real', cls(a.pk, LF) === 'load' && cls(a.pk, RLF) === 'real', `${cls(a.pk, LF)} ${cls(a.pk, RLF)}`);
+  {
+    // ADR 1231: every solo verdict is quarantine evidence, written by the recheck itself.
+    let qo = ''; try { qo = fs.readdirSync(path.join(ledger, 'quarantine')).filter((f) => f.startsWith('outcomes-')).map((f) => fs.readFileSync(path.join(ledger, 'quarantine', f), 'utf8')).join(''); } catch { /* none */ }
+    check('red recheck → quarantine: passed alone = flaky, failed alone = real', new RegExp(`\\t${LF.replace(/[.]/g, '\\.')}\\t[0-9a-f]{12}\\tflaky\\t`).test(qo) && new RegExp(`\\t${RLF.replace(/[.]/g, '\\.')}\\t[0-9a-f]{12}\\treal\\t`).test(qo), qo);
+  }
+  {
+    // ADR 1231: a MISS that FAILS alone is triaged `hole` by the recheck (it suspends at once).
+    // As in a gate: report() logged the miss before the re-check runs.
+    const hml = path.join(ledger, 'misses-zz-hole.tsv');
+    fs.writeFileSync(hml, 'at\tlane\thead\tfile\treason\n' + [new Date().toISOString(), 'backend', HR.slice(0, 12), RLF, 'x'].join('\t') + '\n');
+    const rr = redRun([RLF]); fs.writeFileSync(path.join(rr, 'misses.txt'), `${RLF}\n`);
+    await tg.redCmd('recheck', { lane: 'backend', run: rr, dir: 'backend/typescript' });
+    fs.rmSync(rr, { recursive: true, force: true });
+    const tri = fs.readdirSync(ledger).filter((f) => f.startsWith('triage-')).map((f) => fs.readFileSync(path.join(ledger, f), 'utf8')).join('');
+    check('red recheck: a MISS that fails alone is triaged HOLE', tri.split('\n').some((l) => l.includes(`\t${RLF}\t${HR.slice(0, 12)}\thole`)), tri);
+    check('...and that HOLE suspends the lane (ADR 1231)', tg.entryBar('backend').holes >= 1 && tg.entryBar('backend').recentMiss === true, JSON.stringify(tg.entryBar('backend')));
+    fs.rmSync(hml);
+  }
+  let v = await tg.redCmd('verdict', {}, a.pk.id);
+  check('red verdict: a real file → bisect', v.verdict === 'bisect' && v.red === true, JSON.stringify(v));
+  const b = await gate([LF]);
+  v = await tg.redCmd('verdict', {}, b.pk.id);
+  check('red verdict: every failing file is load → do-not-bisect:load', v.verdict === 'do-not-bisect:load' && v.red === true, JSON.stringify(v));
+  fs.writeFileSync(sample, JSON.stringify({ cores: 10, load1: 1, loadPerCore: 0.1, freeMB: 9000, pressure: 'normal', swapTotalMB: 4096, swapFreeMB: 100 }));
+  const c = await gate([LF]);
+  v = await tg.redCmd('verdict', {}, c.pk.id);
+  check('red verdict: passes alone on a QUIET machine → bisect + escalate, never load', cls(c.pk, LF) === 'unexplained-pass-alone' && v.verdict === 'bisect' && v.escalate === true, JSON.stringify(v));
+  const T = `train-selftest-${process.pid}`;
+  const s1 = await gate([RLF], { id: T, prs: '11,12' });
+  v = await tg.redCmd('verdict', { head: HR, train: T, json: true });
+  check('red verdict --head --train: one red sub-gate of a real file → bisect', v.verdict === 'bisect', JSON.stringify(v));
+  const s2 = await gate([RLF], { id: T, prs: '13,14' });
+  v = await tg.redCmd('verdict', {}, s2.pk.id);
+  check('red verdict: a SIBLING sub-gate (no PR in common) red on the same files → do-not-bisect:environment', v.verdict === 'do-not-bisect:environment' && v.siblings.includes(s1.pk.id), JSON.stringify(v));
+  const s3 = await gate([RLF], { id: T, prs: '12,13' }); // shares a PR with BOTH earlier gates
+  v = await tg.redCmd('verdict', {}, s3.pk.id);
+  check('red verdict: ...but not when the two share a PR', v.verdict === 'bisect', JSON.stringify(v));
+  // tracegate-ci 0.12.0 (#43): a file is base-red only when the base fails the SAME
+  // set of test cases. One shared case is not enough: a date bomb on the base failing
+  // case X must not hide a PR that broke case Y in the same file.
+  const { baseRedOf } = await import(new URL('./vendor/tracegate-ci/src/red.mjs', import.meta.url).href);
+  const fr = (cases, baseResult, baseCases) => ({ class: 'real', cases, base: { result: baseResult, cases: baseCases } });
+  check('red base-red: the same failing cases at the base → base-red', baseRedOf(fr(['x'], 'failed', ['x'])) === true);
+  check('red base-red: the base fails X, the train fails X and Y → NOT base-red (Y is the PR\'s)', baseRedOf(fr(['x', 'y'], 'failed', ['x'])) === false);
+  check('red base-red: the base fails X and Z, the train only X → NOT base-red', baseRedOf(fr(['x'], 'failed', ['x', 'z'])) === false);
+  check('red base-red: a base that passed, or a file that is not real → NOT base-red', baseRedOf(fr(['x'], 'passed', ['x'])) === false && baseRedOf({ ...fr(['x'], 'failed', ['x']), class: 'load' }) === false);
+  process.env.TRACEGATE_RED_RECHECK = 'off';
+  fs.rmSync(calls, { force: true });
+  const d = await gate([LF]);
+  check('red recheck: TRACEGATE_RED_RECHECK=off re-runs misses only (none here) → unchecked', Object.keys(d.solo.results).length === 0 && !fs.existsSync(calls) && cls(d.pk, LF) === 'unchecked', JSON.stringify(d.solo));
+  for (const k of ['TRACEGATE_RED_RECHECK', 'TRACEGATE_BROKER_SAMPLE_FILE', 'OPENWOP_TRACEGATE_RECHECK_CMD', 'TRACEGATE_TRAIN_ID', 'TRACEGATE_TRAIN_PRS']) delete process.env[k];
+  fs.rmSync(sample, { force: true }); fs.rmSync(calls, { force: true });
 }
 
 // ── ADR 1028 P1: the package's keyedExtract for i18n tables ─────────────────

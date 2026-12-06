@@ -17,7 +17,8 @@ import { buildDealerSurface } from './surface.js';
 import { registerDealerAgentTools } from './agentTools.js';
 import { registerDealerRegistrationGate } from './registrationApproval.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
-import { eraseSubjectDealers } from './entities/registration.js';
+import { registerSubjectExporter } from '../../host/subjectExport.js';
+import { eraseSubjectDealers, exportSubjectDealers } from './entities/registration.js';
 import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
 import { exportDealersData } from './dataExport.js';
 
@@ -41,6 +42,7 @@ export const dealersFeature: BackendFeature = {
     // R2 DLR2-M3 — subject erasure. Registered unconditionally: an erasure must not
     // depend on a feature toggle being on today. See `eraseSubjectDealers`.
     registerSubjectEraser(eraseSubjectDealers);
+    registerSubjectExporter(exportSubjectDealers, { mirrors: ['eraseSubjectDealers'] });
   },
   // Face 2 (ADR 0014) — the ctx.features.dealers workflow surface (P3).
   surface: { id: 'dealers', build: buildDealerSurface },

@@ -9,8 +9,9 @@
 
 import Database from 'better-sqlite3';
 import { aggregateHostExtTenantActivity, HOSTEXT_ACTIVITY_ROW_CAP } from '../hostExtActivity.js';
+import { kvGroupOf, kvNamespaceOf, kvPrefixRegistry, sortKvPrefixStats } from '../kvNamespaceStats.js';
 import { withRemovalStamp } from '../runRetentionStamp.js';
-import { planHostExtRekey, rekeyTenantSegment, runBudgetBucketBelongsTo, tenantFoldNeedles } from '../tenantMigration.js';
+import { planHostExtRekey, rekeyTenantSegment, runBudgetBucketBelongsTo, runBudgetBucketTenant, tenantFoldNeedles, TENANT_FOLD_SUM_COLUMNS, quoteIdent } from '../tenantMigration.js';
 import { TERMINAL_RUN_STATUSES } from '@openwop/openwop';
 import { EventEmitter } from 'node:events';
 import { mkdirSync } from 'node:fs';
@@ -48,11 +49,16 @@ import type {
   RelayDeviceRecord,
 } from '../../messaging/types.js';
 import { egressExtraJson, applyEgressExtra } from '../../messaging/types.js';
-import { ADMISSION_HOLDING_STATUSES, AdmissionRefusedError, IdempotentCommitRejectedError, PAYLOAD_KEY_RE, RUN_FINAL_STATUSES, type Storage } from '../storage.js';
+import { ADMISSION_HOLDING_STATUSES, AdmissionRefusedError, IdempotentCommitRejectedError, PAYLOAD_KEY_RE, RUN_FINAL_STATUSES, kvMetaParams, type Storage } from '../storage.js';
 import { applyMigrations } from './schema.js';
+import { decodeRecord, foldConflictError, pageOf, planFoldCollisions, typedTableFoldPolicy, planCount, planDelete, planGet, planInsert, planDeleteIds, planPurgeSelect, planQuery, planSwap, planUpsert, SQLITE_TABLE_SEQ_BUMP, type TableDef } from '../typedTable.js';
+import { resolveTxScope } from '../tenantTxContext.js';
+import { installSqliteRowShadow } from '../tenantRowShadow.js';
+import { auditTenantOf, RUN_CHILD_TENANT_TABLES, PARENT_TENANT_TABLES, PARENT_TENANT_SOURCE, isTenantBulkTable } from '../auditTenant.js';
 import { isForwardExecutionEvent, RunLogClosedError, TERMINAL_RUN_EVENT_TYPES } from '../runLogClosure.js';
 import { nextChatMessageCreatedAt } from '../chatMessageOrder.js';
 import { toolBoundaryKeyPatterns, clarificationCheckpointKeyPattern } from '../runKvKeys.js';
+import { analyticsOutboxEnabled, noteAnalyticsOutboxInsertFailed, runAnalyticsOutboxFault, runEventOutboxRow, admitRunEventOutboxRow, validateAnalyticsOutboxRow, AnalyticsOutboxBudget, ANALYTICS_OUTBOX_LIMITS, ANALYTICS_DEAD_LETTER_FLOOR, type AnalyticsOutboxRow, type StoredAnalyticsOutboxRow, type AppendEventOptions } from '../analyticsOutbox.js';
 
 /** Every table with a `tenant_id` column, read from the live schema (memoized
  *  per Database). The single source of truth for tenant-scoped bulk ops
@@ -75,7 +81,52 @@ function stampDeletedRunRequests(db: Database.Database, tenantId: string, runId:
   return Number(res.changes ?? 0);
 }
 
+/**
+ * ADR 0287 + ADR 1172 correction (grade-workflows) — the ONE selection of runs
+ * the engine-table prune may delete (mirrors `prunableRunWhere` in
+ * postgres/index.ts; shared with the dry-run count). Aliased `r`. Kept: non-
+ * terminal, fresh, a held tenant's, pinned (`metadata.pinned` true / "true";
+ * an unparseable `metadata` is KEPT — keep when unsure), and the
+ * `parent_run_id` of any NON-terminal run (a live fork's source). Bind with
+ * `prunableRunParams`.
+ */
+function prunableRunWhere(): string {
+  const t = TERMINAL_RUN_STATUSES.map(() => '?').join(',');
+  return `WHERE r.status IN (${t}) AND r.updated_at < ?
+    AND r.tenant_id NOT IN (SELECT value FROM json_each(?))
+    AND NOT (CASE WHEN r.metadata IS NULL THEN 0
+                  WHEN json_valid(r.metadata) THEN COALESCE(json_extract(r.metadata, '$.pinned') IN (1, 'true'), 0)
+                  ELSE 1 END)
+    AND NOT EXISTS (SELECT 1 FROM runs f WHERE f.parent_run_id = r.run_id AND f.status NOT IN (${t}))`;
+}
+function prunableRunParams(cutoffIso: string, heldTenantIdsJson: string): unknown[] {
+  return [...TERMINAL_RUN_STATUSES, cutoffIso, heldTenantIdsJson, ...TERMINAL_RUN_STATUSES];
+}
+
 const tenantTablesCache = new WeakMap<Database.Database, string[]>();
+/** ADR 1175 — per tenant table, the OTHER columns of each unique key (primary
+ *  key or unique index) that includes `tenant_id`. Partial indexes are skipped.
+ *  The Postgres adapter's `tenantUniqueKeysPg` is its lockstep twin. */
+const tenantUniqueKeysCache = new WeakMap<Database.Database, Map<string, string[][]>>();
+function tenantUniqueKeys(db: Database.Database): Map<string, string[][]> {
+  const cached = tenantUniqueKeysCache.get(db);
+  if (cached) return cached;
+  const out = new Map<string, string[][]>();
+  for (const t of tenantScopedTables(db)) {
+    const idx = db.prepare(`SELECT name, "unique" AS u, partial FROM pragma_index_list(?)`).all(t) as Array<{ name: string; u: number; partial: number }>;
+    for (const i of idx) {
+      if (!i.u || i.partial) continue;
+      const cols = (db.prepare(`SELECT name FROM pragma_index_info(?) ORDER BY seqno`).all(i.name) as Array<{ name: string | null }>).map((c) => c.name);
+      if (cols.some((c) => c === null) || !cols.includes('tenant_id')) continue; // expression column, or not tenant-keyed
+      const list = out.get(t) ?? [];
+      list.push((cols as string[]).filter((c) => c !== 'tenant_id'));
+      out.set(t, list);
+    }
+  }
+  tenantUniqueKeysCache.set(db, out);
+  return out;
+}
+
 function tenantScopedTables(db: Database.Database): string[] {
   const cached = tenantTablesCache.get(db);
   if (cached) return cached;
@@ -87,7 +138,10 @@ function tenantScopedTables(db: Database.Database): string[] {
        ORDER BY m.name`,
     )
     .all() as Array<{ name: string }>;
-  const names = rows.map((r) => r.name);
+  // ADR 1165 — `audit_log` carries `tenant_id` but is exempt from teardown and
+  // the fold: security events persist past deletion by design. STO-1: the run's
+  // child tables are never addressed by `tenant_id` either (`isTenantBulkTable`).
+  const names = rows.map((r) => r.name).filter(isTenantBulkTable);
   tenantTablesCache.set(db, names);
   return names;
 }
@@ -178,12 +232,25 @@ export function openSqliteStorage(dbPath: string): Storage {
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
   applyMigrations(db);
+  // ADR 1185 ISO-6a — the result-row tenant shadow, in lockstep with the
+  // Postgres adapter's pool.query hook: wrap `prepare` once, after migrations and
+  // before every statement below, so `.get` / `.all` results returned to a
+  // tenant are checked for another tenant's rows. Off by default
+  // (OPENWOP_TENANT_SHADOW=log); off, `prepare` is not touched.
+  installSqliteRowShadow(db, () => resolveTxScope({}, { countMismatch: false }));
+  // ADR 1163 — tail of the in-process app-migration lock queue (see `withMigrationLock`).
+  let migrationLockTail: Promise<void> = Promise.resolve();
 
   // Cross-instance pub/sub is in-process here: sqlite is single-node, so an
   // EventEmitter delivers a publish to every subscriber in the one process.
   // (The Postgres adapter uses LISTEN/NOTIFY for true cross-instance fan-out.)
   const pubsub = new EventEmitter();
   pubsub.setMaxListeners(0); // many concurrent SSE subscribers
+
+  /** ADR 1203 D6 — the next version of a typed table, from its one-row counter.
+   *  Call only inside the write's transaction. */
+  const sqliteNextTableVersion = (def: TableDef): number =>
+    Number((db.prepare(SQLITE_TABLE_SEQ_BUMP).get(def.name) as { last_version: number }).last_version);
 
   // ── statements (prepared once for reuse) ──
 
@@ -204,6 +271,19 @@ export function openSqliteStorage(dbPath: string): Storage {
   `);
 
   const getRunStmt = db.prepare(`SELECT * FROM runs WHERE run_id = ?`);
+
+  // ADR 1180 P2 — the one host_ext_kv upsert (kvSet + a successful CAS). The
+  // database bumps `version` on every write; an omitted meta field binds NULL,
+  // which COALESCE reads as "keep the stored stamp".
+  const kvUpsert = db.prepare(`
+    INSERT INTO host_ext_kv (k, v, updated_at, ns, tenant_id, expires_at, version)
+    VALUES (?, ?, ?, ?, ?, ?, 1)
+    ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated_at = excluded.updated_at,
+      ns = COALESCE(excluded.ns, host_ext_kv.ns),
+      tenant_id = COALESCE(excluded.tenant_id, host_ext_kv.tenant_id),
+      expires_at = COALESCE(excluded.expires_at, host_ext_kv.expires_at),
+      version = host_ext_kv.version + 1
+  `);
 
   const listRunsStmt = db.prepare(`
     SELECT * FROM runs
@@ -299,8 +379,9 @@ export function openSqliteStorage(dbPath: string): Storage {
   `);
 
   const appendEventStmt = db.prepare(`
-    INSERT INTO events (event_id, run_id, sequence, type, node_id, payload, timestamp, causation_id)
-    VALUES (@eventId, @runId, @sequence, @type, @nodeId, @payload, @timestamp, @causationId)
+    INSERT INTO events (event_id, run_id, sequence, type, node_id, payload, timestamp, causation_id, tenant_id)
+    VALUES (@eventId, @runId, @sequence, @type, @nodeId, @payload, @timestamp, @causationId,
+            (SELECT tenant_id FROM runs WHERE run_id = @runId))
   `);
 
   // RFC 0171 §A.3 / `events.md` §Shape + `schemas/run-event.schema.json`: the FIRST
@@ -336,9 +417,10 @@ export function openSqliteStorage(dbPath: string): Storage {
 
   const insertInterruptStmt = db.prepare(`
     INSERT INTO interrupts (
-      interrupt_id, run_id, node_id, kind, token, data, resume_schema, created_at, expires_at, resolved_at, resolved_value
+      interrupt_id, run_id, node_id, kind, token, data, resume_schema, created_at, expires_at, resolved_at, resolved_value, tenant_id
     ) VALUES (
-      @interruptId, @runId, @nodeId, @kind, @token, @data, @resumeSchema, @createdAt, @expiresAt, @resolvedAt, @resolvedValue
+      @interruptId, @runId, @nodeId, @kind, @token, @data, @resumeSchema, @createdAt, @expiresAt, @resolvedAt, @resolvedValue,
+      (SELECT tenant_id FROM runs WHERE run_id = @runId)
     )
   `);
 
@@ -591,24 +673,36 @@ export function openSqliteStorage(dbPath: string): Storage {
       updated_at       = excluded.updated_at
   `);
   const getSecretStmt = db.prepare(`SELECT encrypted_record FROM byok_secrets WHERE credential_ref = ?`);
+  const casSecretStmt = db.prepare(
+    `UPDATE byok_secrets SET encrypted_record = @next, updated_at = @now WHERE credential_ref = @ref AND encrypted_record = @expected`,
+  );
   const deleteSecretStmt = db.prepare(`DELETE FROM byok_secrets WHERE credential_ref = ?`);
   const listSecretRefsStmt = db.prepare(`SELECT credential_ref FROM byok_secrets ORDER BY credential_ref ASC`);
 
+  // ADR 1202 — `expires_at` (ISO TEXT, NULL = never) marks an anonymous-lane
+  // row. Every read hides an expired row; the upsert always writes the column.
   const upsertTenantSecretStmt = db.prepare(`
-    INSERT INTO byok_tenant_secrets (tenant_id, credential_ref, encrypted_record, created_at, updated_at)
-    VALUES (@tenant, @ref, @rec, @now, @now)
+    INSERT INTO byok_tenant_secrets (tenant_id, credential_ref, encrypted_record, created_at, updated_at, expires_at)
+    VALUES (@tenant, @ref, @rec, @now, @now, @expiresAt)
     ON CONFLICT(tenant_id, credential_ref) DO UPDATE SET
       encrypted_record = excluded.encrypted_record,
-      updated_at       = excluded.updated_at
+      updated_at       = excluded.updated_at,
+      expires_at       = excluded.expires_at
   `);
   const getTenantSecretStmt = db.prepare(
-    `SELECT encrypted_record FROM byok_tenant_secrets WHERE tenant_id = ? AND credential_ref = ?`,
+    `SELECT encrypted_record, expires_at FROM byok_tenant_secrets
+      WHERE tenant_id = ? AND credential_ref = ? AND (expires_at IS NULL OR expires_at > ?)`,
+  );
+  const purgeExpiredTenantSecretsStmt = db.prepare(
+    `DELETE FROM byok_tenant_secrets WHERE rowid IN (
+       SELECT rowid FROM byok_tenant_secrets WHERE expires_at IS NOT NULL AND expires_at <= ? LIMIT ?)`,
   );
   const deleteTenantSecretStmt = db.prepare(
     `DELETE FROM byok_tenant_secrets WHERE tenant_id = ? AND credential_ref = ?`,
   );
   const listTenantSecretRefsStmt = db.prepare(
-    `SELECT credential_ref FROM byok_tenant_secrets WHERE tenant_id = ? ORDER BY credential_ref ASC`,
+    `SELECT credential_ref FROM byok_tenant_secrets
+      WHERE tenant_id = ? AND (expires_at IS NULL OR expires_at > ?) ORDER BY credential_ref ASC`,
   );
   const deleteAllTenantSecretsStmt = db.prepare(
     `DELETE FROM byok_tenant_secrets WHERE tenant_id = ?`,
@@ -737,9 +831,11 @@ export function openSqliteStorage(dbPath: string): Storage {
   const chatMessageHeadStmt = db.prepare(`
     SELECT MAX(created_at) AS head FROM chat_messages WHERE session_id = ?
   `);
+  // ADR 1185 ISO-9 — `tenant_id` is the session's, read in the same statement
+  // (the 8th parameter is the session id again).
   const appendChatMessageStmt = db.prepare(`
-    INSERT INTO chat_messages (message_id, session_id, role, content, meta, author_subject, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO chat_messages (message_id, session_id, role, content, meta, author_subject, created_at, tenant_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, (SELECT s.tenant_id FROM chat_sessions s WHERE s.session_id = ?))
   `);
   // ADR 0102 Phase 2 — read a single message's author for the edit-authz gate.
   const getChatMessageAuthorStmt = db.prepare(`
@@ -770,8 +866,8 @@ export function openSqliteStorage(dbPath: string): Storage {
   `);
 
   const insertAuditStmt = db.prepare(`
-    INSERT INTO audit_log (audit_id, timestamp, principal_id, action, resource, outcome, payload)
-    VALUES (@auditId, @timestamp, @principalId, @action, @resource, @outcome, @payload)
+    INSERT INTO audit_log (audit_id, timestamp, principal_id, action, resource, outcome, payload, tenant_id)
+    VALUES (@auditId, @timestamp, @principalId, @action, @resource, @outcome, @payload, @tenantId)
   `);
 
   const getInvocationStmt = db.prepare(`
@@ -791,8 +887,8 @@ export function openSqliteStorage(dbPath: string): Storage {
   // evaluated inside the same statement. `changes > 0` iff THIS caller now holds
   // the claim — either it inserted, or it took over a claim that had gone stale.
   const claimInvocationStmt = db.prepare(`
-    INSERT INTO invocation_claim (run_id, node_id, invocation_id, claimed_at)
-    VALUES (@runId, @nodeId, @invocationId, @now)
+    INSERT INTO invocation_claim (run_id, node_id, invocation_id, claimed_at, tenant_id)
+    VALUES (@runId, @nodeId, @invocationId, @now, (SELECT tenant_id FROM runs WHERE run_id = @runId))
     ON CONFLICT(run_id, node_id, invocation_id) DO UPDATE SET claimed_at = @now
       WHERE invocation_claim.claimed_at < @staleBefore
   `);
@@ -806,12 +902,13 @@ export function openSqliteStorage(dbPath: string): Storage {
   // rewrites the whole row, so a later put that carries no key would otherwise
   // erase the one an earlier put recorded for the same attempt.
   const putInvocationStmt = db.prepare(`
-    INSERT OR REPLACE INTO invocation_log (run_id, node_id, attempt, invocation_id, result, created_at, presented_key, llm_cache_key)
+    INSERT OR REPLACE INTO invocation_log (run_id, node_id, attempt, invocation_id, result, created_at, presented_key, llm_cache_key, tenant_id)
     VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, (
       SELECT presented_key FROM invocation_log
        WHERE run_id = ? AND node_id = ? AND attempt = ? AND invocation_id = ?)), COALESCE(?, (
       SELECT llm_cache_key FROM invocation_log
-       WHERE run_id = ? AND node_id = ? AND attempt = ? AND invocation_id = ?)))
+       WHERE run_id = ? AND node_id = ? AND attempt = ? AND invocation_id = ?)),
+      (SELECT tenant_id FROM runs WHERE run_id = ?))
   `);
   const getInvocationLlmCacheKeyStmt = db.prepare(`
     SELECT llm_cache_key AS k FROM invocation_log
@@ -823,8 +920,9 @@ export function openSqliteStorage(dbPath: string): Storage {
   // exactly the defect this table replaces.
   const appendEffectEscapeStmt = db.prepare(`
     INSERT INTO effect_escape_ledger
-      (run_id, node_id, invocation_id, effect_kind, created_at)
-    VALUES (@runId, @nodeId, @invocationId, @effectKind, @createdAt)
+      (run_id, node_id, invocation_id, effect_kind, created_at, tenant_id)
+    VALUES (@runId, @nodeId, @invocationId, @effectKind, @createdAt,
+      (SELECT r.tenant_id FROM runs r WHERE r.run_id = @runId))
   `);
   // RFC 0173 §C.2 — the attempt rows behind GET /runs/{runId}/effects.
   // `result IS NOT NULL` distinguishes a recorded outcome from the
@@ -1064,59 +1162,83 @@ export function openSqliteStorage(dbPath: string): Storage {
    * the original is still in flight, and telling them "in flight, retry" would
    * send them into a retry loop that can never succeed.
    */
+  type IdemRow = {
+    request_digest: string;
+    state: string;
+    response_status: number | null;
+    response_body: string | null;
+    claim_token: string | null;
+    claim_expires_at: string | null;
+  };
+  type IdemClaimInput = {
+    tenantId: string;
+    endpoint: string;
+    key: string;
+    requestDigest: string;
+    createdAt: string;
+    leaseMs: number;
+    legacy?: { endpoint: string; requestDigest: string; insertHere: boolean };
+  };
+  /** Decide against a row that exists in namespace `ns` (never inserts). */
+  const decideIdemRow = (
+    existing: IdemRow,
+    ns: { endpoint: string; requestDigest: string },
+    input: IdemClaimInput,
+    claimExpiresAt: string,
+  ): IdempotentClaim => {
+    if (existing.request_digest !== ns.requestDigest) return { outcome: 'mismatch' };
+    if (existing.state === 'completed') {
+      return {
+        outcome: 'replay',
+        responseStatus: existing.response_status ?? 200,
+        responseBody: existing.response_body ?? '',
+      };
+    }
+    // Pending. Expired ⇒ the holder is DEAD (a live one cannot outlive the
+    // lease, which is derived from the request timeout), so reclaim it.
+    const expired = existing.claim_expires_at !== null && existing.claim_expires_at < input.createdAt;
+    if (expired) {
+      const claimToken = randomUUID();
+      const res = reclaimIdemResponseStmt.run({
+        tenantId: input.tenantId,
+        endpoint: ns.endpoint,
+        key: input.key,
+        claimToken,
+        claimExpiresAt,
+        now: input.createdAt,
+        prevToken: existing.claim_token,
+      });
+      // `reclaimed` distinguishes THIS branch from a first claim for ADR 0556
+      // P1's recovery signal. The CAS above is what makes it true rather than
+      // hopeful: `changes > 0` means we replaced the dead holder's token.
+      if (res.changes > 0) return { outcome: 'claimed', claimToken, claimedAs: ns.endpoint, reclaimed: true };
+    }
+    return { outcome: 'in-flight' };
+  };
   const claimIdempotentResponseTxn = db.transaction(
-    (input: {
-      tenantId: string;
-      endpoint: string;
-      key: string;
-      requestDigest: string;
-      createdAt: string;
-      leaseMs: number;
-    }): IdempotentClaim => {
-      const existing = getIdemResponseStmt.get(input) as
-        | {
-            request_digest: string;
-            state: string;
-            response_status: number | null;
-            response_body: string | null;
-            claim_token: string | null;
-            claim_expires_at: string | null;
-          }
-        | undefined;
+    (input: IdemClaimInput): IdempotentClaim => {
       const claimExpiresAt = new Date(Date.parse(input.createdAt) + input.leaseMs).toISOString();
+      const canonical = { endpoint: input.endpoint, requestDigest: input.requestDigest };
+      const legacy = input.legacy ? { endpoint: input.legacy.endpoint, requestDigest: input.legacy.requestDigest } : undefined;
+      const insertNs = legacy && input.legacy!.insertHere ? legacy : canonical;
+      // ADR 1194 I1 — the namespace a new row is NOT inserted under is read
+      // first, inside this same transaction: a row there (the other release's
+      // write) decides the outcome against its own digest.
+      const otherNs = legacy ? (insertNs === legacy ? canonical : legacy) : undefined;
+      if (otherNs) {
+        const other = getIdemResponseStmt.get({ tenantId: input.tenantId, endpoint: otherNs.endpoint, key: input.key }) as IdemRow | undefined;
+        if (other) return decideIdemRow(other, otherNs, input, claimExpiresAt);
+      }
+      const existing = getIdemResponseStmt.get({ tenantId: input.tenantId, endpoint: insertNs.endpoint, key: input.key }) as IdemRow | undefined;
       if (!existing) {
         const claimToken = randomUUID();
-        insertIdemResponseStmt.run({ ...input, claimToken, claimExpiresAt });
-        return { outcome: 'claimed', claimToken };
-      }
-      if (existing.request_digest !== input.requestDigest) return { outcome: 'mismatch' };
-      if (existing.state === 'completed') {
-        return {
-          outcome: 'replay',
-          responseStatus: existing.response_status ?? 200,
-          responseBody: existing.response_body ?? '',
-        };
-      }
-      // Pending. Expired ⇒ the holder is DEAD (a live one cannot outlive the
-      // lease, which is derived from the request timeout), so reclaim it.
-      const expired = existing.claim_expires_at !== null && existing.claim_expires_at < input.createdAt;
-      if (expired) {
-        const claimToken = randomUUID();
-        const res = reclaimIdemResponseStmt.run({
-          tenantId: input.tenantId,
-          endpoint: input.endpoint,
-          key: input.key,
-          claimToken,
-          claimExpiresAt,
-          now: input.createdAt,
-          prevToken: existing.claim_token,
+        insertIdemResponseStmt.run({
+          tenantId: input.tenantId, endpoint: insertNs.endpoint, key: input.key,
+          requestDigest: insertNs.requestDigest, createdAt: input.createdAt, claimToken, claimExpiresAt,
         });
-        // `reclaimed` distinguishes THIS branch from a first claim for ADR 0556
-        // P1's recovery signal. The CAS above is what makes it true rather than
-        // hopeful: `changes > 0` means we replaced the dead holder's token.
-        if (res.changes > 0) return { outcome: 'claimed', claimToken, reclaimed: true };
+        return { outcome: 'claimed', claimToken, claimedAs: insertNs.endpoint };
       }
-      return { outcome: 'in-flight' };
+      return decideIdemRow(existing, insertNs, input, claimExpiresAt);
     },
   );
 
@@ -1126,7 +1248,119 @@ export function openSqliteStorage(dbPath: string): Storage {
   const terminalEventStmt = db.prepare(
     `SELECT type FROM events WHERE run_id = ? AND type IN (${TERMINAL_RUN_EVENT_TYPES.map(() => '?').join(',')}) LIMIT 1`,
   );
-  const appendEventTxn = db.transaction((input: Omit<EventRecord, 'sequence'>): EventRecord => {
+  // ADR 1186 (WS14 ANA-2) — the analytics event outbox. Run events insert
+  // their row INSIDE `appendEventTxn`, tenant read from the run row (no run
+  // row, or a `replay` fork's run ⇒ no outbox row, D3b). `OR IGNORE` is scoped
+  // by the UNIQUE `dedupe_key`.
+  const insertRunEventOutboxStmt = db.prepare(`
+    INSERT OR IGNORE INTO analytics_event_outbox
+      (id, tenant_id, subject_ref, event_type, occurred_at, source, properties, dedupe_key, created_at)
+    SELECT @id, tenant_id, @subjectRef, @eventType, @occurredAt, @source, @properties, @dedupeKey, @createdAt
+    FROM runs WHERE run_id = @runId AND (fork_mode IS NULL OR fork_mode <> 'replay')
+  `);
+  // D6 — the pending cap's cached count (re-read at most once a minute).
+  const outboxBudget = new AnalyticsOutboxBudget();
+  const countPendingOutboxStmt = db.prepare(`SELECT COUNT(*) AS n FROM analytics_event_outbox WHERE exported_at IS NULL`);
+  const countPendingOutbox = (): number => (countPendingOutboxStmt.get() as { n: number }).n;
+  // L2 — called INSIDE `appendEventTxn`, so better-sqlite3 runs this nested
+  // transaction as a SAVEPOINT: a throw rolls back to it, and the catch below
+  // keeps the event's own insert.
+  const insertRunEventOutboxTxn = db.transaction((row: Record<string, string>): number => {
+    const changes = Number(insertRunEventOutboxStmt.run(row).changes);
+    runAnalyticsOutboxFault('insert');
+    return changes;
+  });
+  const writeRunEventOutbox = (e: EventRecord): void => {
+    const o = runEventOutboxRow(e);
+    if (!o) return; // D3a — not a lifecycle event.
+    if (!admitRunEventOutboxRow(o)) return; // ANA-A — skipped and counted, never thrown
+    outboxBudget.refreshSync(countPendingOutbox);
+    if (!outboxBudget.admit(1)) return;
+    try {
+      outboxBudget.record(insertRunEventOutboxTxn({
+        id: randomUUID(), runId: e.runId, subjectRef: o.subjectRef, eventType: o.eventType,
+        occurredAt: o.occurredAt, source: o.source, properties: JSON.stringify(o.properties),
+        dedupeKey: o.dedupeKey, createdAt: new Date().toISOString(),
+      }));
+    } catch (err) {
+      noteAnalyticsOutboxInsertFailed(1, err);
+    }
+    runAnalyticsOutboxFault('after');
+  };
+  const insertAnalyticsOutboxStmt = db.prepare(`
+    INSERT OR IGNORE INTO analytics_event_outbox
+      (id, tenant_id, subject_ref, event_type, occurred_at, source, properties, dedupe_key, created_at)
+    VALUES (@id, @tenantId, @subjectRef, @eventType, @occurredAt, @source, @properties, @dedupeKey, @createdAt)
+  `);
+  const appendAnalyticsOutboxTxn = db.transaction((rows: readonly AnalyticsOutboxRow[]): number => {
+    const createdAt = new Date().toISOString();
+    let inserted = 0;
+    for (const r of rows) {
+      inserted += insertAnalyticsOutboxStmt.run({
+        id: randomUUID(), tenantId: r.tenantId, subjectRef: r.subjectRef, eventType: r.eventType,
+        occurredAt: r.occurredAt, source: r.source, properties: JSON.stringify(r.properties),
+        dedupeKey: r.dedupeKey, createdAt,
+      }).changes;
+    }
+    return inserted;
+  });
+
+  // ADR 1192 (ANA-3) — the exporter's reads and writes on the outbox.
+  const listPendingOutboxStmt = db.prepare(`
+    SELECT id, tenant_id, subject_ref, event_type, occurred_at, source, properties, dedupe_key, created_at
+    FROM analytics_event_outbox
+    WHERE exported_at IS NULL AND (@heldBefore IS NULL OR tenant_id NOT LIKE 'anon:%' OR created_at < @heldBefore)
+      AND (@afterAt IS NULL OR created_at > @afterAt OR (created_at = @afterAt AND id > @afterId))
+    ORDER BY created_at, id
+    LIMIT @limit
+  `);
+  // PQ-7 — the anon hold filter of `listPendingOutboxStmt`.
+  const hasPendingOutboxStmt = db.prepare(`SELECT 1 AS one FROM analytics_event_outbox WHERE exported_at IS NULL AND (@heldBefore IS NULL OR tenant_id NOT LIKE 'anon:%' OR created_at < @heldBefore) LIMIT 1`);
+  // PQ-5 — every row of one tenant.
+  const deleteOutboxForTenantStmt = db.prepare(`DELETE FROM analytics_event_outbox WHERE tenant_id = @tenantId`);
+  // PQ-1 review (PR #6455, mirrors postgres) — does the tenant own any row?
+  const outboxHasTenantStmt = db.prepare(`SELECT 1 AS one FROM analytics_event_outbox WHERE tenant_id = @tenantId LIMIT 1`);
+  // PQ-N3 (mirrors postgres; review, PR #6455) — exported, never dead-lettered,
+  // rows reopen INSIDE the fold transaction (`reassignTenant`), before the re-key.
+  const reopenOutboxForTenantStmt = db.prepare(`UPDATE analytics_event_outbox SET exported_at = NULL WHERE tenant_id = @tenantId AND exported_at IS NOT NULL AND exported_at < @floor`);
+  // PQ-4 — the oldest pending row of a non-anon tenant.
+  const outboxOldestNonAnonStmt = db.prepare(`SELECT MIN(created_at) AS oldest FROM analytics_event_outbox WHERE exported_at IS NULL AND tenant_id NOT LIKE 'anon:%'`);
+  const outboxDeadLetteredStmt = db.prepare(`SELECT COUNT(*) AS n FROM analytics_event_outbox WHERE exported_at >= @floor`);
+  const markOutboxExportedStmt = db.prepare(`UPDATE analytics_event_outbox SET exported_at = @exportedAt WHERE id = @id AND exported_at IS NULL`);
+  const markOutboxExportedTxn = db.transaction((ids: readonly string[], exportedAt: string): number => {
+    let updated = 0;
+    for (const id of ids) updated += Number(markOutboxExportedStmt.run({ id, exportedAt }).changes);
+    return updated;
+  });
+  const outboxBacklogStmt = db.prepare(`SELECT COUNT(*) AS n, MIN(created_at) AS oldest FROM analytics_event_outbox WHERE exported_at IS NULL`);
+  const outboxTenantsPresentTxn = db.transaction((ids: readonly string[]): string[] => {
+    const tenants = new Set<string>();
+    for (let i = 0; i < ids.length; i += 500) {
+      const chunk = ids.slice(i, i + 500);
+      const rows = db.prepare(`SELECT DISTINCT tenant_id FROM analytics_event_outbox WHERE id IN (${chunk.map(() => '?').join(', ')})`).all(...chunk) as Array<{ tenant_id: string }>;
+      for (const r of rows) tenants.add(String(r.tenant_id));
+    }
+    return [...tenants];
+  });
+  const pruneExportedOutboxStmt = db.prepare(`
+    DELETE FROM analytics_event_outbox WHERE id IN (
+      SELECT id FROM analytics_event_outbox WHERE exported_at IS NOT NULL AND exported_at < @before LIMIT @limit
+    )
+  `);
+  const rowToStoredOutbox = (r: Record<string, unknown>): StoredAnalyticsOutboxRow => ({
+    id: String(r.id),
+    tenantId: String(r.tenant_id),
+    subjectRef: String(r.subject_ref),
+    eventType: String(r.event_type),
+    occurredAt: String(r.occurred_at),
+    source: String(r.source),
+    propertiesJson: String(r.properties),
+    dedupeKey: String(r.dedupe_key),
+    createdAt: String(r.created_at),
+    cursorCreatedAt: String(r.created_at),
+  });
+
+  const appendEventTxn = db.transaction((input: Omit<EventRecord, 'sequence'>, opts?: AppendEventOptions): EventRecord => {
     if (isForwardExecutionEvent(input.type)) {
       const closed = terminalEventStmt.get(input.runId, ...TERMINAL_RUN_EVENT_TYPES) as { type: string } | undefined;
       if (closed) throw new RunLogClosedError(input.runId, input.type, closed.type);
@@ -1140,6 +1374,7 @@ export function openSqliteStorage(dbPath: string): Storage {
       nodeId: input.nodeId ?? null,
       causationId: input.causationId ?? null,
     });
+    if (analyticsOutboxEnabled() && opts?.analytics !== 'skip') writeRunEventOutbox({ ...input, sequence });
     return { ...input, sequence };
   });
 
@@ -1538,6 +1773,16 @@ export function openSqliteStorage(dbPath: string): Storage {
       db.prepare(`UPDATE runs SET removal_at = NULL WHERE run_id = ?`).run(runId);
     },
 
+    async listRunIdsWithLiveDependents(runIds) {
+      // ADR 1172 correction — mirrors postgres/index.ts (the parent_run_id index).
+      if (runIds.length === 0) return new Set<string>();
+      const terminalPlaceholders = TERMINAL_RUN_STATUSES.map(() => '?').join(',');
+      const rows = db.prepare(
+        `SELECT DISTINCT parent_run_id FROM runs WHERE parent_run_id IN (SELECT value FROM json_each(?)) AND status NOT IN (${terminalPlaceholders})`,
+      ).all(JSON.stringify([...runIds]), ...TERMINAL_RUN_STATUSES) as Array<{ parent_run_id: string }>;
+      return new Set(rows.map((r) => r.parent_run_id));
+    },
+
     async hasRunForWorkflow(workflowId, filter) {
       const row = filter?.status
         ? db.prepare(`SELECT 1 AS one FROM runs WHERE workflow_id = ? AND status = ? LIMIT 1`).get(workflowId, filter.status)
@@ -1625,21 +1870,71 @@ export function openSqliteStorage(dbPath: string): Storage {
       return result.changes > 0;
     },
 
-    async appendEvent(input) {
+    async appendEvent(input, opts) {
       const eventId = input.eventId || randomUUID();
-      const result = appendEventTxn({ ...input, eventId });
+      const result = appendEventTxn({ ...input, eventId }, opts);
       return result;
     },
 
-    async appendEventsBatch(inputs) {
+    async appendEventsBatch(inputs, opts) {
       if (inputs.length === 0) return [];
       // better-sqlite3 is synchronous + in-process, so one transaction IS the
       // batch — each insert sees prior inserts, so MAX(sequence)+1 stays correct
-      // per run. Byte-identical to N appendEvent calls.
+      // per run. Byte-identical to N appendEvent calls (same `opts`).
       const runBatch = db.transaction((events: readonly Omit<EventRecord, 'sequence'>[]): EventRecord[] =>
-        events.map((e) => appendEventTxn({ ...e, eventId: e.eventId || randomUUID() })),
+        events.map((e) => appendEventTxn({ ...e, eventId: e.eventId || randomUUID() }, opts)),
       );
       return runBatch(inputs);
+    },
+
+    async appendAnalyticsOutbox(rows) {
+      if (rows.length === 0) return { inserted: 0 };
+      if (rows.length > ANALYTICS_OUTBOX_LIMITS.maxBatch) throw new Error(`appendAnalyticsOutbox: batch of ${rows.length} exceeds ${ANALYTICS_OUTBOX_LIMITS.maxBatch}`);
+      for (const r of rows) validateAnalyticsOutboxRow(r);
+      outboxBudget.refreshSync(countPendingOutbox);
+      if (!outboxBudget.admit(rows.length)) return { inserted: 0 };
+      const inserted = appendAnalyticsOutboxTxn(rows);
+      outboxBudget.record(inserted);
+      return { inserted };
+    },
+
+    async listPendingAnalyticsOutbox(opts) {
+      const limit = Math.max(1, Math.min(Math.floor(opts.limit), ANALYTICS_OUTBOX_LIMITS.maxBatch));
+      const rows = listPendingOutboxStmt.all({ limit, heldBefore: opts.anonHeldBefore ?? null, afterAt: opts.after?.createdAt ?? null, afterId: opts.after?.id ?? '' }) as Record<string, unknown>[];
+      return rows.map(rowToStoredOutbox);
+    },
+
+    async markAnalyticsOutboxExported(ids, exportedAt) {
+      if (ids.length === 0) return { updated: 0 };
+      return { updated: markOutboxExportedTxn(ids, exportedAt) };
+    },
+
+    async analyticsOutboxBacklog() {
+      const r = outboxBacklogStmt.get() as { n: number; oldest: string | null };
+      const d = outboxDeadLetteredStmt.get({ floor: ANALYTICS_DEAD_LETTER_FLOOR }) as { n: number };
+      const na = outboxOldestNonAnonStmt.get() as { oldest: string | null } | undefined;
+      return { pending: Number(r.n), oldestCreatedAt: r.oldest ?? null, deadLettered: Number(d.n), oldestNonAnonCreatedAt: na?.oldest ?? null };
+    },
+
+    async hasPendingAnalyticsOutbox(opts) {
+      return hasPendingOutboxStmt.get({ heldBefore: opts?.anonHeldBefore ?? null }) !== undefined;
+    },
+
+    async deleteAnalyticsOutboxForTenant(tenantId) {
+      return { deleted: Number(deleteOutboxForTenantStmt.run({ tenantId }).changes) };
+    },
+
+    async analyticsOutboxTenantsPresent(ids) {
+      return ids.length === 0 ? [] : outboxTenantsPresentTxn(ids);
+    },
+
+    async analyticsOutboxHasTenant(tenantId) {
+      return outboxHasTenantStmt.get({ tenantId }) !== undefined;
+    },
+
+    async pruneExportedAnalyticsOutbox(before, limit) {
+      const n = Math.max(1, Math.floor(limit));
+      return { deleted: Number(pruneExportedOutboxStmt.run({ before, limit: n }).changes) };
     },
 
     // The cursor is EXCLUSIVE (`sequence > fromSeq`), so with 0-based numbering the
@@ -1980,17 +2275,118 @@ export function openSqliteStorage(dbPath: string): Storage {
         resource: input.resource ?? null,
         outcome: input.outcome ?? null,
         payload: input.payload != null ? JSON.stringify(input.payload) : null,
+        tenantId: auditTenantOf(input),
       });
+    },
+
+    // ADR 1165 — background conversions (ADR 1164); mirrors the Postgres adapter.
+    async backfillAuditTenant(afterAuditId, limit) {
+      const window = db
+        .prepare(`SELECT audit_id FROM audit_log WHERE (? IS NULL OR audit_id > ?) ORDER BY audit_id LIMIT ?`)
+        .all(afterAuditId, afterAuditId, limit) as Array<{ audit_id: string }>;
+      if (window.length === 0) return { cursor: null, updated: 0 };
+      const upd = db.prepare(
+        `UPDATE audit_log SET tenant_id = json_extract(payload, '$.tenantId')
+          WHERE audit_id = ? AND tenant_id IS NULL AND json_valid(payload)
+            AND json_type(payload) = 'object' AND json_type(payload, '$.tenantId') = 'text'
+            AND json_extract(payload, '$.tenantId') <> ''`,
+      );
+      let updated = 0;
+      db.transaction(() => { for (const r of window) updated += Number(upd.run(r.audit_id).changes ?? 0); })();
+      return { cursor: window.length < limit ? null : window[window.length - 1]!.audit_id, updated };
+    },
+    async backfillRunChildrenTenant(afterRunId, limit) {
+      const window = db
+        .prepare(`SELECT run_id, tenant_id FROM runs WHERE (? IS NULL OR run_id > ?) ORDER BY run_id LIMIT ?`)
+        .all(afterRunId, afterRunId, limit) as Array<{ run_id: string; tenant_id: string }>;
+      if (window.length === 0) return { cursor: null, updated: 0 };
+      let updated = 0;
+      db.transaction(() => {
+        for (const table of RUN_CHILD_TENANT_TABLES) {
+          // `table` is a compile-time constant from RUN_CHILD_TENANT_TABLES.
+          const upd = db.prepare(`UPDATE ${table} SET tenant_id = ? WHERE run_id = ? AND tenant_id IS NULL`);
+          for (const r of window) updated += Number(upd.run(r.tenant_id, r.run_id).changes ?? 0);
+        }
+      })();
+      return { cursor: window.length < limit ? null : window[window.length - 1]!.run_id, updated };
+    },
+    async backfillParentTenant(table, afterKey, limit) {
+      // ADR 1185 ISO-9 — mirrors the Postgres adapter.
+      if (table === 'run_budget') {
+        const window = db
+          .prepare(`SELECT bucket FROM run_budget WHERE (? IS NULL OR bucket > ?) ORDER BY bucket LIMIT ?`)
+          .all(afterKey, afterKey, limit) as Array<{ bucket: string }>;
+        if (window.length === 0) return { cursor: null, updated: 0 };
+        const upd = db.prepare(`UPDATE run_budget SET tenant_id = ? WHERE bucket = ? AND tenant_id IS NULL`);
+        let updated = 0;
+        db.transaction(() => {
+          for (const { bucket } of window) {
+            const tenant = runBudgetBucketTenant(bucket);
+            if (tenant !== null) updated += Number(upd.run(tenant, bucket).changes ?? 0);
+          }
+        })();
+        return { cursor: window.length < limit ? null : window[window.length - 1]!.bucket, updated };
+      }
+      const parent = PARENT_TENANT_SOURCE[table];
+      // `table` and `parent.*` are compile-time constants (PARENT_TENANT_SOURCE).
+      const window = db
+        .prepare(`SELECT ${parent.key} AS k, tenant_id FROM ${parent.table} WHERE (? IS NULL OR ${parent.key} > ?) ORDER BY ${parent.key} LIMIT ?`)
+        .all(afterKey, afterKey, limit) as Array<{ k: string; tenant_id: string | null }>;
+      if (window.length === 0) return { cursor: null, updated: 0 };
+      const upd = db.prepare(`UPDATE ${table} SET tenant_id = ? WHERE ${parent.key} = ? AND tenant_id IS NULL`);
+      let updated = 0;
+      db.transaction(() => {
+        for (const r of window) {
+          if (typeof r.tenant_id !== 'string' || r.tenant_id === '') continue;
+          updated += Number(upd.run(r.tenant_id, r.k).changes ?? 0);
+        }
+      })();
+      return { cursor: window.length < limit ? null : window[window.length - 1]!.k, updated };
+    },
+    async countRowsMissingTenant() {
+      const out: Record<string, number> = {};
+      const audit = db
+        .prepare(
+          `SELECT count(*) AS n FROM audit_log
+            WHERE tenant_id IS NULL AND json_valid(payload) AND json_type(payload) = 'object'
+              AND json_type(payload, '$.tenantId') = 'text' AND json_extract(payload, '$.tenantId') <> ''`,
+        )
+        .get() as { n: number };
+      out.audit_log = Number(audit?.n ?? 0);
+      for (const table of RUN_CHILD_TENANT_TABLES) {
+        const r = db
+          .prepare(`SELECT count(*) AS n FROM ${table} c WHERE c.tenant_id IS NULL AND EXISTS (SELECT 1 FROM runs r WHERE r.run_id = c.run_id)`)
+          .get() as { n: number };
+        out[table] = Number(r?.n ?? 0);
+      }
+      // ADR 1185 ISO-9 — rows whose parent can still name the tenant.
+      for (const table of PARENT_TENANT_TABLES) {
+        if (table === 'run_budget') {
+          const nulls = db.prepare(`SELECT bucket FROM run_budget WHERE tenant_id IS NULL`).all() as Array<{ bucket: string }>;
+          out[table] = nulls.filter((r) => runBudgetBucketTenant(r.bucket) !== null).length;
+          continue;
+        }
+        const parent = PARENT_TENANT_SOURCE[table];
+        const r = db
+          .prepare(`SELECT count(*) AS n FROM ${table} c WHERE c.tenant_id IS NULL AND EXISTS (SELECT 1 FROM ${parent.table} p WHERE p.${parent.key} = c.${parent.key} AND p.tenant_id IS NOT NULL AND p.tenant_id <> '')`)
+          .get() as { n: number };
+        out[table] = Number(r?.n ?? 0);
+      }
+      return out;
     },
 
     async listAudit(filter) {
       const limit = Math.min(Math.max(filter?.limit ?? 100, 1), 500);
       // Exact-match subject pushdown (idx_audit_resource_ts) — see the
       // Storage interface note: per-subject consumers must not window-scan.
-      const resourceClause = filter?.resource ? ' AND resource = ?' : '';
+      const resourceClause =
+        (filter?.resource ? ' AND resource = ?' : '') +
+        // ADR 1165 — tenant pushdown; the COALESCE covers rows the conversion
+        // has not reached yet (mirrors the Postgres query builder).
+        (filter?.tenantId !== undefined ? ` AND COALESCE(tenant_id, CASE WHEN json_valid(payload) AND json_type(payload, '$.tenantId') = 'text' THEN json_extract(payload, '$.tenantId') END) = ?` : '');
       const rows = db
         .prepare(
-          `SELECT audit_id, timestamp, principal_id, action, resource, outcome, payload
+          `SELECT audit_id, timestamp, principal_id, action, resource, outcome, payload, tenant_id
              FROM audit_log
             WHERE action LIKE ? ESCAPE '\\'${resourceClause} AND timestamp >= ? AND timestamp <= ?
             ORDER BY timestamp DESC
@@ -1999,6 +2395,7 @@ export function openSqliteStorage(dbPath: string): Storage {
         .all(
           `${(filter?.actionPrefix ?? '').replace(/[%_\\]/g, '\\$&')}%`,
           ...(filter?.resource ? [filter.resource] : []),
+          ...(filter?.tenantId !== undefined ? [filter.tenantId] : []),
           filter?.sinceIso ?? '',
           filter?.beforeIso ?? '9999-12-31T23:59:59.999Z',
           limit,
@@ -2010,6 +2407,7 @@ export function openSqliteStorage(dbPath: string): Storage {
         resource: string | null;
         outcome: string | null;
         payload: string | null;
+        tenant_id: string | null;
       }>;
       return rows.map((r) => ({
         auditId: r.audit_id,
@@ -2018,6 +2416,7 @@ export function openSqliteStorage(dbPath: string): Storage {
         ...(r.principal_id !== null ? { principalId: r.principal_id } : {}),
         ...(r.resource !== null ? { resource: r.resource } : {}),
         ...(r.outcome !== null ? { outcome: r.outcome } : {}),
+        ...(r.tenant_id !== null && r.tenant_id !== undefined ? { tenantId: r.tenant_id } : {}),
         ...(r.payload !== null ? { payload: JSON.parse(r.payload) as unknown } : {}),
       }));
     },
@@ -2059,6 +2458,9 @@ export function openSqliteStorage(dbPath: string): Storage {
         nodeId,
         attempt,
         invocationId,
+        // ADR 1165 — the tenant_id subquery's run_id. INSERT OR REPLACE rewrites
+        // the whole row, so it is re-derived on every put.
+        runId,
       );
     },
     async claimInvocation({ runId, nodeId, invocationId }, { nowMs, staleAfterMs }) {
@@ -2108,6 +2510,11 @@ export function openSqliteStorage(dbPath: string): Storage {
       return row?.encrypted_record ?? null;
     },
 
+    async compareAndSwapEncryptedSecret(credentialRef, expectedRecordJson, nextRecordJson, now) {
+      const r = casSecretStmt.run({ ref: credentialRef, expected: expectedRecordJson, next: nextRecordJson, now });
+      return r.changes === 1;
+    },
+
     async deleteSecret(credentialRef) {
       deleteSecretStmt.run(credentialRef);
     },
@@ -2117,17 +2524,28 @@ export function openSqliteStorage(dbPath: string): Storage {
       return rows.map((r) => r.credential_ref);
     },
 
-    async upsertTenantSecret(tenantId, credentialRef, encryptedRecordJson, now) {
+    async upsertTenantSecret(tenantId, credentialRef, encryptedRecordJson, now, expiresAt) {
       upsertTenantSecretStmt.run({
-        tenant: tenantId, ref: credentialRef, rec: encryptedRecordJson, now,
+        tenant: tenantId, ref: credentialRef, rec: encryptedRecordJson, now, expiresAt: expiresAt ?? null,
       });
     },
 
     async getTenantSecret(tenantId, credentialRef) {
-      const row = getTenantSecretStmt.get(tenantId, credentialRef) as
+      const row = getTenantSecretStmt.get(tenantId, credentialRef, new Date().toISOString()) as
         | { encrypted_record: string }
         | undefined;
       return row?.encrypted_record ?? null;
+    },
+
+    async getTenantSecretWithExpiry(tenantId, credentialRef) {
+      const row = getTenantSecretStmt.get(tenantId, credentialRef, new Date().toISOString()) as
+        | { encrypted_record: string; expires_at: string | null }
+        | undefined;
+      return row ? { encryptedRecord: row.encrypted_record, expiresAt: row.expires_at ?? null } : null;
+    },
+
+    async purgeExpiredTenantSecrets(nowIso, limit) {
+      return Number(purgeExpiredTenantSecretsStmt.run(nowIso, limit).changes ?? 0);
     },
 
     async deleteTenantSecret(tenantId, credentialRef) {
@@ -2135,7 +2553,7 @@ export function openSqliteStorage(dbPath: string): Storage {
     },
 
     async listTenantSecretRefs(tenantId) {
-      const rows = listTenantSecretRefsStmt.all(tenantId) as Array<{ credential_ref: string }>;
+      const rows = listTenantSecretRefsStmt.all(tenantId, new Date().toISOString()) as Array<{ credential_ref: string }>;
       return rows.map((r) => r.credential_ref);
     },
 
@@ -2204,14 +2622,16 @@ export function openSqliteStorage(dbPath: string): Storage {
       }));
     },
 
-    async pruneTerminalRuns(cutoffIso, limit) {
+    async pruneTerminalRuns(cutoffIso, limit, opts) {
       // ADR 0287 — whole-run retention (mirrors postgres/index.ts). The terminal
       // set is the SDK's wire constant — placeholders built from it, no drift.
-      const terminalPlaceholders = TERMINAL_RUN_STATUSES.map(() => '?').join(',');
+      // ADR 1172 correction — held tenants, pinned runs and live forks' sources
+      // are kept by the shared selection (`prunableRunWhere`).
+      const held = JSON.stringify([...(opts?.heldTenantIds ?? [])]);
       const txn = db.transaction((cut: string, lim: number) => {
         const picked = db.prepare(
-          `SELECT run_id FROM runs WHERE status IN (${terminalPlaceholders}) AND updated_at < ? ORDER BY updated_at ASC LIMIT ?`,
-        ).all(...TERMINAL_RUN_STATUSES, cut, lim) as Array<{ run_id: string }>;
+          `SELECT r.run_id FROM runs r ${prunableRunWhere()} ORDER BY r.updated_at ASC LIMIT ?`,
+        ).all(...prunableRunParams(cut, held), lim) as Array<{ run_id: string }>;
         if (picked.length === 0) return { runs: 0, childRows: 0 };
         let childRows = 0;
         let runs = 0;
@@ -2247,11 +2667,10 @@ export function openSqliteStorage(dbPath: string): Storage {
       return Number(r.changes ?? 0);
     },
 
-    async countPrunableEngineRows(cutoffIso, cutoffMs) {
+    async countPrunableEngineRows(cutoffIso, cutoffMs, opts) {
       // The same predicates as the two prunes above, counted.
-      const terminalPlaceholders = TERMINAL_RUN_STATUSES.map(() => '?').join(',');
-      const runs = db.prepare(`SELECT COUNT(*) AS n FROM runs WHERE status IN (${terminalPlaceholders}) AND updated_at < ?`)
-        .get(...TERMINAL_RUN_STATUSES, cutoffIso) as { n: number };
+      const runs = db.prepare(`SELECT COUNT(*) AS n FROM runs r ${prunableRunWhere()}`)
+        .get(...prunableRunParams(cutoffIso, JSON.stringify([...(opts?.heldTenantIds ?? [])]))) as { n: number };
       const deliveries = db.prepare(`SELECT COUNT(*) AS n FROM webhook_deliveries WHERE status IN ('delivered','dead') AND updated_at < ?`)
         .get(cutoffMs) as { n: number };
       return { terminalRuns: Number(runs.n), webhookDeliveries: Number(deliveries.n) };
@@ -2261,8 +2680,10 @@ export function openSqliteStorage(dbPath: string): Storage {
       // ADR 0284 — introspection-complete teardown, the delete twin of
       // `reassignTenant` (the previous hand-kept 7-table list silently orphaned
       // chat, user_agents, webhooks, messaging, and the usage meters). `audit_log`
-      // has no tenant column, so introspection excludes it naturally — security
-      // events persist past deletion BY DESIGN. Children without `tenant_id`
+      // is exempt from introspection (ADR 1165 `isTenantBulkTable`) — security
+      // events persist past deletion BY DESIGN. The run's child tables carry a
+      // `tenant_id` too (ADR 1165) but are exempt as well (STO-1: unindexed, a
+      // full scan): the run_id-keyed cascade below removes them. Children without `tenant_id`
       // (run-/session-/subscription-keyed) are cascaded explicitly; no FK
       // enforcement is assumed. Mirrors postgres/index.ts.
       const deleteTxn = db.transaction((tid: string) => {
@@ -2298,6 +2719,13 @@ export function openSqliteStorage(dbPath: string): Storage {
           const dr = db.prepare(`DELETE FROM webhook_deliveries WHERE subscription_id = ?`).run(h.subscription_id);
           otherRows += Number(dr.changes ?? 0);
         }
+        // ADR 1185 ISO-9 — a relay device's egress queue leaves with the device,
+        // keyed by relay_id, before the introspected delete removes the devices
+        // (mirrors postgres).
+        const relayRows = db.prepare(`SELECT relay_id FROM relay_devices WHERE tenant_id = ?`).all(tid) as Array<{ relay_id: string }>;
+        for (const d of relayRows) {
+          otherRows += Number(db.prepare(`DELETE FROM relay_outbound WHERE relay_id = ?`).run(d.relay_id).changes ?? 0);
+        }
         const named: Record<string, number> = {};
         for (const t of tenantScopedTables(db)) {
           // `t` comes from the sqlite catalog (trusted), quoted defensively.
@@ -2330,7 +2758,7 @@ export function openSqliteStorage(dbPath: string): Storage {
       return deleteTxn(tenantId);
     },
 
-    async reassignTenant(fromTenant, toTenant) {
+    async reassignTenant(fromTenant, toTenant, opts) {
       // ADR 0003 Phase 4c — adopt-migration. Re-key the ENTIRE source tenant's
       // content into the destination in ONE transaction (atomic; a partial
       // failure rolls back, never splitting data across two tenants). Idempotent:
@@ -2347,16 +2775,54 @@ export function openSqliteStorage(dbPath: string): Storage {
       //      encode the tenant — the destination re-seeds canonical scaffolding
       //      via ensurePersonalWorkspace, so migrating them would collide.
       const tables = tenantScopedTables(db);
+      const uniqueKeys = tenantUniqueKeys(db);
       const reassignTxn = db.transaction((from: string, to: string) => {
         const counts: Record<string, number> = {};
+        const foldCollisions: Record<string, number> = {};
+        let analyticsOutboxReopened = 0;
+        // ADR 1165 STO-1 — the runs this fold moves, for the run-child re-stamp
+        // below (read inside the transaction, so it is exactly the set UPDATEd).
+        const movedRunIds = (db.prepare(`SELECT run_id FROM runs WHERE tenant_id = ?`).all(from) as Array<{ run_id: string }>)
+          .map((r) => r.run_id);
         for (const t of tables) {
+          // ADR 1175 — resolve unique-key collisions first (see the Postgres twin).
+          const qt = quoteIdent(t);
+          // ADR 1203 D5 (2026-12-01 correction) — a typed table answers a
+          // collision by its DECLARED policy (see the Postgres twin).
+          const typedFold = typedTableFoldPolicy(t);
+          if (typedFold !== undefined) {
+            const plan = planFoldCollisions('sqlite', t, from, to, typedFold === 'refuse' ? 'count' : 'delete');
+            if (typedFold === 'refuse') {
+              const n = Number((db.prepare(plan.sql).get(...plan.params) as { n: number }).n);
+              if (n > 0) throw foldConflictError(t, n);
+            } else {
+              const n = Number(db.prepare(plan.sql).run(...plan.params).changes ?? 0);
+              if (n > 0) foldCollisions[t] = (foldCollisions[t] ?? 0) + n;
+            }
+          }
+          for (const others of typedFold !== undefined ? [] : uniqueKeys.get(t) ?? []) {
+            const match = others.length ? others.map((col) => `d.${quoteIdent(col)} IS ${qt}.${quoteIdent(col)}`).join(' AND ') : '1';
+            const sum = TENANT_FOLD_SUM_COLUMNS[t];
+            if (sum) {
+              const sets = sum.map((col) => `${quoteIdent(col)} = ${quoteIdent(col)} + (SELECT d.${quoteIdent(col)} FROM ${qt} AS d WHERE d.tenant_id = ? AND ${match})`).join(', ');
+              db.prepare(`UPDATE ${qt} SET ${sets} WHERE tenant_id = ? AND EXISTS (SELECT 1 FROM ${qt} AS d WHERE d.tenant_id = ? AND ${match})`)
+                .run(...sum.map(() => from), to, from);
+            }
+            const dropped = db.prepare(`DELETE FROM ${qt} WHERE tenant_id = ? AND EXISTS (SELECT 1 FROM ${qt} AS d WHERE d.tenant_id = ? AND ${match})`).run(from, to);
+            const n = Number(dropped.changes ?? 0);
+            if (n > 0) foldCollisions[t] = (foldCollisions[t] ?? 0) + n;
+          }
+          // ADR 1192 PQ-N3 (mirrors postgres) — reopen in the fold transaction, then re-key.
+          if (t === 'analytics_event_outbox' && opts?.reopenAnalyticsOutbox) {
+            analyticsOutboxReopened = Number(reopenOutboxForTenantStmt.run({ tenantId: from, floor: ANALYTICS_DEAD_LETTER_FLOOR }).changes ?? 0);
+          }
           const r = db.prepare(`UPDATE "${t}" SET tenant_id = ? WHERE tenant_id = ?`).run(to, from);
           counts[t] = Number(r.changes ?? 0);
         }
         // GEN-1c: run_budget has no tenant_id column (introspection skips it) — move
         // the tenant's buckets by rewriting the encoded-tenant segment; keep the
         // TARGET on a same-window collision (its own budget wins). Counts into `tables`.
-        const budgetMoveIns = db.prepare(`INSERT OR IGNORE INTO run_budget (bucket, window_start, count) VALUES (?, ?, ?)`);
+        const budgetMoveIns = db.prepare(`INSERT OR IGNORE INTO run_budget (bucket, window_start, count, tenant_id) VALUES (?, ?, ?, ?)`);
         const budgetMoveDel = db.prepare(`DELETE FROM run_budget WHERE bucket = ?`);
         let runBudgetMoved = 0;
         // Bounded to buckets that contain `from` (tenantFoldNeedles).
@@ -2364,7 +2830,7 @@ export function openSqliteStorage(dbPath: string): Storage {
         for (const r of db.prepare(`SELECT bucket, window_start, count FROM run_budget WHERE instr(bucket, ?) > 0`).all(fromNeedle) as Array<{ bucket: string; window_start: number; count: number }>) {
           const nb = rekeyTenantSegment(r.bucket, from, to);
           if (nb === r.bucket) continue;
-          budgetMoveIns.run(nb, r.window_start, r.count);
+          budgetMoveIns.run(nb, r.window_start, r.count, to);
           budgetMoveDel.run(r.bucket);
           runBudgetMoved++;
         }
@@ -2377,14 +2843,28 @@ export function openSqliteStorage(dbPath: string): Storage {
         const now = new Date().toISOString();
         const rows = db
           .prepare(
-            `SELECT k, v FROM host_ext_kv
+            `SELECT k, v, ns, tenant_id, expires_at FROM host_ext_kv
              WHERE k NOT LIKE 'hostext:access-orgs:%'    AND k NOT LIKE 'hostext:access-members:%'
                AND k NOT LIKE 'hostextidx:access-orgs:%' AND k NOT LIKE 'hostextidx:access-members:%'
                AND (instr(k, ?) > 0 OR instr(v, ?) > 0)`,
           )
-          .all(fromNeedle, fromJsonNeedle) as Array<{ k: string; v: string }>;
-        const upd = db.prepare(`UPDATE host_ext_kv SET v = ?, updated_at = ? WHERE k = ?`);
-        const insIfAbsent = db.prepare(`INSERT OR IGNORE INTO host_ext_kv (k, v, updated_at) VALUES (?, ?, ?)`);
+          .all(fromNeedle, fromJsonNeedle) as Array<{ k: string; v: string; ns: string | null; tenant_id: string | null; expires_at: string | null }>;
+        // ADR 1180 P2 — mirrors postgres: a `tenant_id` stamp of `from` follows the
+        // fold to `to`; `ns`/`expires_at` carry over on a move; `version` bumps.
+        // KV-2 (grade-data): the stamp is computed in SQL from the row as it is at
+        // write time, never written back from the read above (which could put NULL
+        // over a stamp the backfill set in between).
+        const upd = db.prepare(
+          `UPDATE host_ext_kv SET v = ?, updated_at = ?,
+             tenant_id = CASE WHEN tenant_id = ? THEN ? ELSE tenant_id END,
+             version = version + 1
+           WHERE k = ?`,
+        );
+        const insIfAbsent = db.prepare(
+          `INSERT OR IGNORE INTO host_ext_kv (k, v, updated_at, ns, tenant_id, expires_at, version)
+           SELECT ?, ?, ?, ns, CASE WHEN tenant_id = ? THEN ? ELSE tenant_id END, expires_at, 1
+             FROM host_ext_kv WHERE k = ?`,
+        );
         const del = db.prepare(`DELETE FROM host_ext_kv WHERE k = ?`);
         let hostExt = 0;
         let hostExtKeysRekeyed = 0;
@@ -2392,17 +2872,44 @@ export function openSqliteStorage(dbPath: string): Storage {
         for (const row of rows) {
           const action = planHostExtRekey(row.k, row.v, from, to);
           if (action.kind === 'none') continue;
-          if (action.kind === 'value') { upd.run(action.v, now, row.k); hostExt++; continue; }
+          if (action.kind === 'value') { upd.run(action.v, now, from, to, row.k); hostExt++; continue; }
           // move: keep the destination row on collision (fold dedup), drop the source either way.
-          const inserted = Number(insIfAbsent.run(action.k, action.v, now).changes ?? 0) > 0;
+          const inserted = Number(insIfAbsent.run(action.k, action.v, now, from, to, row.k).changes ?? 0) > 0;
           del.run(row.k);
           if (inserted) hostExtKeysRekeyed++; else hostExtKeysDeduped++;
         }
+
+        // ADR 1165 STO-1/STO-2 — LAST, after `runs` moved: re-stamp the moved
+        // runs' children BY run_id (their leading index column), never by the
+        // unindexed `tenant_id`. Mirrors postgres `restampRunChildrenPg`.
+        for (const table of RUN_CHILD_TENANT_TABLES) {
+          // `table` is a compile-time constant from RUN_CHILD_TENANT_TABLES.
+          const restamp = db.prepare(`UPDATE ${table} SET tenant_id = ? WHERE run_id = ? AND tenant_id IS NOT ?`);
+          let n = 0;
+          for (const rid of movedRunIds) n += Number(restamp.run(to, rid, to).changes ?? 0);
+          counts[table] = n;
+        }
+        // ADR 1185 ISO-9 — the parent-tenant tables, from their parents (all moved
+        // by now). Mirrors postgres `restampParentTenantTablesPg`.
+        counts.chat_messages = Number(db.prepare(
+          `UPDATE chat_messages SET tenant_id = ?
+            WHERE session_id IN (SELECT session_id FROM chat_sessions WHERE tenant_id = ?) AND tenant_id IS NOT ?`,
+        ).run(to, to, to).changes ?? 0);
+        counts.relay_outbound = Number(db.prepare(
+          `UPDATE relay_outbound SET tenant_id = ?
+            WHERE relay_id IN (SELECT relay_id FROM relay_devices WHERE tenant_id = ?) AND tenant_id IS NOT ?`,
+        ).run(to, to, to).changes ?? 0);
+        const restampEscape = db.prepare(`UPDATE effect_escape_ledger SET tenant_id = ? WHERE run_id = ? AND tenant_id IS NOT ?`);
+        let escapes = 0;
+        for (const rid of movedRunIds) escapes += Number(restampEscape.run(to, rid, to).changes ?? 0);
+        counts.effect_escape_ledger = escapes;
         return {
           tables: counts,
           hostExt,
           hostExtKeysRekeyed,
           hostExtKeysDeduped,
+          foldCollisions,
+          ...(opts?.reopenAnalyticsOutbox ? { analyticsOutboxReopened } : {}),
           runs: counts.runs ?? 0,
           workflows: counts.workflows ?? 0,
           notifications: counts.notifications ?? 0,
@@ -2472,6 +2979,18 @@ export function openSqliteStorage(dbPath: string): Storage {
 
     async incrementMediaUsage(tenantId, dateUtc, ttsChars, sttBytes) {
       incrMediaUsageStmt.run({ tenant: tenantId, date: dateUtc, ttsChars, sttBytes });
+    },
+
+    async listUsageForBucket(bucket) {
+      // ADR 1170 P2 — DSAR export path, not a hot one: prepared inline like the deletes.
+      const managed = db.prepare('SELECT provider_id, date, input_tokens, output_tokens FROM managed_provider_usage WHERE tenant_id = ? ORDER BY date, provider_id')
+        .all(bucket) as { provider_id: string; date: string; input_tokens: number; output_tokens: number }[];
+      const media = db.prepare('SELECT date, tts_chars, stt_bytes FROM media_provider_usage WHERE tenant_id = ? ORDER BY date')
+        .all(bucket) as { date: string; tts_chars: number; stt_bytes: number }[];
+      return {
+        managed: managed.map((r) => ({ providerId: r.provider_id, dateUtc: r.date, inputTokens: Number(r.input_tokens), outputTokens: Number(r.output_tokens) })),
+        media: media.map((r) => ({ dateUtc: r.date, ttsChars: Number(r.tts_chars), sttBytes: Number(r.stt_bytes) })),
+      };
     },
 
     async getMediaUsage(tenantId, dateUtc) {
@@ -2686,6 +3205,7 @@ export function openSqliteStorage(dbPath: string): Storage {
           record.meta,
           record.authorSubject,
           createdAt,
+          record.sessionId,
         );
         bumpChatSessionStmt.run(createdAt, record.sessionId);
       })();
@@ -2716,6 +3236,24 @@ export function openSqliteStorage(dbPath: string): Storage {
         for (const sid of sessions) bump.run(at, tenantId, sid);
         return info.changes;
       })();
+    },
+
+    // ADR 1170 P2 — the read mirror of the redact above (same tenant join, same IN).
+    async listChatMessagesByAuthor(tenantId, authorRefs, limit = 10_001) {
+      if (!tenantId || authorRefs.length === 0) return [];
+      const marks = authorRefs.map(() => '?').join(', ');
+      const rows = db.prepare(`
+        SELECT m.message_id, m.session_id, m.role, m.content, m.meta, m.author_subject, m.created_at
+          FROM chat_messages m
+          JOIN chat_sessions s ON s.session_id = m.session_id
+         WHERE s.tenant_id = ? AND m.author_subject IN (${marks})
+         ORDER BY m.created_at ASC, m.message_id ASC LIMIT ?
+      `).all(tenantId, ...authorRefs, limit) as Array<{ message_id: string; session_id: string; role: string; content: string; meta: string | null; author_subject: string | null; created_at: string }>;
+      return rows.map((row) => ({
+        messageId: row.message_id, sessionId: row.session_id,
+        role: row.role as 'user' | 'assistant' | 'system' | 'workflow_run',
+        content: row.content, meta: row.meta, authorSubject: row.author_subject, createdAt: row.created_at,
+      }));
     },
 
     async getChatMessage(sessionId, messageId) {
@@ -2916,6 +3454,20 @@ export function openSqliteStorage(dbPath: string): Storage {
               OR json_extract(metadata, '$.recipientId') = ?)`,
       ).run(tenantId, subjectKey, subjectKey, subjectKey);
       return r.changes;
+    },
+
+    // ADR 1170 P2 — the read mirror of the delete above (same WHERE clause).
+    async listNotificationsForSubject(tenantId, subjectKey, limit = 10_001) {
+      if (!tenantId || !subjectKey) return [];
+      const rows = db.prepare(
+        `SELECT * FROM notifications
+          WHERE tenant_id = ?
+            AND (recipient_user_id = ?
+              OR json_extract(metadata, '$.actorId') = ?
+              OR json_extract(metadata, '$.recipientId') = ?)
+          ORDER BY created_at DESC LIMIT ?`,
+      ).all(tenantId, subjectKey, subjectKey, subjectKey, limit) as Array<Record<string, unknown>>;
+      return rows.map(rowToNotificationSqlite);
     },
 
     async insertPushSubscription(record) {
@@ -3140,14 +3692,16 @@ export function openSqliteStorage(dbPath: string): Storage {
       return rows.map(rowToRelayDeviceSqlite);
     },
 
-    async consumeRunBudget(bucket, windowStart) {
+    async consumeRunBudget(bucket, windowStart, tenantId) {
+      // ADR 1185 ISO-9 — mirrors postgres: a stamped row keeps its stamp.
       const row = db
         .prepare(
-          `INSERT INTO run_budget (bucket, window_start, count) VALUES (?, ?, 1)
-           ON CONFLICT(bucket) DO UPDATE SET count = count + 1
+          `INSERT INTO run_budget (bucket, window_start, count, tenant_id) VALUES (?, ?, 1, ?)
+           ON CONFLICT(bucket) DO UPDATE SET count = count + 1,
+             tenant_id = COALESCE(run_budget.tenant_id, excluded.tenant_id)
            RETURNING count`,
         )
-        .get(bucket, windowStart) as { count: number };
+        .get(bucket, windowStart, tenantId ?? null) as { count: number };
       return row.count;
     },
     async pruneRunBudget(olderThanWindowStart) {
@@ -3193,11 +3747,13 @@ export function openSqliteStorage(dbPath: string): Storage {
     },
     async enqueueRelayOutbound(record) {
       db.prepare(
-        `INSERT INTO relay_outbound (egress_id, relay_id, channel, conversation_id, text, reply_to_message_id, enqueued_at, extra)
-         VALUES (?,?,?,?,?,?,?,?)`,
+        // ADR 1185 ISO-9 — `tenant_id` is the relay device's (mirrors postgres).
+        `INSERT INTO relay_outbound (egress_id, relay_id, channel, conversation_id, text, reply_to_message_id, enqueued_at, extra, tenant_id)
+         VALUES (?,?,?,?,?,?,?,?,(SELECT d.tenant_id FROM relay_devices d WHERE d.relay_id = ?))`,
       ).run(
         record.egressId, record.relayId, record.channel, record.conversationId,
         record.text, record.replyToMessageId ?? null, record.enqueuedAt, egressExtraJson(record),
+        record.relayId,
       );
     },
     async listRelayOutbound(relayId, limit) {
@@ -3440,21 +3996,22 @@ export function openSqliteStorage(dbPath: string): Storage {
       return info.changes > 0;
     },
 
-    async kvGet(key) {
-      const row = db.prepare(`SELECT v FROM host_ext_kv WHERE k = ?`).get(key) as { v: string } | undefined;
-      return row?.v ?? null;
+    async kvGet(key, onVersion) {
+      // ADR 1180 P5 — the version rides the same single-row read (one more column).
+      const row = db.prepare(`SELECT v, version FROM host_ext_kv WHERE k = ?`).get(key) as { v: string; version: number } | undefined;
+      if (!row) return null;
+      onVersion?.(Number(row.version));
+      return row.v;
     },
-    async kvSet(key, value) {
-      db.prepare(
-        `INSERT INTO host_ext_kv (k, v, updated_at) VALUES (?, ?, ?)
-         ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated_at = excluded.updated_at`,
-      ).run(key, value, new Date().toISOString());
+    async kvSet(key, value, meta) {
+      kvUpsert.run(key, value, new Date().toISOString(), ...kvMetaParams(meta));
     },
-    async kvList(keyPrefix) {
+    async kvList(keyPrefix, onVersion) {
       const escaped = keyPrefix.replace(/[\\%_]/g, '\\$&');
       const rows = db
-        .prepare(`SELECT k, v FROM host_ext_kv WHERE k LIKE ? ESCAPE '\\' ORDER BY k`)
-        .all(`${escaped}%`) as Array<{ k: string; v: string }>;
+        .prepare(`SELECT k, v, version FROM host_ext_kv WHERE k LIKE ? ESCAPE '\\' ORDER BY k`)
+        .all(`${escaped}%`) as Array<{ k: string; v: string; version: number }>;
+      if (onVersion) for (const r of rows) onVersion(r.k, Number(r.version)); // ADR 1180 P5
       return rows.map((r) => ({ key: r.k, value: r.v }));
     },
     async kvListPage(keyPrefix, { after, limit }) {
@@ -3488,6 +4045,94 @@ export function openSqliteStorage(dbPath: string): Storage {
         totalRows: r.total_rows, tenantsAtOrOver: r.over,
       }));
     },
+    async dbIsolationPosture() {
+      // ADR 1185 ISO-12 — SQLite has no row-level security; isolation here is
+      // app-layer only. Kept in lockstep with the Postgres adapter so Data
+      // Health reads one method on either backend.
+      return { backend: 'sqlite' as const };
+    },
+    async kvNamespaceStats(collectionPrefixes) {
+      // ADR 1180 P1 — one aggregate over the table; only groups come back. The
+      // grouping runs IN the query as a function over the key (`kvGroupOf`, the
+      // rule Postgres expresses as SQL), so no value reaches JS. better-sqlite3
+      // is synchronous, so the function bound here is the one this query sees.
+      const reg = kvPrefixRegistry(collectionPrefixes);
+      db.function('owp_kv_group', { deterministic: true }, (k: unknown) => {
+        const g = kvGroupOf(typeof k === 'string' ? k : String(k), reg);
+        return `${g.kind}|${g.keyPrefix}`; // kind holds no '|', so the first one splits
+      });
+      const rows = db.prepare(
+        `SELECT owp_kv_group(k) AS g, count(*) AS n, coalesce(sum(length(CAST(v AS BLOB))), 0) AS bytes,
+                coalesce(max(length(CAST(v AS BLOB))), 0) AS max_bytes, min(updated_at) AS oldest
+           FROM host_ext_kv GROUP BY 1`,
+      ).all() as Array<{ g: string; n: number; bytes: number; max_bytes: number; oldest: string | null }>;
+      return {
+        groups: sortKvPrefixStats(rows.map((r) => {
+          const at = r.g.indexOf('|');
+          const tag = r.g.slice(0, at);
+          return {
+            keyPrefix: r.g.slice(at + 1), kind: tag === 'registered' || tag === 'unregistered' ? tag : 'other',
+            rows: r.n, bytes: r.bytes, maxBytes: r.max_bytes, oldestUpdatedAt: r.oldest,
+          };
+        })),
+        tableBytes: null,
+      };
+    },
+    async kvListUnstamped({ after, limit, tenantNamespaces, tenantOnly, maxBytes }) {
+      // ADR 1180 P3 — byte order (BINARY), the `kvListPage` order, so the
+      // backfill's cursor resumes exactly on the next page. KV-3 (mirrors
+      // postgres): also the rows of a tenantOf namespace with `ns` set but
+      // `tenant_id` NULL.
+      const tns = JSON.stringify([...(tenantNamespaces ?? [])]);
+      const tenantMissing = `(tenant_id IS NULL AND ns IN (SELECT value FROM json_each(?)))`;
+      const where = tenantOnly ? tenantMissing : `(ns IS NULL OR ${tenantMissing})`;
+      // KV-NEW-1 (mirrors postgres): a value over `maxBytes` UTF-8 bytes is not
+      // returned. `length(CAST(v AS BLOB))` counts bytes, as `octet_length` does.
+      const cap = maxBytes === undefined ? null : Math.max(0, Math.floor(maxBytes));
+      const rows = db.prepare(
+        `SELECT k, CASE WHEN ? IS NULL OR length(CAST(v AS BLOB)) <= ? THEN v END AS v, version, updated_at, ns
+           FROM host_ext_kv WHERE ${where} AND k > ? ORDER BY k LIMIT ?`,
+      ).all(cap, cap, tns, after ?? '', Math.max(0, Math.floor(limit))) as Array<{ k: string; v: string | null; version: number; updated_at: string; ns: string | null }>;
+      return rows.map((r) => ({ key: r.k, value: r.v ?? '', version: Number(r.version), updatedAt: r.updated_at, ns: r.ns, ...(r.v === null ? { oversize: true } : {}) }));
+    },
+    async kvStampBatch(stamps) {
+      // ADR 1180 P3 — a stamp is not a write: `v`, `updated_at` and `version`
+      // are untouched, so no concurrent CAS holder's view goes stale. Only NULL
+      // columns are filled; the tenant half also needs the row unchanged since
+      // it was read (its value is what the tenant came from).
+      const stmt = db.prepare(
+        `UPDATE host_ext_kv SET ns = COALESCE(ns, ?),
+           tenant_id = CASE WHEN tenant_id IS NULL AND version = ? AND updated_at = ? THEN ? ELSE tenant_id END
+         WHERE k = ?`,
+      );
+      let matched = 0;
+      db.transaction(() => {
+        for (const s of stamps) {
+          if (s.ns.length === 0) continue;
+          const tenant = typeof s.tenantId === 'string' && s.tenantId.length > 0 ? s.tenantId : null;
+          matched += stmt.run(s.ns, s.expect.version, s.expect.updatedAt, tenant, s.key).changes;
+        }
+      })();
+      return matched;
+    },
+    async kvCountUnstamped(collectionPrefixes) {
+      // ADR 1180 P3 — the backfill's own matching rule (`kvNamespaceOf`), run in
+      // the query, so "left to do" and "what a batch stamps" cannot disagree.
+      const reg = kvPrefixRegistry(collectionPrefixes);
+      db.function('owp_kv_ns', { deterministic: true }, (k: unknown) => kvNamespaceOf(typeof k === 'string' ? k : String(k), reg));
+      const row = db.prepare(
+        `SELECT count(*) AS n FROM host_ext_kv WHERE ns IS NULL AND k >= 'hostext:' AND k < 'hostext;' AND owp_kv_ns(k) IS NOT NULL`,
+      ).get() as { n: number };
+      return row.n;
+    },
+    async kvCountOlderThan(keyPrefix, beforeIso) {
+      const upper = prefixUpperBound(keyPrefix);
+      const row = (upper === null
+        ? db.prepare(`SELECT count(*) AS n FROM host_ext_kv WHERE k >= ? AND updated_at < ?`).get(keyPrefix, beforeIso)
+        : db.prepare(`SELECT count(*) AS n FROM host_ext_kv WHERE k >= ? AND k < ? AND updated_at < ?`).get(keyPrefix, upper, beforeIso)
+      ) as { n: number };
+      return row.n;
+    },
     async kvCount(keyPrefix) {
       const upper = prefixUpperBound(keyPrefix);
       const row = (upper === null
@@ -3496,37 +4141,132 @@ export function openSqliteStorage(dbPath: string): Storage {
       ) as { n: number };
       return row.n;
     },
-    async kvListContaining(keyPrefix, needle) {
+    async kvListContaining(keyPrefix, needle, limit) {
       // SQLite LIKE is case-INSENSITIVE for ASCII, which only WIDENS the superset —
       // the caller's exact filter still decides. Never narrower than the text.
+      // With a limit, the widening can spend LIMIT slots on rows the exact filter
+      // drops; the caller treats a full page as `truncated`, so that only ever
+      // makes it more cautious.
       const esc = (s: string): string => s.replace(/[\\%_]/g, '\\$&');
-      const rows = db
-        .prepare(`SELECT k, v FROM host_ext_kv WHERE k LIKE ? ESCAPE '\\' AND v LIKE ? ESCAPE '\\' ORDER BY k`)
-        .all(`${esc(keyPrefix)}%`, `%${esc(needle)}%`) as Array<{ k: string; v: string }>;
+      const bounded = limit !== undefined && Number.isInteger(limit) && limit > 0;
+      const sql = `SELECT k, v FROM host_ext_kv WHERE k LIKE ? ESCAPE '\\' AND v LIKE ? ESCAPE '\\' ORDER BY k${bounded ? ' LIMIT ?' : ''}`;
+      const params: Array<string | number> = [`${esc(keyPrefix)}%`, `%${esc(needle)}%`];
+      if (bounded) params.push(limit);
+      const rows = db.prepare(sql).all(...params) as Array<{ k: string; v: string }>;
       return rows.map((r) => ({ key: r.k, value: r.v }));
+    },
+    async kvScanContaining(keyPrefix, needle, { limit, scanCap, tenantId, excludePrefixes }) {
+      // ADR 1191 review H3 — the key RANGE is cut at `scanCap` (the primary-key
+      // index, in order), and only that slice is filtered by `needle`. SQLite is
+      // synchronous and single-connection, so the cap is the bound; there is no
+      // statement timeout to set.
+      const esc = (s: string): string => s.replace(/[\\%_]/g, '\\$&');
+      const upper = prefixUpperBound(keyPrefix);
+      const cap = Math.max(0, Math.floor(scanCap));
+      const lim = Math.max(0, Math.floor(limit));
+      // DEL-9 / TDW-5 — the tenant stamp (an unstamped row is kept) and the
+      // child ranges narrow the RANGE itself, before the cap.
+      let range = upper === null ? 'k >= ?' : 'k >= ? AND k < ?';
+      const rangeArgs: string[] = upper === null ? [keyPrefix] : [keyPrefix, upper];
+      if (tenantId !== undefined) { range += ' AND (tenant_id = ? OR tenant_id IS NULL)'; rangeArgs.push(tenantId); }
+      for (const p of excludePrefixes ?? []) {
+        const pu = prefixUpperBound(p);
+        if (pu === null) { range += ' AND k < ?'; rangeArgs.push(p); } else { range += ' AND NOT (k >= ? AND k < ?)'; rangeArgs.push(p, pu); }
+      }
+      const rows = db.prepare(
+        `SELECT k, v FROM (SELECT k, v FROM host_ext_kv WHERE ${range} ORDER BY k LIMIT ?) WHERE v LIKE ? ESCAPE '\\' ORDER BY k LIMIT ?`,
+      ).all(...rangeArgs, cap, `%${esc(needle)}%`, lim) as Array<{ k: string; v: string }>;
+      const counted = db.prepare(
+        `SELECT count(*) AS n FROM (SELECT 1 FROM host_ext_kv WHERE ${range} ORDER BY k LIMIT ?)`,
+      ).get(...rangeArgs, cap + 1) as { n: number };
+      return { rows: rows.map((r) => ({ key: r.k, value: r.v })), scanned: counted.n };
     },
     async kvDelete(key) {
       const info = db.prepare(`DELETE FROM host_ext_kv WHERE k = ?`).run(key);
       return info.changes > 0;
     },
-    async kvCompareAndDelete(key, expected) {
-      const info = db.prepare('DELETE FROM host_ext_kv WHERE k = ? AND v = ?').run(key, expected);
+    async kvCompareAndDelete(key, expected, expectedVersion) {
+      // ADR 1180 P5 — a version, when given, is checked IN ADDITION to the text.
+      const info = expectedVersion === undefined
+        ? db.prepare('DELETE FROM host_ext_kv WHERE k = ? AND v = ?').run(key, expected)
+        : db.prepare('DELETE FROM host_ext_kv WHERE k = ? AND v = ? AND version = ?').run(key, expected, expectedVersion);
       return info.changes > 0;
     },
-    async kvCompareAndSwap(key, expected, next) {
+    async kvCompareAndSwap(key, expected, next, meta, expectedVersion) {
       // better-sqlite3 is synchronous + single-connection, so a transaction
-      // gives a true atomic compare-then-set.
+      // gives a true atomic compare-then-set. The write goes through the same
+      // upsert as kvSet, so it bumps `version` (ADR 1180 P2). ADR 1180 P5: with
+      // `expectedVersion` (and a non-null `expected`) the row's version must
+      // match too; without it the compare is text only, as before.
+      const params = kvMetaParams(meta);
       const swap = db.transaction((k: string, exp: string | null, nxt: string) => {
-        const row = db.prepare(`SELECT v FROM host_ext_kv WHERE k = ?`).get(k) as { v: string } | undefined;
+        const row = db.prepare(`SELECT v, version FROM host_ext_kv WHERE k = ?`).get(k) as { v: string; version: number } | undefined;
         const actual = row?.v ?? null;
         if (actual !== exp) return { swapped: false, actual };
-        db.prepare(
-          `INSERT INTO host_ext_kv (k, v, updated_at) VALUES (?, ?, ?)
-           ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated_at = excluded.updated_at`,
-        ).run(k, nxt, new Date().toISOString());
+        if (exp !== null && expectedVersion !== undefined && Number(row?.version) !== expectedVersion) return { swapped: false, actual };
+        kvUpsert.run(k, nxt, new Date().toISOString(), ...params);
         return { swapped: true, actual: nxt };
       });
       return swap(key, expected, next);
+    },
+
+    // ── ADR 1203 — typed tables (the `tables` port) ──
+    // SQL comes from the shared planner (`storage/typedTable.ts`), the same one
+    // the Postgres adapter runs. A write is ONE synchronous transaction: the
+    // id or version check, then the `typed_table_seq` bump (D6), then the
+    // statement, so a lost insert or swap writes nothing and takes no version.
+    async tableGet(def, tenantId, id) {
+      const g = planGet('sqlite', def, tenantId, id);
+      const raw = db.prepare(g.sql).get(...g.params) as Record<string, unknown> | undefined;
+      return raw ? decodeRecord('sqlite', def, raw) : null;
+    },
+    async tableInsert(def, row) {
+      const now = new Date().toISOString();
+      planInsert('sqlite', def, row, now, 0); // validate before the transaction
+      return db.transaction(() => {
+        const g = planGet('sqlite', def, row.tenantId, row.id, 'version');
+        if (db.prepare(g.sql).get(...g.params)) return null;
+        const ins = planInsert('sqlite', def, row, now, sqliteNextTableVersion(def));
+        return decodeRecord('sqlite', def, db.prepare(ins.sql).get(...ins.params) as Record<string, unknown>);
+      })();
+    },
+    async tablePut(def, row, opts) {
+      const now = new Date().toISOString();
+      const expected = opts?.expectedVersion;
+      if (expected === undefined) planUpsert('sqlite', def, row, now, 0);
+      else planSwap('sqlite', def, row, expected, now, 0);
+      return db.transaction(() => {
+        if (expected !== undefined) {
+          const g = planGet('sqlite', def, row.tenantId, row.id, 'version');
+          const cur = db.prepare(g.sql).get(...g.params) as { version: number } | undefined;
+          if (!cur || Number(cur.version) !== expected) return null;
+        }
+        const version = sqliteNextTableVersion(def);
+        const w = expected === undefined ? planUpsert('sqlite', def, row, now, version) : planSwap('sqlite', def, row, expected, now, version);
+        const raw = db.prepare(w.sql).get(...w.params) as Record<string, unknown> | undefined;
+        return raw ? decodeRecord('sqlite', def, raw) : null;
+      })();
+    },
+    async tableDelete(def, tenantId, id, opts) {
+      const d = planDelete('sqlite', def, tenantId, id, opts?.expectedVersion);
+      return db.prepare(d.sql).run(...d.params).changes > 0;
+    },
+    async tableQuery(def, tenantId, query) {
+      const plan = planQuery('sqlite', def, tenantId, query);
+      return pageOf(def, plan, db.prepare(plan.sql).all(...plan.params) as Array<Record<string, unknown>>);
+    },
+    async tableCount(def, tenantId, filter) {
+      const c = planCount('sqlite', def, tenantId, filter);
+      return Number((db.prepare(c.sql).get(...c.params) as { n: number }).n);
+    },
+    async tablePurgeBefore(def, tenantId, cutoff, opts) {
+      const sel = planPurgeSelect('sqlite', def, tenantId, cutoff, opts.limit);
+      return db.transaction(() => {
+        const ids = (db.prepare(sel.sql).all(...sel.params) as Array<{ id: string }>).map((r) => r.id);
+        if (ids.length === 0) return 0;
+        const d = planDeleteIds('sqlite', def, tenantId, ids);
+        return db.prepare(d.sql).run(...d.params).changes;
+      })();
     },
 
     async publish(channel, payload) {
@@ -3537,6 +4277,20 @@ export function openSqliteStorage(dbPath: string): Storage {
       return async () => {
         pubsub.off(channel, handler);
       };
+    },
+
+    // ADR 1163 — the app-migration lock. One process owns a SQLite file, so an
+    // in-process queue is the whole of it: a second caller waits for the first.
+    async withMigrationLock(fn) {
+      const prior = migrationLockTail;
+      let release!: () => void;
+      migrationLockTail = new Promise<void>((resolve) => { release = resolve; });
+      await prior;
+      try {
+        return await fn();
+      } finally {
+        release();
+      }
     },
 
     // ── app metadata (ADR 0052) ──

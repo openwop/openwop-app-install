@@ -30,10 +30,12 @@
  */
 
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { onWorkflowDeleted, onWorkflowForked } from './workflowsRegistry.js';
 import { moveKeyedRows } from './forkRepoint.js';
 import { registerSubjectEraser } from './subjectErasure.js';
 import { ERASED, subjectKeyForms } from './subjectErasureRedaction.js';
+import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 import { getOwned } from './workflowOwnership.js';
 import { getNotificationEmitter } from '../notifications/emitter.js';
 import { createLogger } from '../observability/logger.js';
@@ -76,12 +78,18 @@ const budgets = new DurableCollection<WorkflowBudgetRecord>(
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('workflow:budget', { // ADR 1169 P2
+  owner: 'host', description: 'The daily spend budget of one workflow in a tenant: USD limit, hard-cap flag and the last editor', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user changes it or the workflow is deleted' }, references: [{ field: 'workflowId', target: 'wfreg', onDelete: 'cascade' }],
+});
 const spendDays = new DurableCollection<WorkflowSpendDayRecord>(
   'workflow:spend-day',
   (r) => r.key,
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('workflow:spend-day', { // ADR 1169 P2
+  owner: 'host', description: 'The USD one workflow spent in a tenant on one UTC day, with the 80% and 100% alert flags', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'count-capped: the newest 35 day rows per workflow are kept, older ones deleted; deleted with the workflow' }, references: [{ field: 'workflowId', target: 'wfreg', onDelete: 'cascade' }],
+});
 
 const budgetKey = (tenantId: string, workflowId: string): string =>
   `${tenantId}:${encodeURIComponent(workflowId)}`;
@@ -337,8 +345,26 @@ export async function eraseSubjectWorkflowBudgets(tenantId: string, subjectKey: 
 }
 
 /** ADR 0464 — called from `registerHostSubjectErasers()` (one explicit boot list). */
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectWorkflowBudgets`,
+ * matched the SAME way (the tenant index, `updatedBy` in `subjectKeyForms`).
+ *  - `workflowBudgetEdits`: each workflow budget the person last set: workflow,
+ *    daily USD limit, hard-cap flag, when. The budget is tenant config the eraser
+ *    keeps; it is returned because it is what their attribution is attached to.
+ * Spend-day rows carry counts only and are left out. Read only.
+ */
+export async function exportSubjectWorkflowBudgets(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const out = (await budgets.listForTenantIndexed(tenantId))
+    .filter((r) => r.tenantId === tenantId && r.updatedBy !== undefined && forms.has(r.updatedBy))
+    .map((r) => ({ workflowId: r.workflowId, dailyUsd: r.dailyUsd, hardCap: r.hardCap, updatedBy: r.updatedBy, updatedAt: r.updatedAt }));
+  return out.length ? { workflowBudgetEdits: out } : {};
+}
+
 export function registerWorkflowBudgetErasure(): void {
   registerSubjectEraser(eraseSubjectWorkflowBudgets);
+  registerSubjectExporter(exportSubjectWorkflowBudgets, { mirrors: ['eraseSubjectWorkflowBudgets'] });
 }
 
 // ADR 0789 — a budget this tenant set on a SHARED workflow is config for "the

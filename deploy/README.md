@@ -54,3 +54,16 @@ managed upgrade.
 
 See each pack's `README.md` for the exact platform steps, and
 `../backend/typescript/.env.example` for the full capability-keyed env surface.
+
+## Backup and restore
+
+Every pack must be able to get its data back. [`RESTORE.md`](RESTORE.md) is the
+runbook: what a full recovery needs (the database, the secret-wrapping key,
+object storage and your configuration), what each pack gives you by default, and
+how to rehearse a restore with `scripts/restore-drill.sh`. Run the drill before
+you rely on any pack in production.
+
+Every pack takes a **recovery tier** (ADR 1201): `small-team` spends nothing
+extra and states its limits, `production` adds HA, point-in-time recovery and
+longer backups. Compose offers `evaluation` and `small-team` only. Each pack's
+README shows its tier setting; RESTORE.md has the targets.

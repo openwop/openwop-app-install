@@ -324,6 +324,7 @@ export const messages = {
   emailReviewAudience: 'À {{audience}}',
   emailReviewEstimate_one: 'Environ {{n}} destinataire (estimation)',
   emailReviewEstimate_other: 'Environ {{n}} destinataires (estimation)',
+  emailReviewSendsOnApproval: "Approuver cette revue envoie la campagne maintenant, depuis votre connexion e-mail. Elle a été soumise par le lancement d’une campagne.",
   emailReviewMissing: "Cette revue est obsolète et ne peut pas être approuvée. Demandez à la personne qui l’a soumise de la soumettre à nouveau.",
   approvalEmailStale: 'Cette campagne a changé après sa soumission. Demandez à la personne qui l’a soumise de la soumettre à nouveau.',
   approvalEmailClosed: 'Cette revue a été fermée automatiquement : la campagne n’est plus concernée par cette revue.',

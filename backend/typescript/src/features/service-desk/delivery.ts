@@ -22,6 +22,7 @@
  *    provider's echo (which can quote the number).
  */
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { resolveOne, resolveToggle } from '../../host/featureToggles/service.js';
 import { OpenwopError } from '../../types.js';
 import { createLogger } from '../../observability/logger.js';
@@ -65,6 +66,9 @@ export const deliveries = new DurableCollection<DeliveryRow>(
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('service-desk:delivery', { // ADR 1169 P2
+  owner: 'service-desk', description: 'The delivery state of one outbound reply on a ticket: state, attempts, provider error code and message, provider ref', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept beside its ticket thread; tickets are never deleted, only erased' }, references: [{ field: 'ticketId', target: 'entity:record', onDelete: 'keep' }],
+});
 
 const keyOf = (tenantId: string, ticketId: string, messageId: string): string => `${tenantId}:${ticketId}:${messageId}`;
 

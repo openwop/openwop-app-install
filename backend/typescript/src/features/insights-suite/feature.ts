@@ -23,8 +23,9 @@ import type { BackendFeature } from '../types.js';
 import { registerInsightsSuiteRoutes } from './routes.js';
 import { registerInsightsMetaWorkflows } from './metaWorkflows.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { registerSubjectExporter } from '../../host/subjectExport.js';
 import { registerScheduledJobFireGate } from '../../host/scheduledJobFireGates.js';
-import { eraseInsightsSuiteSubject, ownsInsightsWeeklyJob, WEEKLY_JOB_PREFIX } from './insightsSuiteService.js';
+import { eraseInsightsSuiteSubject, exportInsightsSuiteSubject, ownsInsightsWeeklyJob, WEEKLY_JOB_PREFIX } from './insightsSuiteService.js';
 
 export const insightsSuiteFeature: BackendFeature = {
   id: 'insights-suite',
@@ -38,6 +39,7 @@ export const insightsSuiteFeature: BackendFeature = {
     // ADR 1102 D8 — the suite is erased with the person it runs as. Registered
     // unconditionally: an erasure must not depend on a toggle being on today.
     registerSubjectEraser(eraseInsightsSuiteSubject);
+    registerSubjectExporter(exportInsightsSuiteSubject, { mirrors: ['eraseInsightsSuiteSubject'] }); // ADR 1170 P2
     // ADR 1102 D4 (architect H5) — reserve the weekly job's id prefix, so the generic
     // scheduler route cannot mint, squat, retarget, re-enable or re-own it. The
     // fire-time feature check is already the job's `featureId`, so the gate itself

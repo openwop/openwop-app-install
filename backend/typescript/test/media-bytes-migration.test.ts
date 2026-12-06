@@ -27,7 +27,7 @@ beforeEach(async () => {
 
 describe('ADR 0083 #2 — byte-store rename + legacy migration', () => {
   it('new assets store under media:bytes, NOT the overlapping media:asset prefix', async () => {
-    const r = await storeMediaAsset('tA', { contentBase64: 'AAAABBBBCCCC', contentType: 'image/png' });
+    const r = await storeMediaAsset('tA', { owner: { orgId: 'tA' }, contentBase64: 'AAAABBBBCCCC', contentType: 'image/png' });
     expect(await bytesNew().get(r.token)).not.toBeNull();
     expect(await legacy().get(r.token)).toBeNull();
     expect((await resolveMediaAsset(r.token))?.tenantId).toBe('tA');

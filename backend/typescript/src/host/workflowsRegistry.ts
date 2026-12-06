@@ -18,6 +18,7 @@ import type { WorkflowDefinition } from '../executor/types.js';
 import { catalogVisible, type CatalogVisibilityOpts } from './workflowLifecycle.js';
 import { tryDurableStorage } from './durable/durableStore.js';
 import { createLogger } from '../observability/logger.js';
+import { afterEntityDeleted } from './entityDeleted.js';
 
 const log = createLogger('host.workflowsRegistry');
 
@@ -235,21 +236,34 @@ export function workflowForkHookIds(): string[] {
 export function deleteRegisteredWorkflow(workflowId: string, tenantIds?: readonly string[]): boolean {
   const existed = registry.delete(workflowId);
   const storage = tryDurableStorage();
-  if (storage) {
-    void storage.kvDelete(key(workflowId)).catch((err) => {
+  // FGWF-1 — the durable delete's own answer, so a definition this instance
+  // never cached (fresh after a deploy, or another instance served the
+  // builder) is still reported to the compare below.
+  const durable: Promise<boolean> = storage
+    ? storage.kvDelete(key(workflowId)).catch((err) => {
       log.warn('workflow_registry_delete_failed', {
         workflowId,
         error: err instanceof Error ? err.message : String(err),
       });
-    });
-  }
-  for (const hook of deletionHooks) {
-    void hook(workflowId, tenantIds).catch((err) => {
+      return false;
+    })
+    : Promise.resolve(false);
+  const pending = deletionHooks.map((hook) =>
+    hook(workflowId, tenantIds).catch((err) => {
       log.warn('workflow_registry_delete_hook_failed', {
         workflowId,
         error: err instanceof Error ? err.message : String(err),
       });
-    });
-  }
+    }));
+  // ADR 1188 compare mode: once the (background) cascades have settled. Grade
+  // fix DEL-6: only when a registered definition was actually deleted, in this
+  // instance's cache OR in durable storage (FGWF-1: the cache alone skipped
+  // exactly the definitions nobody had read recently). The synchronous return
+  // keeps its cache-only meaning.
+  void Promise.all([durable, Promise.allSettled(pending)]).then(([hadRow]) => {
+    if (!existed && !hadRow) return;
+    if (tenantIds && tenantIds.length > 0) for (const t of tenantIds) afterEntityDeleted('wfreg', t, workflowId);
+    else afterEntityDeleted('wfreg', undefined, workflowId);
+  });
   return existed;
 }

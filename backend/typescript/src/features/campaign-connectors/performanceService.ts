@@ -10,6 +10,7 @@
 import { randomUUID } from 'node:crypto';
 import { OpenwopError } from '../../types.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { onCampaignDeleted } from '../../host/campaignLifecycle.js';
 import { mapAndValidate, parseCsv, autodetectMapping, mappingWithPreset, type ColumnMapping, type ParsedRow } from './csvImport.js';
 import type { AdPlatform, CampaignPerformanceRecord, ImportResult, KpiSummary } from './types.js';
@@ -21,6 +22,9 @@ const records = new DurableCollection<CampaignPerformanceRecord>(
   'campaign-connectors:perf',
   (r) => `${r.tenantId}::${r.id}`,
 );
+declareCollection('campaign-connectors:perf', { // ADR 1169 P2
+  owner: 'campaign-connectors', description: 'One daily ad performance row of an org: platform, campaign and ad set names, optional campaign link, spend, impressions, clicks, conversions, revenue and currency', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept until a re-pull replaces a legacy labelled row or its linked campaign is deleted' }, references: [{ field: 'campaignId', target: 'campaign-orchestration:campaign', onDelete: 'cascade' }],
+});
 
 // JSON-encode the parts (grade-code AUDIT-6): a raw `|`-joined key collides
 // when a campaignName/adSet CONTAINS a `|` (e.g. "Brand | Q3"), silently

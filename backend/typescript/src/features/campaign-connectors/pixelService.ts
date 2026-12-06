@@ -17,6 +17,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { registerRetentionPurger, purgeRowsByAge } from '../../host/retentionPurger.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { cleanString } from '../../host/boundedStrings.js';
 import { GOOGLE_CONVERSION_ACTION_RE } from '../../host/adsWire.js';
@@ -61,6 +62,9 @@ export interface PixelConfig {
 }
 
 const pixels = new DurableCollection<PixelConfig>('campaign-connectors:pixel', (p) => p.id, undefined, (p) => p.tenantId);
+declareCollection('campaign-connectors:pixel', { // ADR 1169 P2
+  owner: 'campaign-connectors', description: 'The ad pixel config of one org and platform: pixel id, active flag, Google Ads customer id and conversion action names', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept until a user removes the pixel' },
+});
 
 export async function upsertPixel(tenantId: string, orgId: string, input: { platform: unknown; pixelId: unknown; active?: unknown; googleCustomerId?: unknown; conversionActions?: unknown }): Promise<PixelConfig> {
   const platform = String(input.platform ?? '');
@@ -158,11 +162,15 @@ export interface ConversionEvent {
 }
 
 const conversions = new DurableCollection<ConversionEvent>('campaign-connectors:conversion', (c) => c.id, undefined, (c) => c.tenantId);
+declareCollection('campaign-connectors:conversion', { // ADR 1169 P2
+  owner: 'campaign-connectors', description: 'A queued conversion relay event of an org: event, hashed email and phone, consent visitor key, IP, user agent, click ids, page URL, value, delivery status and errors', tenantKey: 'indexed', pii: ['emailHash', 'phoneHash', 'phoneHashE164', 'visitor', 'ip', 'userAgent', 'fbc', 'fbp', 'ttclid', 'gclid', 'gbraid', 'wbraid', 'pageUrl'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it, and a send time consent drop deletes the row' },
+});
 
 // ADR 0907 D6 — the relay row's personal data, declared for erasure/export/
 // masking. Entity-scoped (not global by field name): `ip`, `visitor` and the
-// click-id names are common words elsewhere in the app.
-declarePiiFields('campaign-connectors.conversion', [
+// click-id names are common words elsewhere in the app. Colon form (census wave F):
+// the entity is the store namespace, so the census sees the store as subject data.
+declarePiiFields('campaign-connectors:conversion', [
   'emailHash', 'phoneHash', 'phoneHashE164', 'visitor', 'ip', 'userAgent', 'fbc', 'fbp', 'ttclid', 'gclid', 'gbraid', 'wbraid', 'pageUrl',
 ], { maskGloballyByFieldName: false });
 
@@ -192,16 +200,47 @@ export async function deleteSubjectConversions(tenantId: string, subjectKey: str
   const out = { removed: 0, failed: 0 };
   const key = subjectKey.trim();
   if (!tenantId || !key) return out;
-  const asEmailHash = key.includes('@') ? hashEmail(key) : undefined;
-  const asPhone = hashPhone(key); // a phone-shaped key (ADR 0907 D6)
+  const hit = conversionSubjectMatcher(key);
   for (const row of await conversions.listForTenantIndexed(tenantId)) {
     if (row.tenantId !== tenantId) continue; // a stale index marker never reaches another tenant's row
-    const hit = row.visitor === key || row.emailHash === key.toLowerCase() || (asEmailHash !== undefined && row.emailHash === asEmailHash)
-      || (asPhone !== undefined && (row.phoneHash === asPhone.phoneHash || row.phoneHashE164 === asPhone.phoneHashE164));
-    if (!hit) continue;
+    if (!hit(row)) continue;
     if (await conversions.delete(row.id)) out.removed += 1; else out.failed += 1;
   }
   return out;
+}
+
+/** The ONE match rule the eraser and the exporter share (ADR 1170 P2): exact
+ *  equality on `visitor` or `emailHash`, the hash of an email-shaped key, or the
+ *  hashes of a phone-shaped key. */
+function conversionSubjectMatcher(key: string): (row: ConversionEvent) => boolean {
+  const asEmailHash = key.includes('@') ? hashEmail(key) : undefined;
+  const asPhone = hashPhone(key); // a phone-shaped key (ADR 0907 D6)
+  return (row) => row.visitor === key || row.emailHash === key.toLowerCase() || (asEmailHash !== undefined && row.emailHash === asEmailHash)
+    || (asPhone !== undefined && (row.phoneHash === asPhone.phoneHash || row.phoneHashE164 === asPhone.phoneHashE164));
+}
+
+/**
+ * ADR 1170 P2 — the read half of `deleteSubjectConversions`: the conversion
+ * relay rows the eraser would delete for this key (same tenant, same matcher).
+ * The event, its value, page, IP and user agent, and its delivery status. Left
+ * out: the email and phone hashes (derived from an identifier the person already
+ * holds), the ad-platform click ids and browser ids (tracking tokens), and
+ * platform delivery errors. Read only.
+ */
+export async function subjectConversionRows(tenantId: string, subjectKey: string): Promise<Array<Record<string, unknown>>> {
+  const key = subjectKey.trim();
+  if (!tenantId || !key) return [];
+  const hit = conversionSubjectMatcher(key);
+  return (await conversions.listForTenantIndexed(tenantId))
+    .filter((row) => row.tenantId === tenantId && hit(row))
+    .sort((a, b) => a.at.localeCompare(b.at) || a.id.localeCompare(b.id))
+    .map((r) => ({
+      orgId: r.orgId, eventId: r.eventId, eventName: r.eventName, at: r.at, status: r.status,
+      ...(r.value !== undefined ? { value: r.value } : {}), ...(r.currency ? { currency: r.currency } : {}),
+      ...(r.visitor ? { visitor: r.visitor } : {}), ...(r.pageUrl ? { pageUrl: r.pageUrl } : {}),
+      ...(r.ip ? { ip: r.ip } : {}), ...(r.userAgent ? { userAgent: r.userAgent } : {}),
+      ...(r.sentTo ? { sentTo: [...r.sentTo] } : {}), ...(r.expiredFor ? { expiredFor: [...r.expiredFor] } : {}),
+    }));
 }
 
 export function hashEmail(raw: string): string {

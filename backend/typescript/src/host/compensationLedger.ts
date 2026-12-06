@@ -75,8 +75,12 @@
 
 import { createHash } from 'node:crypto';
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { createLogger } from '../observability/logger.js';
 import { registerSubjectEraser } from './subjectErasure.js';
+import { ERASED, ERASED_USER_REF, freeTextMentionForms, mentionsSubject, subjectKeyForms } from './subjectErasureRedaction.js';
+import { rewriteRowsWithCas } from './subjectActorReattribution.js';
+import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 import { recordCompensationObligation, recordCompensationResolved } from '../observability/metricSeams.js';
 import { COMPENSATION_PROFILE_VERSION } from './compensationCapability.js';
 import type { EffectKind } from './runEffectContext.js';
@@ -374,6 +378,9 @@ const rows = new DurableCollection<CompensationObligation>(
   'compensation:obligation',
   (r) => `${r.tenantId}::${r.inverseActionId}`,
 );
+declareCollection('compensation:obligation', { // ADR 1169 P2
+  owner: 'host', description: 'One compensation obligation of a run: the inverse action owed for a committed effect, its state, recorded inverse input, approval facts, who started it and the operator reason', tenantKey: 'id-prefix', pii: ['reason', 'startedBy', 'compensationInput'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the RFC 0151 audit of an owed inverse; the eraser redacts the reason, re-attributes startedBy and scrubs a settled obligation\'s inverse input, and keeps the row' },
+});
 
 export interface RecordObligationInput {
   tenantId: string;
@@ -1048,6 +1055,9 @@ export function foldCompensationStatus(list: readonly CompensationObligation[]):
   return 'pending';
 }
 
+/** The placeholder `eraseCompensationSubject` leaves in `reason`. */
+const COMPENSATION_REASON_REDACTED = '[redacted: subject erasure]';
+
 /**
  * ADR 0464 — the store-level `SubjectEraser` for compensation obligations.
  *
@@ -1069,16 +1079,50 @@ export function foldCompensationStatus(list: readonly CompensationObligation[]):
  * user — so a subject erasure within a tenant clears the free-text field on that
  * tenant's rows rather than trying to guess which obligation was "theirs".
  * Guessing would either miss rows or destroy another subject's audit trail.
+ *
+ * ADR 1169/1170 CAT-10 — two more fields can name the subject, and are matched
+ * to them (not cleared tenant-wide):
+ *  - `startedBy`, the principal who started the unwind, becomes `user:[erased]`
+ *    when it is the subject. It exists for RFC 0151 §E separation of duties
+ *    (excluding the starter from approving a waive); an erased person can
+ *    approve nothing, so nothing is lost.
+ *  - `compensationInput`, the recorded inverse input, can carry the subject (a
+ *    refund's recipient email). On a TERMINAL obligation every string value in
+ *    it that mentions the subject becomes `[erased]`. On an OPEN one it is kept:
+ *    it is the input the owed inverse will run with, and blanking it would
+ *    leave a refund owed to that person that can never be paid. It is reached
+ *    by the next erasure after the obligation settles (stated, not hidden).
  */
-export async function eraseCompensationSubject(tenantId: string, _subjectKey: string): Promise<number> {
-  let redacted = 0;
-  for (const r of await rows.list()) {
-    if (r.tenantId !== tenantId || r.reason === undefined) continue;
-    await rows.put({ ...r, reason: '[redacted: subject erasure]' });
-    redacted += 1;
-  }
+export async function eraseCompensationSubject(tenantId: string, subjectKey: string): Promise<number> {
+  const { forms } = subjectKeyForms(subjectKey);
+  const mention = freeTextMentionForms(forms);
+  // Compare-and-swap per row (CAT-10 review): a state transition, an approval or
+  // a resolve between the read and the write is re-read and kept, and the
+  // redaction is re-applied to the fresh row — never a blind put of the stale one.
+  const rewrite = (r: CompensationObligation): CompensationObligation | null => {
+    if (r.tenantId !== tenantId) return null;
+    const reasonHit = r.reason !== undefined && r.reason !== COMPENSATION_REASON_REDACTED;
+    const starterHit = r.startedBy !== undefined && forms.has(r.startedBy);
+    const inputHit = r.compensationInput !== undefined && isTerminal(r.state) && mentionsSubject(r.compensationInput, mention);
+    if (!reasonHit && !starterHit && !inputHit) return null;
+    return {
+      ...r,
+      ...(r.reason !== undefined ? { reason: COMPENSATION_REASON_REDACTED } : {}),
+      ...(starterHit ? { startedBy: ERASED_USER_REF } : {}),
+      ...(inputHit && r.compensationInput ? { compensationInput: redactMentioningStrings(r.compensationInput, mention) as Record<string, unknown> } : {}),
+    };
+  };
+  const redacted = await rewriteRowsWithCas(rows, (r) => `${r.tenantId}::${r.inverseActionId}`, (await rows.list()).filter((r) => rewrite(r) !== null), rewrite, 'compensation obligation erasure');
   if (redacted > 0) log.info('compensation_obligations_redacted', { tenantId, redacted });
   return redacted;
+}
+
+/** Deep copy of `v` with every string that mentions the subject set to `[erased]`. */
+function redactMentioningStrings(v: unknown, mention: readonly string[], depth = 0): unknown {
+  if (typeof v === 'string') return mentionsSubject(v, mention) ? ERASED : v;
+  if (depth > 20 || v === null || typeof v !== 'object') return v;
+  if (Array.isArray(v)) return v.map((x) => redactMentioningStrings(x, mention, depth + 1));
+  return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, redactMentioningStrings(x, mention, depth + 1)]));
 }
 
 /** ADR 0464 — called from `registerHostSubjectErasers()` (one explicit boot list). */
@@ -1086,6 +1130,55 @@ export function registerCompensationErasure(): void {
   registerSubjectEraser(async function eraseCompensation(tenantId, subjectKey) {
     await eraseCompensationSubject(tenantId, subjectKey);
   });
+  registerSubjectExporter(exportCompensationSubject, { mirrors: ['eraseCompensation'] });
+}
+
+/** A key form shorter than this is not searched for in free text (it would
+ *  match unrelated words). */
+const MIN_REASON_NEEDLE = 3;
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseCompensation`. The eraser
+ * clears `reason` on EVERY row of the tenant, because an obligation carries no
+ * per-subject attribution. An export cannot return every operator note in the
+ * workspace as one person's data, so this returns only the rows whose `reason`
+ * NAMES the person: it contains one of `subjectKeyForms` (case-insensitive; an
+ * email key reaches it once the export follows linked keys).
+ *  - `compensationReasonsNaming`: the run, node, effect kind, state and the
+ *    reason text, when. Ids, digests and the recorded inverse input are the
+ *    run's, not the person's, and are left out.
+ * A reason that names the person only by a spelling no key resolves to is not
+ * found (the eraser still clears it). Already-redacted reasons are skipped.
+ * Read only.
+ */
+export async function exportCompensationSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const needles = [...subjectKeyForms(subjectKey).forms].map((f) => f.toLowerCase()).filter((f) => f.length >= MIN_REASON_NEEDLE);
+  const out = (await rows.list())
+    .filter((r) => r.tenantId === tenantId && r.reason !== undefined && r.reason !== COMPENSATION_REASON_REDACTED
+      && needles.some((n) => r.reason!.toLowerCase().includes(n)))
+    .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt) || a.inverseActionId.localeCompare(b.inverseActionId))
+    .map((r) => ({
+      runId: r.runId, ...(r.nodeId !== undefined ? { nodeId: r.nodeId } : {}), effectKind: r.effectKind,
+      state: r.state, reason: r.reason, updatedAt: r.updatedAt,
+    }));
+  // ADR 1169/1170 CAT-10 — the obligations the person started, and those whose
+  // recorded inverse input mentions them (the input itself comes back only then).
+  const { forms } = subjectKeyForms(subjectKey);
+  const mention = freeTextMentionForms(forms);
+  const attributed = (await rows.list())
+    .filter((r) => r.tenantId === tenantId && ((r.startedBy !== undefined && forms.has(r.startedBy)) || mentionsSubject(r.compensationInput, mention)))
+    .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt) || a.inverseActionId.localeCompare(b.inverseActionId))
+    .map((r) => ({
+      runId: r.runId, ...(r.nodeId !== undefined ? { nodeId: r.nodeId } : {}), effectKind: r.effectKind, state: r.state,
+      ...(r.startedBy !== undefined && forms.has(r.startedBy) ? { startedBy: r.startedBy } : {}),
+      ...(mentionsSubject(r.compensationInput, mention) ? { compensationInput: r.compensationInput } : {}),
+      updatedAt: r.updatedAt,
+    }));
+  return {
+    ...(out.length ? { compensationReasonsNaming: out } : {}),
+    ...(attributed.length ? { compensationObligationsAttributed: attributed } : {}),
+  };
 }
 
 /** Test seam — drops every row. */

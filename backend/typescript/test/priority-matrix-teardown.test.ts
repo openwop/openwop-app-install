@@ -28,6 +28,10 @@ import { bootPlanningApp, makeClient, enableToggle, uniqEmail, type Client } fro
 import { purgeTenantHostExt, hostExtStorage } from '../src/host/hostExtPersistence.js';
 import { __pmStoresForErasure } from '../src/features/priority-matrix/priorityMatrixService.js';
 import { __intakeStoresForErasure } from '../src/features/priority-matrix/intake.js';
+import type { IdeaIntake } from '../src/features/priority-matrix/intake.js';
+import type { PriorityList } from '../src/features/priority-matrix/types.js';
+import type { KanbanCard } from '../src/host/kanbanService.js';
+import type { Organization } from '../src/host/accessControlService.js';
 
 let BASE = '';
 let closeApp: () => Promise<void>;
@@ -49,13 +53,13 @@ async function seedTenant(prefix: string): Promise<Seeded> {
   const tenantId = `org:${prefix}-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
   const login = await c.post('/host/openwop-app/test/login', { email: uniqEmail(prefix), tenantId });
   expect(login.status, JSON.stringify(login.body)).toBe(201);
-  const orgId = (await c.post('/host/openwop-app/orgs', { name: 'Acme' })).body.orgId;
+  const orgId = (await c.post<Organization>('/host/openwop-app/orgs', { name: 'Acme' })).body.orgId;
 
-  const single = (await c.post(L, { orgId, name: 'Single bets', presetId: 'weighted' })).body;
-  const multi = (await c.post(L, { orgId, name: 'Multi bets', presetId: 'weighted', votingMode: 'multi-voter' })).body;
+  const single = (await c.post<PriorityList>(L, { orgId, name: 'Single bets', presetId: 'weighted' })).body;
+  const multi = (await c.post<PriorityList>(L, { orgId, name: 'Multi bets', presetId: 'weighted', votingMode: 'multi-voter' })).body;
   const cardIds: string[] = [];
   for (const listId of [single.id, multi.id]) {
-    const idea = await c.post(`${L}/${listId}/ideas`, { title: `Idea in ${listId}` });
+    const idea = await c.post<KanbanCard>(`${L}/${listId}/ideas`, { title: `Idea in ${listId}` });
     expect(idea.status, JSON.stringify(idea.body)).toBe(201);
     cardIds.push(idea.body.id);
     expect((await c.put(`${L}/${listId}/ideas/${idea.body.id}/scores`, { scores: { roi: 8 } })).status).toBe(200);
@@ -108,7 +112,7 @@ describe('PMXWF-1 — teardown purges the five tenant-unresolvable PM overlay co
     // fans out beyond its tenant would be a cross-tenant destructive write).
     expect(await overlayRowCounts(b.listIds)).toEqual(beforeB);
     // B's PII field is intact, not scrubbed.
-    const bIntake = (await b.c.get(`${L}/${b.listIds[0]}/ideas/${b.cardIds[0]}/intake`)).body.intake;
+    const bIntake = (await b.c.get<{ intake: IdeaIntake }>(`${L}/${b.listIds[0]}/ideas/${b.cardIds[0]}/intake`)).body.intake;
     expect(bIntake.requester).toBe('Ada Lovelace <ada@acme.test>');
   });
 

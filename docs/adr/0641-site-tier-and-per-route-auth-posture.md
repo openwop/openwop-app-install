@@ -410,6 +410,12 @@ data is" move phases 2 and 3 both made, and it is the only piece of decision 12
 that can currently ship a control that reports success and has no effect — which
 is the exact failure decision 12 exists to prevent.
 
+> **SUPERSEDED IN PART 2026-12-03 by ADR 1213:** the site shell now renders the same
+> header and footer as the public shell (`SiteHeader`, `SiteFooter`). The opt-in below,
+> the menu without its utilities row, and theme and language in the site bar are
+> retired; `VITE_BRAND_SITE_PUBLIC_MENU` is still accepted and has no effect. Kept for
+> the reasoning trail.
+
 > **EXTENDED 2026-11-24 (decktalk-4a; openwop-app-76 approved the option shape):
 > the site shell can carry the public site's grouped menu, opt-in.** A white-label
 > whose signed-in desk is a `site` route (DeckTalk's `/app/*`) had no way to show

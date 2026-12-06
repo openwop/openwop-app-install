@@ -8,10 +8,11 @@
 
 import type { BackendFeature } from '../types.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { registerSubjectExporter } from '../../host/subjectExport.js';
 import { registerScheduledJobFireGate } from '../../host/scheduledJobFireGates.js';
 import { GOALS_SURFACE_SCOPES } from './access.js';
 import { registerGoalsAgentTools } from './agentTools.js';
-import { GOAL_CONTINUATION_JOB_PREFIX, eraseGoalsForSubject, goalContinuationFireGate, ownsGoalContinuationJob } from './goalsService.js';
+import { GOAL_CONTINUATION_JOB_PREFIX, eraseGoalsForSubject, exportGoalsForSubject, goalContinuationFireGate, ownsGoalContinuationJob } from './goalsService.js';
 import { registerGoalsRoutes } from './routes.js';
 import { buildGoalsSurface } from './surface.js';
 
@@ -22,6 +23,7 @@ export const goalsFeature: BackendFeature = {
     registerGoalsAgentTools(); // XCH-HOLE-1 (Wave 4) — openwop:goals.list (ADR 0308 seam)
     // ADR 0908 D7 — a person's goals are erased with them.
     registerSubjectEraser(eraseGoalsForSubject);
+    registerSubjectExporter(exportGoalsForSubject, { mirrors: ['eraseGoalsForSubject'] });
     // ADR 0908 D8 — bounds stop the continuation, not only the judge.
     registerScheduledJobFireGate('goals', { owns: ownsGoalContinuationJob, gate: goalContinuationFireGate, refusal: 'dispatch-error', reservedJobIdPrefix: GOAL_CONTINUATION_JOB_PREFIX,
       managedBy: { id: 'goal', message: 'This schedule belongs to a standing goal. Pause, resume or re-arm it through the goal.' } });

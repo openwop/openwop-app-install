@@ -49,6 +49,8 @@
 
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { createLogger } from '../../observability/logger.js';
 
 const log = createLogger('features.marketplace.erasure');
@@ -90,10 +92,14 @@ const packDisables = new DurableCollection<PackDisableRow>('marketplace:pack-dis
  */
 async function eraseMarketplaceSubject(tenantId: string, subjectKey: string): Promise<void> {
   if (!tenantId || !subjectKey) return;
+  // CAT-11 — the `user:`-tagged spellings of the same app-user id
+  // (`subjectKeyForms`). This is not the heuristic match the docblock rules out:
+  // every form is the same identifier, re-tagged, never an email or a contact id.
+  const { forms } = subjectKeyForms(subjectKey);
   let anonymized = 0;
 
   for (const r of await reviews.listForTenantIndexed(tenantId)) {
-    if (r.authorId !== subjectKey) continue;
+    if (!forms.has(r.authorId)) continue;
     const next: ReviewRow = { ...r, authorId: ERASED_VALUE, updatedAt: new Date().toISOString() };
     // The person's own words go; the rating stays (see the docblock).
     delete next.body;
@@ -102,7 +108,7 @@ async function eraseMarketplaceSubject(tenantId: string, subjectKey: string): Pr
   }
 
   for (const d of await packDisables.listForTenantIndexed(tenantId)) {
-    if (d.disabledBy !== subjectKey) continue;
+    if (!forms.has(d.disabledBy)) continue;
     await packDisables.put({ ...d, disabledBy: ERASED_VALUE });
     anonymized += 1;
   }
@@ -113,4 +119,29 @@ async function eraseMarketplaceSubject(tenantId: string, subjectKey: string): Pr
 /** Registered from the feature's boot module (feature → host, never the reverse). */
 export function registerMarketplaceErasure(): void {
   registerSubjectEraser(eraseMarketplaceSubject);
+  registerSubjectExporter(exportMarketplaceSubject, { mirrors: ['eraseMarketplaceSubject'] });
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseMarketplaceSubject`, matched the
+ * SAME way (`authorId` / `disabledBy` equal to a `subjectKeyForms` spelling of
+ * the key, this tenant's index):
+ *  - `marketplaceReviews`: the person's own reviews: id, org, pack, rating, the
+ *    body they wrote and times;
+ *  - `marketplacePackDisables`: packs they hid for the workspace, and when.
+ * Read only.
+ */
+async function exportMarketplaceSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const own = (await reviews.listForTenantIndexed(tenantId))
+    .filter((r) => r.tenantId === tenantId && forms.has(r.authorId))
+    .map((r) => ({ reviewId: r.reviewId, orgId: r.orgId, packName: r.packName, rating: r.rating, ...(r.body !== undefined ? { body: r.body } : {}), authorId: r.authorId, createdAt: r.createdAt, updatedAt: r.updatedAt }));
+  const disables = (await packDisables.listForTenantIndexed(tenantId))
+    .filter((d) => d.tenantId === tenantId && forms.has(d.disabledBy))
+    .map((d) => ({ packName: d.packName, disabledBy: d.disabledBy, disabledAt: d.disabledAt }));
+  return {
+    ...(own.length ? { marketplaceReviews: own } : {}),
+    ...(disables.length ? { marketplacePackDisables: disables } : {}),
+  };
 }

@@ -15,8 +15,10 @@
  */
 
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { registerSubjectEraser } from './subjectErasure.js';
 import { subjectKeyForms } from './subjectErasureRedaction.js';
+import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 
 export interface ProposalAutoApprovePolicy {
   /** `${tenantId}:${agentProfileId}` — the store key. */
@@ -34,6 +36,9 @@ const store = new DurableCollection<ProposalAutoApprovePolicy>(
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('workflow-proposal-autoapprove', { // ADR 1169 P2
+  owner: 'host', description: 'One auto-approve policy for read-only workflow proposals from one agent profile in a tenant, and the super admin who enabled it', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'tenant policy, kept until cleared' }, references: [{ field: 'agentProfileId', target: 'agent-profile', onDelete: 'keep' }],
+});
 
 // Grade-code C3 — tenant ids themselves contain ':' (`org:*`, `anon:*`), so
 // raw `${tenantId}:${agentProfileId}` keys are delimiter-ambiguous and prefix
@@ -96,4 +101,21 @@ export async function eraseSubjectProposalPolicies(tenantId: string, subjectKey:
 /** Boot wiring (ADR 0464 Phase 2) — registered from the ONE `hostSubjectErasers` list. */
 export function registerProposalPolicyErasure(): void {
   registerSubjectEraser(eraseSubjectProposalPolicies);
+  registerSubjectExporter(exportSubjectProposalPolicies, { mirrors: ['eraseSubjectProposalPolicies'] });
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectProposalPolicies`,
+ * matched the SAME way (this tenant's encoded prefix, `createdBy` in
+ * `subjectKeyForms`).
+ *  - `proposalAutoApprovePolicies`: each auto-approve policy the person turned
+ *    on: agent profile, when. Read only.
+ */
+export async function exportSubjectProposalPolicies(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const out = (await store.listByPrefix(`${encodeURIComponent(tenantId)}:`))
+    .filter((p) => p.tenantId === tenantId && forms.has(p.createdBy))
+    .map((p) => ({ agentProfileId: p.agentProfileId, createdBy: p.createdBy, createdAt: p.createdAt }));
+  return out.length ? { proposalAutoApprovePolicies: out } : {};
 }

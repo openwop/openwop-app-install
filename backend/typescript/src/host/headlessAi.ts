@@ -23,6 +23,9 @@
  */
 
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
+import { ERASED } from './subjectErasureRedaction.js';
+import { rewriteRowsWithCas } from './subjectActorReattribution.js';
 import { OpenwopError } from '../types.js';
 import type { SecretScope } from '../byok/secretResolver.js';
 import { resolveUserNamedSecret } from '../byok/userNamedSecret.js';
@@ -82,6 +85,9 @@ const MODEL_MAX = 100;
 const REF_PATTERN = /^[a-zA-Z0-9_.\-:]{1,128}$/;
 
 const defaults = new DurableCollection<HeadlessAiDefault>('host:headlessAiDefault', (d) => d.tenantId);
+declareCollection('host:headlessAiDefault', { // ADR 1169 P2
+  owner: 'host', description: 'The headless AI default of one tenant: provider, model, BYOK credential reference, text opt-in and who last set it', tenantKey: 'id-prefix', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per tenant, kept until cleared' },
+});
 
 /** The tenant's headless AI default, or null if unset. */
 export async function getHeadlessAiDefault(tenantId: string): Promise<HeadlessAiDefault | null> {
@@ -212,6 +218,25 @@ async function validateHeadlessSpec(
   return { provider: input.provider as HeadlessProvider, model: input.model.trim(), credentialRef: input.credentialRef };
 }
 
+/** ADR 1169/1170 CAT-10 — DSAR erasure: the tenant's default is KEPT; an
+ *  `updatedBy` naming the subject becomes `[erased]`. Returns rows touched. */
+export async function eraseHeadlessAiDefaultSubject(tenantId: string, forms: ReadonlySet<string>): Promise<number> {
+  const row = await defaults.get(tenantId);
+  if (!row) return 0;
+  // Compare-and-swap: a provider/BYOK change between the read and the write is kept.
+  return rewriteRowsWithCas(defaults, (r) => r.tenantId, [row], (cur) =>
+    (cur.tenantId === tenantId && forms.has(cur.updatedBy) ? { ...cur, updatedBy: ERASED } : null),
+  'headless AI default erasure');
+}
+
+/** ADR 1170 — the read twin of `eraseHeadlessAiDefaultSubject`: provider and
+ *  model, never the credential reference. Read only. */
+export async function headlessAiDefaultForSubjectExport(tenantId: string, forms: ReadonlySet<string>): Promise<unknown[]> {
+  const row = await defaults.get(tenantId);
+  if (!row || row.tenantId !== tenantId || !forms.has(row.updatedBy)) return [];
+  return [{ provider: row.provider, model: row.model, updatedBy: row.updatedBy, updatedAt: row.updatedAt }];
+}
+
 /** Clear the tenant's headless AI default. */
 export async function clearHeadlessAiDefault(tenantId: string): Promise<void> {
   await defaults.delete(tenantId);
@@ -243,8 +268,9 @@ function signalFor(opts: { timeoutMs?: number; signal?: AbortSignal }): { signal
 
 export type HeadlessModality = 'image' | 'audio' | 'text';
 
-/** Every chat provider handles `text`; `image`/`audio` are gated by the media-modality map. */
-function providerSupports(provider: string, modality: HeadlessModality): boolean {
+/** Every chat provider handles `text`; `image`/`audio` are gated by the media-modality map.
+ *  Exported for the outsider OCR lane (ADR 1197 D4), which resolves its own credential. */
+export function providerSupports(provider: string, modality: HeadlessModality): boolean {
   return modality === 'text' ? true : (MEDIA_MODALITY[provider]?.[modality] ?? false);
 }
 

@@ -278,6 +278,13 @@ describe('ADR 0141 RT-7 follow-up — #578 wire-name round-trip (sanitize out, r
 
 describe('ADR 0141 RT-4 — OpenAI sideband (host-owned session: tools + transcript audit)', () => {
   beforeEach(async () => { await setVoice('on'); }); // ADR 0893 D4 — the sideband re-checks the toggle
+  // ADR 1169 RI-12 — the sideband re-checks its bound conversation, so it must exist.
+  beforeAll(async () => {
+    const now = new Date().toISOString();
+    if (!(await hostExtStorage().getChatSession('default', 'conv-1'))) {
+      await hostExtStorage().createChatSession({ sessionId: 'conv-1', tenantId: 'default', title: 'Voice', createdAt: now, updatedAt: now, messageCount: 0 });
+    }
+  });
   const session: SidebandSession = { callId: 'rtc_host_owned', tenantId: 'default', authority: ALLOW_AUTHORITY, agentId: 'no-such-agent', conversationId: 'conv-1' };
 
   it('runs a model tool call through the host policy stack — keyed on the HOST-owned call_id', async () => {
@@ -299,11 +306,16 @@ describe('ADR 0141 RT-4 — OpenAI sideband (host-owned session: tools + transcr
     expect(persisted).toEqual([{ role: 'user', text: 'book a table' }, { role: 'assistant', text: 'Booked.' }]);
   });
 
-  it('real persistence skips (no throw) when the conversation does not exist', async () => {
-    // The default persistTranscript guards with getChatSession → a missing conversation must not
-    // throw (which would surface as an unhandled rejection in the live sideband loop).
+  it('a conversation that does not exist (deleted mid-call) ends the call, without a throw', async () => {
+    // A missing conversation must not throw (an unhandled rejection in the live sideband loop).
+    // ADR 1169 RI-12 — nor may the call keep running in it: the bound conversation is
+    // re-checked, and its loss revokes the call (the neutralising session.update) and writes
+    // no transcript. (It used to resolve to [] and leave the call live.)
     const ghost: SidebandSession = { callId: 'rtc_ghost', tenantId: 'default', authority: ALLOW_AUTHORITY, conversationId: 'does-not-exist' };
-    await expect(handleSidebandEvent(ghost, { type: 'response.audio_transcript.done', transcript: 'hi' })).resolves.toEqual([]);
+    const out = await handleSidebandEvent(ghost, { type: 'response.audio_transcript.done', transcript: 'hi' });
+    expect(ghost.revoked).toBe('conversation_lost');
+    expect(out.map((f) => f.type)).toEqual(['session.update']);
+    expect(await hostExtStorage().listChatSessionMessages('does-not-exist')).toEqual([]);
   });
 
   it('appends the turn AND publishes a live-delivery frame (an open chat shows it without reload)', async () => {

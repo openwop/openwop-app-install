@@ -32,16 +32,20 @@
  * @see docs/adr/0132-per-conversation-capability-scope.md
  * @see docs/adr/0834-capability-firewall-exit-decision.md
  */
+import { declarePiiFields } from '../../host/dataClassification.js';
 import { createHmac } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { canonicalize } from '../../host/canonicalJson.js';
 import { readSessionSecret } from '../../middleware/cookieSession.js';
 import { scrubSecretShaped } from '../../host/redactSecrets.js';
 import { ERASED, subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { registerDefaultWindowSweep, type PurgeOutcome } from '../../host/retentionPurger.js';
 import { getRetentionHold } from '../../host/retentionHold.js';
 import { isKmsConfigured, kmsDecrypt, kmsEncrypt, type KmsAadContext, type KmsEncryptedRecord } from '../../byok/kmsEncryption.js';
+import { toolAuthorityHolds } from '../../host/conversationVisibility.js';
 import type { ApprovalOrigin } from '../capability-firewall/types.js';
 
 export type ToolApprovalStatus = 'pending' | 'approved' | 'denied';
@@ -124,7 +128,8 @@ export const REQUESTED_INPUT_MAX_CHARS = 2048;
  *  counted from its latest ask (a re-ask renews it). An outside sender's request should
  *  not stay approvable for days: the call it lets through runs on that sender's next
  *  message. `OPENWOP_CHANNEL_APPROVAL_TTL_MIN` overrides; default 24 hours. In-app asks
- *  do not expire (the owner is the one waiting). */
+ *  do not expire (the owner is the one waiting); ADR 1169 RI-12: an undecided one is
+ *  removed by the retention sweep after `PENDING_ASK_RETENTION_DEFAULT_DAYS`. */
 export const CHANNEL_ASK_TTL_DEFAULT_MIN = 24 * 60;
 function channelAskTtlMs(): number {
   const raw = Number(process.env.OPENWOP_CHANNEL_APPROVAL_TTL_MIN);
@@ -158,6 +163,9 @@ const ledger = new DurableCollection<ToolApprovalRecord>(
   'conversation-tools:approval',
   (r) => `${r.tenantId}:${r.conversationId}:${r.toolName}`,
 );
+declareCollection('conversation-tools:approval', { // ADR 1169 P2
+  owner: 'conversation-tools', description: 'The approval of one tool in one conversation: status, grain, lane, origin, the held call\'s shown and sealed arguments and digest, the ask id and the approving user', tenantKey: 'id-prefix', pii: ['resolvedBy', 'requestedInput', 'requestedLines', 'sealedInput'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the conversation is deleted or a one-call approval is spent; the sweep drops only lapsed sealed inputs' }, references: [{ field: 'conversationId', target: 'chat:conversation', onDelete: 'cascade' }],
+});
 
 const key = (tenantId: string, conversationId: string, toolName: string): string =>
   `${tenantId}:${conversationId}:${toolName}`;
@@ -515,6 +523,69 @@ export async function sweepLapsedSealedInputs(nowMs: number = Date.now()): Promi
 }
 registerDefaultWindowSweep({ feature: 'conversation-tools-sealed-input', sweep: sweepLapsedSealedInputs });
 
+/** ADR 1169 RI-12 — how long an UNDECIDED in-app ask is kept, from its latest ask. In-app
+ *  asks do not expire while someone may still answer them, but one nobody answered used to
+ *  live as long as its conversation (its displayed arguments and tool description with it).
+ *  Past this, the retention sweep removes it; the agent's next attempt asks again.
+ *  `OPENWOP_PENDING_ASK_RETENTION_DAYS` overrides; default 30 days. */
+export const PENDING_ASK_RETENTION_DEFAULT_DAYS = 30;
+function pendingAskRetentionMs(): number {
+  const raw = Number(process.env.OPENWOP_PENDING_ASK_RETENTION_DAYS);
+  return (Number.isFinite(raw) && raw > 0 ? raw : PENDING_ASK_RETENTION_DEFAULT_DAYS) * 86_400_000;
+}
+
+/** ADR 1169 RI-12 — a row that answers nothing any more: a channel ask or one-call
+ *  channel approval past its CHAN-F17 TTL (removed until now only when someone touched
+ *  it), or an in-app ask left undecided past the retention window. Decisions on in-app
+ *  rows are not stale: they are what the conversation's turns fold, and go with it. */
+function isStaleApprovalRow(r: ToolApprovalRecord, nowMs: number): boolean {
+  if (r.lane === 'channel') return isExpired(r, nowMs);
+  if (r.status !== 'pending') return false;
+  const asked = Date.parse(r.requestedAt);
+  return !Number.isFinite(asked) || nowMs - asked > pendingAskRetentionMs();
+}
+
+/** ADR 1169 RI-12 — the retention daemon's default-on sweep for stale rows (see
+ *  {@link isStaleApprovalRow}). Compare-and-delete, so a re-ask that renewed a row wins.
+ *  Skips tenants under legal hold (ADR 0951 D3). */
+export async function sweepStaleToolApprovals(nowMs: number = Date.now()): Promise<PurgeOutcome> {
+  let deleted = 0; let failed = 0;
+  const held = new Map<string, boolean>();
+  for (const r of await ledger.list()) {
+    if (!isStaleApprovalRow(r, nowMs)) continue;
+    if (!held.has(r.tenantId)) held.set(r.tenantId, (await getRetentionHold(r.tenantId)) !== null);
+    if (held.get(r.tenantId)) continue;
+    try { if (await ledger.compareAndDelete(r)) deleted += 1; } catch { failed += 1; }
+  }
+  return { deleted, failed };
+}
+registerDefaultWindowSweep({ feature: 'conversation-tools-stale-approvals', sweep: sweepStaleToolApprovals });
+
+/** ADR 1169 RI-12 — does the person who gave this approval still hold the authority it
+ *  spends? The approve route grants it only to the principal the conversation's tools
+ *  act as (`toolAuthorityHolds(approver, owner)`, ADR 0834 D3); the turn re-asks the SAME
+ *  predicate against the conversation's CURRENT owner. Ownership moves (a board summon
+ *  re-stamps it, leaving a channel relinquishes it), and an approval given by someone who
+ *  no longer owns the conversation must not keep letting calls through. Denials always
+ *  hold (they only narrow). */
+export function approvalAuthorityHolds(r: ToolApprovalRecord, ownerUserId: string | undefined): boolean {
+  return r.status !== 'approved' || toolAuthorityHolds(r.resolvedBy, ownerUserId);
+}
+
+/** ADR 1169 RI-12 — drop the approvals whose approver lost the authority they spend
+ *  ({@link approvalAuthorityHolds}), and return the rows that still count. Each dropped row
+ *  is removed (compare-and-delete), so the agent's next call is ASKED again with a fresh
+ *  card; a kept `approved` row would otherwise answer every re-ask with `kept` and no
+ *  card. A row that changed meanwhile is still left out of this turn (fails closed). */
+export async function dropApprovalsWithoutAuthority(rows: readonly ToolApprovalRecord[], ownerUserId: string | undefined): Promise<ToolApprovalRecord[]> {
+  const out: ToolApprovalRecord[] = [];
+  for (const r of rows) {
+    if (approvalAuthorityHolds(r, ownerUserId)) { out.push(r); continue; }
+    await ledger.compareAndDelete(r).catch(() => false);
+  }
+  return out;
+}
+
 /** CHAN-F3 — hand back the claimed approvals the turn did NOT spend. `putIfAbsent`,
  *  never `put`: a row written meanwhile (a fresh ask, a denial, a re-approval) wins. */
 export async function returnUnspentToolApprovals(claimed: readonly ToolApprovalRecord[], spent: ReadonlySet<string>): Promise<void> {
@@ -626,8 +697,11 @@ export async function deleteToolApprovalsForConversation(tenantId: string, conve
   }
 }
 
-/** ADR 0834 D6 — the DSAR eraser. `resolvedBy` names the approver; it is redacted, the
- *  decision kept (it is what the next turn folds). A still-`pending` row's arguments
+/** ADR 0834 D6 — the DSAR eraser. `resolvedBy` names the approver; it is redacted.
+ *  ADR 1169 RI-12 — a redacted APPROVAL then no longer names the conversation's owner, so the next turn
+ *  ({@link dropApprovalsWithoutAuthority}) deletes it and the call is asked again: an
+ *  erased approver's approval is dropped and re-asked, never kept on a missing
+ *  authority. A redacted denial still folds as a denial. A still-`pending` row's arguments
  *  cannot be mapped to a subject (a conversation id is not a subject key — the intent
  *  ledger's stated residual), so they live until decided or the conversation is deleted. */
 export async function eraseConversationToolApprovalsSubject(tenantId: string, subjectKey: string): Promise<void> {
@@ -649,4 +723,31 @@ export async function eraseConversationToolApprovalsSubject(tenantId: string, su
  *  dedupes by reference). */
 export function registerConversationToolApprovalsErasure(): void {
   registerSubjectEraser(eraseConversationToolApprovalsSubject);
+  registerSubjectExporter(exportConversationToolApprovalsSubject, { mirrors: ['eraseConversationToolApprovalsSubject'] }); // ADR 1170 P2
 }
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseConversationToolApprovalsSubject`,
+ * matched the SAME way (this tenant's rows, `subjectKeyForms` on `resolvedBy`):
+ *  - `toolApprovalsDecided`: each tool approval the person decided: conversation,
+ *    tool, decision, grain, lane, origin and when.
+ * Never the sealed input (a KMS envelope the routes never return) or the input
+ * digest (an HMAC). Read only.
+ */
+export async function exportConversationToolApprovalsSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const forms = subjectKeyForms(subjectKey).forms;
+  const out = (await ledger.listByPrefix(`${tenantId}:`))
+    .filter((r) => r.tenantId === tenantId && r.resolvedBy !== undefined && forms.has(r.resolvedBy))
+    .sort((a, b) => (a.resolvedAt ?? '').localeCompare(b.resolvedAt ?? '') || a.conversationId.localeCompare(b.conversationId) || a.toolName.localeCompare(b.toolName))
+    .map((r) => ({
+      conversationId: r.conversationId, toolName: r.toolName, status: r.status, requestedAt: r.requestedAt,
+      ...(r.resolvedAt !== undefined ? { resolvedAt: r.resolvedAt } : {}), resolvedBy: r.resolvedBy,
+      ...(r.grain !== undefined ? { grain: r.grain } : {}), ...(r.lane !== undefined ? { lane: r.lane } : {}),
+      ...(r.origin !== undefined ? { origin: r.origin } : {}),
+    }));
+  return out.length ? { toolApprovalsDecided: out } : {};
+}
+
+// Census wave G — the approver; eraseConversationToolApprovalsSubject redacts it.
+declarePiiFields('conversation-tools:approval', ['resolvedBy'], { maskGloballyByFieldName: false });

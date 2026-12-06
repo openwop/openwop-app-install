@@ -14,6 +14,7 @@
  */
 
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 
 /** The version of the sentence below. Bump it when the sentence changes: every
@@ -52,6 +53,9 @@ const isConsentRecord = (v: unknown): ConsentRecord | null => {
 };
 
 const records = new DurableCollection<ConsentRecord>('creative-video:likeness-consent', (r) => r.key, isConsentRecord, (r) => r.tenantId);
+declareCollection('creative-video:likeness-consent', { // ADR 1169 P2
+  owner: 'creative-video', description: 'One user\'s affirmation that they hold a depicted person\'s consent for one avatar and voice under one consent text version, and when', tenantKey: 'indexed', pii: ['userId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the standing attestation a workflow run relies on; superseded by a new text version, deleted on subject erasure' }, references: [{ field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }],
+});
 
 function keyFor(tenantId: string, orgId: string, userId: string, avatarId: string, voiceId: string | undefined, textVersion: string): string {
   return JSON.stringify([tenantId, orgId, userId, avatarId, voiceId ?? '', textVersion]);
@@ -88,4 +92,13 @@ export async function eraseLikenessConsents(tenantId: string, subjectKey: string
   const mine = (await records.listForTenantIndexed(tenantId)).filter((r) => forms.has(r.userId));
   for (const r of mine) await records.delete(r.key);
   return mine.length;
+}
+
+/** ADR 1170 P2 — the read twin of `eraseLikenessConsents`: the subject's consent
+ *  records in `tenantId`, matched the same way. Read only. */
+export async function listLikenessConsentsForSubjectExport(tenantId: string, subjectKey: string): Promise<Array<{ orgId: string; avatarId: string; voiceId?: string; textVersion: string; attestedAt: string; userId: string }>> {
+  const { forms } = subjectKeyForms(subjectKey);
+  return (await records.listForTenantIndexed(tenantId))
+    .filter((r) => r.tenantId === tenantId && forms.has(r.userId))
+    .map((r) => ({ orgId: r.orgId, userId: r.userId, avatarId: r.avatarId, ...(r.voiceId ? { voiceId: r.voiceId } : {}), textVersion: r.textVersion, attestedAt: r.attestedAt }));
 }

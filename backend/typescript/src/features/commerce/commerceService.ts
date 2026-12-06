@@ -11,6 +11,8 @@
  */
 import { schedulePublicAssetResync } from '../../host/assetGrants.js';
 import { createHash, randomUUID } from 'node:crypto';
+import { declareCollection } from '../../host/dataCatalog.js';
+import { declarePiiFields } from '../../host/dataClassification.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { registerRetentionPurger, purgeRowsByAge } from '../../host/retentionPurger.js';
 import { OpenwopError } from '../../types.js';
@@ -118,6 +120,9 @@ function assertCap(count: number, label: string): void {
 // key off `details.approvalStatus` and the reviews inbox. ────────────────────
 interface CommerceApprovalMapRow { gateKey: string; tenantId: string; approvalId: string }
 const commerceApprovals = new DurableCollection<CommerceApprovalMapRow>('commerce:spend-approval', (r) => r.gateKey);
+declareCollection('commerce:spend-approval', { // ADR 1169 P2
+  owner: 'commerce', description: 'The map from a commerce spend gate key (order, refund or quote send) to its pending approval id', tenantKey: 'field', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'an order gate row is deleted when its order is created; refund and quote gate rows have no delete path' },
+});
 
 // GEN-2d — client order-idempotency claim (money-safe): a per-checkout `idempotencyKey`
 // claims a `${tenant}:${org}:${key}` slot via insert-if-absent CAS BEFORE any stock is
@@ -130,6 +135,9 @@ const commerceApprovals = new DurableCollection<CommerceApprovalMapRow>('commerc
 // no `tenantOf` — this is a point-read claim, a secondary index would be pure overhead.
 interface OrderIdemRow { key: string; tenantId: string; orgId: string; orderId?: string; at: string }
 const orderIdem = new DurableCollection<OrderIdemRow>('commerce:order-idem', (r) => r.key);
+declareCollection('commerce:order-idem', { // ADR 1169 P2
+  owner: 'commerce', description: 'A client order idempotency claim keyed by tenant, org and key, holding the order id once the order exists', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 30 },
+});
 export const ORDER_IDEM_STALE_MS = 120_000; // > any createOrder; a pending claim older than this = a dead creator (also the promotion budget-hold TTL, ADR 1025 D1)
 
 // Retention (ADR 0077 P3) — order-idempotency claims are opaque, short-lived checkout
@@ -377,6 +385,9 @@ const kernelToProduct = (rec: EntityRecord): Product => {
   return p ? { ...p, tenantId: rec.tenantId, ...(rec.orgId !== undefined ? { orgId: rec.orgId } : {}) } : p;
 };
 const legacyProducts = new DurableCollection<Product>('commerce:product', (p) => p.productId, undefined, (p) => p.tenantId);
+declareCollection('commerce:product', { // ADR 1169 P2
+  owner: 'commerce', description: 'The legacy pre-kernel product row: catalog fields, price, inventory, variants, media tokens and the creating user, read by the kernel migration', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'tenant-only', retention: { kind: 'permanent', reason: 'superseded by the entity kernel store; the migration copies rows and no code deletes them' },
+});
 
 /** The kernel-backed product store (KERNEL-5 shared factory). `cas` is
  *  byte-identical over ext.product — the inventory-decrement money path. */
@@ -777,6 +788,9 @@ async function searchPage(tenantId: string, orgId: string, q: string, query: Pro
  *  (`features/entities/systemIndexSweep.ts`, ADR 1155 P3a); commerce no longer runs its
  *  own copy of it. Run by `catalogIndexSweep.ts`. */
 const catalogIndexDay = new DurableCollection<{ k: string; day: number }>('commerce:catalog-index-day', (r) => r.k);
+declareCollection('commerce:catalog-index-day', { // ADR 1169 P2
+  owner: 'commerce', description: 'A single host-wide marker holding the last hour the unbuilt catalog index sweep ran', tenantKey: 'host-global', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row, overwritten each hour' },
+});
 export async function queueUnbuiltCatalogIndexes(now = Date.now()): Promise<{ queued: number }> {
   const hour = Math.floor(now / 3_600_000);
   const cur = await catalogIndexDay.get('day');
@@ -1095,6 +1109,9 @@ export interface Coupon {
   currency?: string;
 }
 const coupons = new DurableCollection<Coupon>('commerce:coupon', (c) => c.couponId, undefined, (c) => c.tenantId);
+declareCollection('commerce:coupon', { // ADR 1169 P2
+  owner: 'commerce', description: 'A discount coupon of a merchant org: code, type, value, currency and active flag', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept until an operator deletes it' },
+});
 
 export async function listCoupons(tenantId: string, orgId: string): Promise<Coupon[]> {
   return (await coupons.listForTenantIndexed(tenantId)).filter((c) => c.orgId === orgId);
@@ -1160,6 +1177,9 @@ function couponDiscount(coupon: Coupon, subtotal: number, currency: string): num
   return 0;
 }
 const orderRows = new DurableCollection<Order>('commerce:order', (o) => o.orderId, undefined, (o) => o.tenantId);
+declareCollection('commerce:order', { // ADR 1169 P2
+  owner: 'commerce', description: 'A commerce order: CRM contact, line snapshots, totals, tax, shipping address, payment and fulfillment status, refunds and the creating user', tenantKey: 'indexed', pii: ['contactId', 'shippingAddress', 'createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'a financial record kept for tax law and never deleted by a route; erasure and the guest-shipping retention pass anonymize the shipping address, but createdBy is not scrubbed' },
+});
 
 // ── ADR 1110 P5 — the declared order index (systemIndex over commerce's own store) ──
 //  at   `<org>:<newestFirst>`          every order, newest first: the paged list
@@ -1273,6 +1293,9 @@ function refundLeaseExpired(r: RefundLedgerEntry, now = Date.now()): boolean {
   return !r.leaseUntil || Date.parse(r.leaseUntil) <= now;
 }
 const refundLedger = new DurableCollection<RefundLedgerEntry>('commerce:refund', (r) => r.refundLedgerId, undefined, (r) => r.tenantId);
+declareCollection('commerce:refund', { // ADR 1169 P2
+  owner: 'commerce', description: 'A partial-refund ledger row: order, refund key, amount, provider, Stripe refund id, claim state and the acting user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'a money record; deleted only when a refund claim moved no money' },
+});
 
 // DEF-5 (ADR 0239) — outstanding-reservation due-index. Holds ONE small row per LIVE
 // pending reservation (not per historical order), so the expiry sweep scans only orders
@@ -1281,6 +1304,9 @@ const refundLedger = new DurableCollection<RefundLedgerEntry>('commerce:refund',
 // cancel / expire) and pruned if the sweep finds a row whose order already moved on.
 interface ReservationDue { orderId: string; tenantId: string; orgId: string; dueAt: string }
 const reservationDue = new DurableCollection<ReservationDue>('commerce:reservation-due', (r) => r.orderId, undefined, (r) => r.tenantId);
+declareCollection('commerce:reservation-due', { // ADR 1169 P2
+  owner: 'commerce', description: 'The due-index row for one live pending stock reservation: order id, org and expiry time', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per live reservation, deleted when the order leaves pending or the sweep finds it stale' },
+});
 async function clearReservationDue(orderId: string): Promise<void> {
   await reservationDue.delete(orderId).catch(() => undefined); // best-effort — a missing row is fine
 }
@@ -1748,6 +1774,11 @@ export interface StockMovement {
   reason: StockMovementReason; orderId?: string; actor: string; at: string;
 }
 const stockMovements = new DurableCollection<StockMovement>('commerce:stock-movement', (m) => m.movementId, undefined, (m) => m.tenantId);
+declareCollection('commerce:stock-movement', { // ADR 1169 P2
+  owner: 'commerce', description: 'One inventory movement on a product: delta, resulting stock, reason, order and acting user', tenantKey: 'indexed', pii: ['actor'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the stock audit trail; no delete path' },
+});
+// Census wave G — `actor` is the member who adjusted stock, or whose order moved it; scrubStockMovementActor re-attributes it.
+declarePiiFields('commerce:stock-movement', ['actor'], { maskGloballyByFieldName: false });
 
 export async function listStockMovements(tenantId: string, orgId: string, productId?: string): Promise<StockMovement[]> {
   return (await stockMovements.listForTenantIndexed(tenantId))
@@ -2348,6 +2379,9 @@ export async function updateFulfillment(tenantId: string, orgId: string, orderId
 export interface CartLine { productId: string; quantity: number }
 export interface Cart { cartId: string; tenantId: string; orgId: string; userId: string; lines: CartLine[]; updatedAt: string }
 const carts = new DurableCollection<Cart>('commerce:cart', (c) => c.cartId, undefined, (c) => c.tenantId);
+declareCollection('commerce:cart', { // ADR 1169 P2
+  owner: 'commerce', description: 'The server-side shopping cart of one user in one org: product lines and update time', tenantKey: 'indexed', pii: ['userId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no TTL; cleared at checkout and deleted on subject erasure' },
+});
 const cartId = (tenantId: string, orgId: string, userId: string): string => `${tenantId}:${orgId}:${userId}`;
 
 export async function getCart(tenantId: string, orgId: string, userId: string): Promise<Cart> {
@@ -2538,8 +2572,33 @@ export interface SavedPaymentMethod {
   consentAt: string;
 }
 const savedPms = new DurableCollection<SavedPaymentMethod>('commerce:saved-pm', (r) => r.id, undefined, (r) => r.tenantId);
+declareCollection('commerce:saved-pm', { // ADR 1169 P2
+  owner: 'commerce', description: 'A saved Stripe payment method reference captured with consent from a paid order: contact, Stripe customer and payment method ids', tenantKey: 'indexed', pii: ['contactId', 'stripeCustomerId', 'paymentMethodId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no TTL; deleted when its CRM contact is deleted or on subject erasure' },
+  references: [{ field: 'contactId', target: 'crm:contact', onDelete: 'cascade' }],
+});
 
 const savedPmKey = (tenantId: string, orgId: string, orderId: string): string => `${tenantId}:${orgId}:order:${orderId}`;
+
+/**
+ * ADR 1170 P2 — the commerce data the commerce eraser reaches, for the access
+ * export: orders the person placed (as contact) or created (as user), their
+ * carts, and the payment methods saved for them. Read only. A saved payment
+ * method is shown without its provider ids (the person sees that a method was
+ * saved and when they consented, not the Stripe references).
+ */
+export async function exportCommerceSubject(tenantId: string, subjectKey: string): Promise<{ orders?: Order[]; carts?: Cart[]; savedPaymentMethods?: Array<Omit<SavedPaymentMethod, 'stripeCustomerId' | 'paymentMethodId'>> }> {
+  if (!tenantId || !subjectKey) return {};
+  const orderRows = (await orders.listForTenantIndexed(tenantId)).filter((o) => o.contactId === subjectKey || o.createdBy === subjectKey);
+  const cartRows = (await carts.listForTenantIndexed(tenantId)).filter((c) => c.userId === subjectKey);
+  const pmRows = (await savedPms.listForTenantIndexed(tenantId))
+    .filter((r) => r.contactId === subjectKey)
+    .map(({ stripeCustomerId: _c, paymentMethodId: _p, ...rest }) => rest);
+  return {
+    ...(orderRows.length ? { orders: orderRows } : {}),
+    ...(cartRows.length ? { carts: cartRows } : {}),
+    ...(pmRows.length ? { savedPaymentMethods: pmRows } : {}),
+  };
+}
 
 /** The saved method captured from THIS paid order (ADR 0875 D2), or null. */
 export async function getSavedPaymentMethodForOrder(tenantId: string, orgId: string, orderId: string): Promise<SavedPaymentMethod | null> {
@@ -2665,3 +2724,35 @@ export async function listChildOrders(tenantId: string, orgId: string, parentOrd
   return (await listOrders(tenantId, orgId)).filter((o) => o.parentOrderId === parentOrderId);
 }
 
+/** Data A+ assessment — redact an erased person's user id in `createdBy`; the row
+ *  stays (the org's commercial record). Called by the commerce subject eraser. */
+export async function scrubOrderCreator(tenantId: string, matches: (id: string) => boolean, marker: string): Promise<number> {
+  let n = 0;
+  for (const row of await orderRows.listForTenantIndexed(tenantId)) {
+    const v = row.createdBy;
+    if (typeof v === 'string' && v !== marker && matches(v)) { await orderRows.put({ ...row, createdBy: marker }); n += 1; }
+  }
+  return n;
+}
+
+/** Data A+ assessment — redact an erased person's user id in `createdBy`; the row
+ *  stays (the org's commercial record). Called by the commerce subject eraser. */
+export async function scrubRefundCreator(tenantId: string, matches: (id: string) => boolean, marker: string): Promise<number> {
+  let n = 0;
+  for (const row of await refundLedger.listForTenantIndexed(tenantId)) {
+    const v = row.createdBy;
+    if (typeof v === 'string' && v !== marker && matches(v)) { await refundLedger.put({ ...row, createdBy: marker }); n += 1; }
+  }
+  return n;
+}
+
+/** Data A+ assessment — redact an erased person's user id in `actor`; the row
+ *  stays (the org's commercial record). Called by the commerce subject eraser. */
+export async function scrubStockMovementActor(tenantId: string, matches: (id: string) => boolean, marker: string): Promise<number> {
+  let n = 0;
+  for (const row of await stockMovements.listForTenantIndexed(tenantId)) {
+    const v = row.actor;
+    if (typeof v === 'string' && v !== marker && matches(v)) { await stockMovements.put({ ...row, actor: marker }); n += 1; }
+  }
+  return n;
+}

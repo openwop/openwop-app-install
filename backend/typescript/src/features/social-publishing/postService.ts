@@ -12,6 +12,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { cleanString } from '../../host/boundedStrings.js';
 import { OpenwopError } from '../../types.js';
 import { SOCIAL_PLATFORMS, type SocialMedia, type SocialPlatform, type SocialPost, type SocialPostStatus } from './types.js';
@@ -22,6 +23,10 @@ const posts = new DurableCollection<SocialPost>(
   undefined,
   (p) => p.tenantId,
 );
+declareCollection('social:post', { // ADR 1169 P2
+  owner: 'social-publishing', description: 'A social post of an org: platform, account, connection, caption, link, media, content hash, AI disclosure, schedule, status, version-bound approval and deciding user, publish result and the creating user', tenantKey: 'indexed', pii: ['createdBy', 'approval.decidedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the record of what was published; only a draft or canceled post can be deleted' },
+  references: [{ field: 'campaignId', target: 'campaign-orchestration:campaign', onDelete: 'keep' }, { field: 'connectionId', target: 'connections:connection', onDelete: 'keep' }, { field: 'media.mediaAssetId', target: 'media:asset', onDelete: 'keep' }, { field: 'source.runId', target: 'run', onDelete: 'keep' }, { field: 'approval.approvalId', target: 'approval', onDelete: 'keep' }],
+});
 
 /** Caption limits from each platform's publishing docs. Over the limit is refused
  *  at save, so a draft never holds text the platform would reject. */
@@ -261,4 +266,10 @@ export async function eraseSocialPostSubjects(tenantId: string, forms: ReadonlyS
     if (!complete) throw new OpenwopError('conflict', 'The post kept changing during subject erasure. Retry erasure.', 409, { reason: 'subject_erasure_conflict' });
   }
   return n;
+}
+
+/** ADR 1170 P2 — the read twin of `eraseSocialPostSubjects`: the tenant's posts,
+ *  over the same index and tenant check. Read only. */
+export async function listPostsForSubjectExport(tenantId: string): Promise<SocialPost[]> {
+  return (await posts.listForTenantIndexed(tenantId)).filter((p) => p.tenantId === tenantId);
 }

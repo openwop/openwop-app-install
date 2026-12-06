@@ -25,9 +25,12 @@
 
 import { agentStorageId } from '../executor/agentIdAliases.js';
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { getAgentProfile } from './agentProfileService.js';
 import { TEXT_ONLY_CAPABILITY } from './agentCapabilityIds.js';
 import { createLogger } from '../observability/logger.js';
+import { ERASED, mentionsSubject } from './subjectErasureRedaction.js';
+import { rewriteRowsWithCas } from './subjectActorReattribution.js';
 
 const log = createLogger('host.agentToolAllowlist');
 
@@ -49,6 +52,9 @@ const overrides = new DurableCollection<AgentToolAllowlistOverride>(
   'agent-toolallowlist-override',
   (o) => o.overrideId,
 );
+declareCollection('agent-toolallowlist-override', { // ADR 1169 P2
+  owner: 'host', description: 'An operator override of one agent tool allowlist in a tenant: the full replacement tool set, a rationale and who set it', tenantKey: 'id-prefix', pii: ['updatedBy', 'note'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'agent configuration, kept until the operator clears it or the roster agent is deleted' }, references: [{ field: 'agentId', target: 'roster', onDelete: 'cascade' }],
+});
 
 // ADR 0763 — keyed by the agent's STORAGE spelling, so an override written
 // under a legacy id still applies after the rename (and vice versa).
@@ -183,6 +189,33 @@ export async function clearAgentToolAllowlistOverride(tenantId: string, agentId:
   if (!(await getAgentToolAllowlistOverride(tenantId, agentId))) return false;
   await overrides.delete(keyOf(tenantId, agentId));
   return true;
+}
+
+/**
+ * ADR 1169/1170 CAT-10 — DSAR erasure of one tenant's overrides. The override is
+ * agent configuration and is KEPT; `updatedBy` naming the subject becomes
+ * `[erased]`, and the free-text `note` is redacted when the subject wrote it (the
+ * row's `updatedBy` is theirs) or the note mentions them. Called by the host
+ * operator-attribution eraser (`host/operatorAttributionErasure.ts`).
+ */
+export async function eraseAgentToolAllowlistSubject(tenantId: string, forms: ReadonlySet<string>, mention: readonly string[]): Promise<number> {
+  // Compare-and-swap: an operator's edit between the read and the write is
+  // re-read, and the re-attribution is applied to the fresh row.
+  const rewrite = (o: AgentToolAllowlistOverride): AgentToolAllowlistOverride | null => {
+    const own = forms.has(o.updatedBy);
+    const noteHit = o.note !== undefined && o.note !== ERASED && (own || mentionsSubject(o.note, mention));
+    if (!own && !noteHit) return null;
+    return { ...o, ...(own ? { updatedBy: ERASED } : {}), ...(noteHit ? { note: ERASED } : {}) };
+  };
+  const rows = (await listAgentToolAllowlistOverrides(tenantId)).filter((o) => rewrite(o) !== null);
+  return rewriteRowsWithCas(overrides, (o) => o.overrideId, rows, rewrite, 'agent tool allowlist erasure');
+}
+
+/** ADR 1170 — the read twin of `eraseAgentToolAllowlistSubject`. Read only. */
+export async function listAgentToolAllowlistForSubjectExport(tenantId: string, forms: ReadonlySet<string>, mention: readonly string[]): Promise<unknown[]> {
+  return (await listAgentToolAllowlistOverrides(tenantId))
+    .filter((o) => forms.has(o.updatedBy) || (o.note !== undefined && mentionsSubject(o.note, mention)))
+    .map((o) => ({ agentId: o.agentId, toolAllowlist: o.toolAllowlist, ...(o.note !== undefined ? { note: o.note } : {}), updatedBy: forms.has(o.updatedBy) ? o.updatedBy : 'other-participant', updatedAt: o.updatedAt }));
 }
 
 /** Test-only: drop all overrides. */

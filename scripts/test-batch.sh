@@ -27,7 +27,7 @@ setup() {
   cd "$TMP/repo"
   mkdir -p scripts/lib backend/typescript frontend/react
   cp "$ROOT/scripts/merge-train.sh" "$ROOT/scripts/batch.sh" scripts/
-  cp "$ROOT/scripts/lib/train-lock.sh" scripts/lib/
+  cp "$ROOT/scripts/lib/train-lock.sh" "$ROOT/scripts/lib/risk-rules.mjs" scripts/lib/
   printf '#!/usr/bin/env bash\nexit 0\n' > scripts/release-freeze.sh   # no freeze
   echo '{}' > backend/typescript/package-lock.json
   echo '{}' > frontend/react/package-lock.json
@@ -114,10 +114,10 @@ FAKE
   cat > "$TMP/bin/npx" <<'FAKE'
 #!/usr/bin/env bash
 case "$*" in
-  "-y hyvemind@0.2.0 gate")
+  "-y hyvemind@0.5.0 gate")
     npm run ci || exit $?
     git rev-parse 'HEAD^{tree}' > "$FAKE_DIR/evidence-tree" ;;
-  "-y hyvemind@0.2.0 evidence")
+  "-y hyvemind@0.5.0 evidence")
     [ "$(cat "$FAKE_DIR/evidence-tree")" = "$(git rev-parse 'HEAD^{tree}')" ] ;;
   "-y npm@10.9.8 ci") shift 2; exec npm "$@" ;;
   *) echo "unexpected npx invocation: $*" >&2; exit 2 ;;

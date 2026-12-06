@@ -271,7 +271,7 @@ describe('ADR 0789 — a tenant write never reaches a shared (seeded) definition
     expect(workflowForkHookIds().filter((h) => !h.startsWith('test:')).sort()).toEqual([
       'connections:inbound', 'host-event:binding', 'kanban', 'messaging:routing-rule', 'profiles:profile',
       'projects', 'roster', 'schedchat:config', 'scheduler:job', 'trigger-bridge:subscription',
-      'workflow:budget', 'workflow:debug-pin', 'workflow:eval-set',
+      'workflow:budget', 'workflow:debug-pin', 'workflow:eval-online', 'workflow:eval-set',
     ].sort());
   });
 

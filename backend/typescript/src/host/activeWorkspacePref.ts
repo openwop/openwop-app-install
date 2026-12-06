@@ -25,6 +25,7 @@
  */
 
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { createLogger } from '../observability/logger.js';
 
 const log = createLogger('host.activeWorkspacePref');
@@ -41,6 +42,9 @@ const store = new DurableCollection<ActiveWorkspacePref>(
   'workspaces:active-pref',
   (p) => p.subject,
 );
+declareCollection('workspaces:active-pref', { // ADR 1169 P2
+  owner: 'host', description: 'The workspace a subject last switched into, keyed by the subject (not the tenant), honoured at session mint only while they are still a member', tenantKey: 'host-global', pii: ['subject'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the subject switches, leaves that workspace or deletes their account' },
+});
 
 /** Record the subject's active workspace. Best-effort: a failure here must
  *  never break the switch itself, which has already succeeded on the session. */
@@ -104,4 +108,32 @@ export async function clearActiveWorkspaceIfPointingAt(
     const pref = await store.get(subject);
     if (pref?.workspaceId === workspaceId) await store.delete(subject);
   } catch { /* best-effort — resolution fail-closes regardless */ }
+}
+
+/** ADR 1169/1170 CAT-10 — DSAR erasure: the row IS the subject's preference
+ *  (keyed by their subject id), so it is DELETED — but only when it points INTO
+ *  the erasing tenant. The row is host-global, and the consent erase door
+ *  accepts any subject key, so a delete keyed to the key alone would let one
+ *  workspace's admin delete another workspace's member's preference (CAT-10
+ *  review). A pref pointing elsewhere is that workspace's to erase. The delete
+ *  is compare-and-delete, so a switch made meanwhile survives. The next session
+ *  mints into the personal tenant, the fail-closed default anyway. */
+export async function eraseActiveWorkspacePrefSubject(tenantId: string, forms: ReadonlySet<string>): Promise<number> {
+  let touched = 0;
+  for (const f of forms) {
+    const p = await store.get(f);
+    if (p && p.workspaceId === tenantId && (await store.compareAndDelete(p))) touched += 1;
+  }
+  return touched;
+}
+
+/** ADR 1170 — the read twin of `eraseActiveWorkspacePrefSubject`: the subject's
+ *  pref when it points into this tenant. Read only. */
+export async function activeWorkspacePrefsForSubjectExport(tenantId: string, forms: ReadonlySet<string>): Promise<unknown[]> {
+  const out: unknown[] = [];
+  for (const f of forms) {
+    const p = await store.get(f);
+    if (p && p.workspaceId === tenantId) out.push({ subject: p.subject, workspaceId: p.workspaceId, updatedAt: p.updatedAt });
+  }
+  return out;
 }

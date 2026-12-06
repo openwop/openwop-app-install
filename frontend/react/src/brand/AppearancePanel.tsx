@@ -44,6 +44,7 @@ import { generateTheme, STOCK_ACCENT, type GeneratedTheme } from './theme/genera
 import { analyzeThemeContrast, type ContrastReport } from './theme/analyze.js';
 import { numStr, parseColorToRgb, rgbToHex } from './theme/oklch.js';
 import { BRAND_PRESETS, FONT_PAIRINGS } from './defaults.js';
+import { WorkspaceLogoSection } from './WorkspaceLogoSection.js';
 
 /** The pairing the app ships with; choosing it clears the override (never stored). */
 const DEFAULT_PAIRING_ID = 'editorial';
@@ -282,6 +283,7 @@ export function AppearancePanel(): JSX.Element {
           body={t('brandLoadFailedBody')}
           action={<Button variant="secondary" onClick={() => setReload((n) => n + 1)}>{t('brandRetry')}</Button>}
         />
+        <WorkspaceLogoSection />
       </div>
     );
   }
@@ -290,9 +292,13 @@ export function AppearancePanel(): JSX.Element {
     return (
       <div className="u-grid u-gap-3">
         <PageHeader eyebrow={t('eyebrow')} title={t('title')} lede={t('ledeShort')} />
-        <Notice variant="warning">
-          <Trans i18nKey="deniedNotice" ns="appearance" components={[<></>, <strong />, <></>, <code />]} />
-        </Notice>
+        {/* ADR 1193 D6 — since the entry opened to workspace admins, a non-super-admin
+            lands here by design: tell them who owns the app's look, not how to
+            become a super admin (that env var is the operator's, not theirs). */}
+        <Notice variant="info">{t('deniedWorkspaceNotice')}</Notice>
+        {/* ADR 1193 D6 — a workspace admin is not a super admin: the app identity is
+            read-only for them, and the workspace's own logo is theirs to set. */}
+        <WorkspaceLogoSection />
       </div>
     );
   }
@@ -341,6 +347,9 @@ export function AppearancePanel(): JSX.Element {
         }
       />
       {error ? <Notice variant="error">{error}</Notice> : null}
+
+      {/* ADR 1193 D6 — the workspace's own logo (signed-in chrome only), beside the app's. */}
+      <WorkspaceLogoSection />
 
       <section className="surface-card u-grid u-gap-3 u-p-4">
         <h2 className="u-fs-16 u-m-0"><SparklesIcon size={15} /> {t('quickStart')}</h2>

@@ -25,6 +25,7 @@
  * project's client threads (P3c, D7).
  */
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { registerKvAgeOut } from './kvAgeOut.js';
 import type { Storage } from '../storage/storage.js';
 import type { AiToolCallRequest, AiToolCallResult } from '../executor/types.js';
@@ -44,6 +45,8 @@ import { TOOL_WIDE_REFUSALS } from './agentDispatch.js';
 import { sanitizeFreeText } from '../byok/textRedaction.js';
 import { holdProposals } from './collabProposals.js';
 import { appendTurnExchange, turnContext } from './collaboratorTurnMemory.js';
+import { attachmentsForTurn, viewOf, type CollabAttachment } from './collabAttachments.js';
+import type { ClientToolScope } from './clientProjectTools.js';
 import { createLogger } from '../observability/logger.js';
 
 const log = createLogger('host.collaboratorTurn');
@@ -71,6 +74,9 @@ const notFound = (): OpenwopError => new OpenwopError('not_found', 'Not found.',
 
 interface CollabTurnDay { cKey: string; turns: number; tenantId: string; updatedAt: string }
 const turnDays = new DurableCollection<CollabTurnDay>('collab:turn:day', (d) => d.cKey);
+declareCollection('collab:turn:day', { // ADR 1169 P2
+  owner: 'host', description: 'The collaborator turn count of one grant or tenant on one day', tenantKey: 'field', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 2 },
+});
 // A counter's window is one day; two days loses nothing a live cap needs.
 registerKvAgeOut({ id: 'collab:turn:day', prefix: 'hostext:collab:turn:day:', ttlDays: 2, timestampField: 'updatedAt' });
 
@@ -123,6 +129,8 @@ export interface CollaboratorTurnInput {
   /** The signed-in collaborator's canonical user id (their own home tenant). */
   userId: string;
   message: unknown;
+  /** ADR 1197 P2 — ids of files this grant attached (`collabAttachments.ts`), at most 3. */
+  attachmentIds?: unknown;
   /** Test seam: one tool round. Default: the firm's credential by the outsider rule. */
   callAIWithTools?: (r: AiToolCallRequest) => Promise<AiToolCallResult>;
 }
@@ -141,7 +149,9 @@ export async function runCollaboratorTurn(rawInput: CollaboratorTurnInput): Prom
   const seam = process.env.VITEST ? testCallAIWithTools : undefined;
   const input: CollaboratorTurnInput = seam && !rawInput.callAIWithTools ? { ...rawInput, callAIWithTools: seam } : rawInput;
   const message = typeof input.message === 'string' ? input.message.trim() : '';
-  if (!message) throw new OpenwopError('validation_error', '`message` is required.', 400, { field: 'message' });
+  // A turn may be only files (a builder sends the schedule); otherwise it needs text.
+  const namesFiles = Array.isArray(input.attachmentIds) && input.attachmentIds.length > 0;
+  if (!message && !namesFiles) throw new OpenwopError('validation_error', '`message` is required.', 400, { field: 'message' });
   if (message.length > COLLAB_MESSAGE_MAX_CHARS) {
     throw new OpenwopError('validation_error', `\`message\` is longer than ${COLLAB_MESSAGE_MAX_CHARS} characters.`, 400, { field: 'message' });
   }
@@ -166,6 +176,12 @@ export async function runCollaboratorTurn(rawInput: CollaboratorTurnInput): Prom
     log.warn('collab_turn_agent_unavailable', { grantId: use.grant.grantId });
     throw notFound();
   }
+
+  // ADR 1197 P2 — only this grant's held files; any other id is a 404.
+  const attached = await attachmentsForTurn(use, input.attachmentIds);
+  const said = withAttachmentNames(message, attached);
+  // ADR 1197 D6 — a tool sees this turn: the words and the files, never the bytes.
+  const turnOf = (live: GrantUse): ClientToolScope => ({ ...scopeOf(live), turn: { text: message, attachments: attached.map(viewOf) } });
 
   // Caps last, so a turn refused for any other reason spends nothing.
   const day = new Date().toISOString().slice(0, 10);
@@ -210,7 +226,7 @@ export async function runCollaboratorTurn(rawInput: CollaboratorTurnInput): Prom
     messages: [
       // P3d — the host-kept history of THIS grant's conversation, fenced again.
       ...(await turnContext(use.grant.grantId)),
-      { role: 'user', content: fenceUntrustedBlock(message, 'an outside collaborator on this project') },
+      { role: 'user', content: fenceUntrustedBlock(said, 'an outside collaborator on this project') },
     ],
     callAIWithTools,
     maxRounds: MAX_ROUNDS,
@@ -243,7 +259,7 @@ export async function runCollaboratorTurn(rawInput: CollaboratorTurnInput): Prom
           }
           let held;
           try {
-            held = await holdProposals(live, tool, scopeOf(live), withoutScopeKeys(call.input ?? {}), runId);
+            held = await holdProposals(live, tool, turnOf(live), withoutScopeKeys(call.input ?? {}), runId);
           } catch (err) {
             // casavoga-c9 review — a call the tool refused (or that failed) held
             // nothing, so it does not spend the day's allowance.
@@ -252,7 +268,7 @@ export async function runCollaboratorTurn(rawInput: CollaboratorTurnInput): Prom
           }
           return { content: JSON.stringify({ status: 'pending_review', held: held.held, alreadySent: held.duplicates, message: 'These were sent to the firm for review and are NOT recorded yet. Tell the person the firm will review them.' }) };
         }
-        const result = await tool.run(scopeOf(live), withoutScopeKeys(call.input ?? {}));
+        const result = await tool.run(turnOf(live), withoutScopeKeys(call.input ?? {}));
         return { content: JSON.stringify(result ?? null) };
       } catch (err) {
         log.warn('collab_turn_tool_failed', { grantId: use.grant.grantId, tool: tool.id, error: err instanceof Error ? err.message : String(err) });
@@ -278,9 +294,17 @@ export async function runCollaboratorTurn(rawInput: CollaboratorTurnInput): Prom
   const reply = turn.failed ? '' : sanitizeFreeText(turn.finalText);
   // P3d — only an ANSWERED exchange is remembered; a failed turn leaves no trace.
   if (!turn.failed && reply) {
-    await appendTurnExchange({ grantId: use.grant.grantId, tenantId: use.tenantId, orgId: use.orgId, collaboratorId: use.collaborator.collaboratorId, collaboratorText: message, agentText: reply });
+    await appendTurnExchange({ grantId: use.grant.grantId, tenantId: use.tenantId, orgId: use.orgId, collaboratorId: use.collaborator.collaboratorId, collaboratorText: said, agentText: reply });
   }
   return { runId: turn.runId, reply, failed: turn.failed };
+}
+
+/** The collaborator's words with the files they attached named after them. The
+ *  names are the collaborator's text, so they ride inside the same fence. */
+function withAttachmentNames(message: string, attached: CollabAttachment[]): string {
+  if (attached.length === 0) return message;
+  const list = attached.map((a) => `${a.name} (${a.mime}, ${Math.max(1, Math.round(a.bytes / 1024))} KB)`).join('; ');
+  return `${message}${message ? '\n\n' : ''}Attached files: ${list}`;
 }
 
 /** Test seam: forget the day counters. */

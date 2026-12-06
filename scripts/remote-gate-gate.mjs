@@ -53,7 +53,7 @@ for (const ws of ['.', 'backend/typescript', 'frontend/react']) {
 // follows the checkout's Playwright version: install it (a no-op when present)
 // into the runner's persistent PLAYWRIGHT_BROWSERS_PATH, as ci.sh's setup says.
 if (exitCode === 0) exitCode = await step('npx', ['playwright', 'install', 'chromium'], join(repo, 'frontend/react'));
-if (exitCode === 0) exitCode = await step('npx', ['-y', 'hyvemind@0.2.0', 'gate'], repo);
+if (exitCode === 0) exitCode = await step('npx', ['-y', 'hyvemind@0.5.0', 'gate'], repo);
 
 // Evidence written by THIS run only: the newest record started after us.
 const evidenceDir = join(repo, '.hyve', 'evidence');

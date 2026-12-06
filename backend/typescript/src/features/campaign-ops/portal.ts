@@ -31,25 +31,29 @@
 import { createHash } from 'node:crypto';
 import { OpenwopError } from '../../types.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
+import { declarePiiFields } from '../../host/dataClassification.js';
 import { cleanString } from '../../host/boundedStrings.js';
 import { resolveToggle } from '../../host/featureToggles/service.js';
 import { takeShared } from '../../host/sharedRateLimit.js';
 import { getChangeSet, diffOf } from './changeSetService.js';
 import { getClient, markVerifiedApprovalLinks } from './clientService.js';
 import { getRequest } from './requestService.js';
-import { agencyStandInRefusal, auditOps, changeSetApprovalIdOf, clientApproverSubject } from './approval.js';
+import { agencyStandInRefusal, assertRowMatchesPolicy, auditOps, changeSetApprovalIdOf, clientApproverSubject } from './approval.js';
 import { getApproval } from '../../host/approvalService.js';
 import { castApprovalVote, type ApprovalDecisionDeps } from '../../host/approvalDecision.js';
 import {
   checkGrantLink, createLinkOnlyCollaborator, getCollaborator, grantAccess, grantLinkResourceId, listCollaborators,
   purgeCollaboratorsForOrg, revokeGrant, setCollaboratorStatus, type ExternalCollaborator,
 } from '../../host/externalCollaborators.js';
-import { listTenantMembers } from '../../host/accessControlService.js';
+import { listMembers, listTenantMembers, resolveEffectiveAccess } from '../../host/accessControlService.js';
+import { getNotificationEmitter } from '../../notifications/emitter.js';
+import { createLogger } from '../../observability/logger.js';
 import { sendTransactional } from '../../host/transactionalEmail.js';
 import { shareCodeMailReady } from '../sharing/shareCodeMail.js';
 import type { ShareViewer } from '../sharing/sharingService.js';
 import { APPROVAL_LINK_KIND, type ApprovalLinkMailData } from './approvalLinkMail.js';
-import type { ApprovalLinkRecord, ClientAccount, ClientApprover } from './types.js';
+import { clientVotes, type ApprovalLinkRecord, type ClientAccount, type ClientApprover } from './types.js';
 
 export const CLIENT_PORTAL_TOGGLE = 'campaign-ops-client-portal';
 const PARENT_TOGGLE = 'campaign-ops';
@@ -73,12 +77,21 @@ const legacyApprovers = new DurableCollection<ClientApprover>(
   undefined,
   (a) => a.tenantId,
 );
+declareCollection('campaign-ops:client-approver', { // ADR 1169 P2
+  owner: 'campaign-ops', description: 'A legacy client approver from before external collaborators: email, display name, status and the creating and revoking users', tenantKey: 'indexed', pii: ['email', 'displayName', 'createdBy', 'revokedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'read only to adopt it into an external collaborator, then deleted; the subject eraser runs that adoption first' },
+});
 const approvalLinks = new DurableCollection<ApprovalLinkRecord>(
   'campaign-ops:approval-link',
   (r) => `${r.tenantId}::${r.orgId}::${r.changeSetId}::${r.approverId}`,
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('campaign-ops:approval-link', { // ADR 1169 P2
+  owner: 'campaign-ops', description: 'The record of a change set approval link sent to one client approver: grant, sending member, send time, delivery outcome and verification flag', tenantKey: 'indexed', pii: ['sentBy', 'approverId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'replaced when re-sent, and deleted when the link is revoked or the client is archived' },
+});
+// Census wave E: `sentBy` is the member who sent the link (`eraseApproverCreators`
+// re-attributes it); `approverId` is the collaborator, whose erasure drops the row.
+declarePiiFields('campaign-ops:approval-link', ['sentBy', 'approverId'], { maskGloballyByFieldName: false });
 
 const nowIso = (): string => new Date().toISOString();
 // Byte-identical to the sharing lane's own 404, so no refusal tells a holder more than another.
@@ -180,6 +193,50 @@ export async function isWorkspaceMemberEmail(tenantId: string, email: string): P
   }
 }
 
+const portalLog = createLogger('features.campaign-ops.portal');
+const APPROVER_CHANGE_NOTICE_TYPE = 'campaign-ops.approvers-changed';
+
+/**
+ * ADR 0924 P2b (review C3.3; ADR 0942 D9 "changing who approves is a loosen") —
+ * on a `client_and_agency` client, a change to who the client approvers are is
+ * audited and told to the client org's admins, other than the person who made it.
+ * The approver record is something an agency member controls, so a second admin
+ * seeing the change is the defence that remains (the stated residual). The notice
+ * carries ids and the client's name only, never the approver's name or email.
+ * Best-effort: it never fails the change it reports.
+ */
+export async function noticeApproverChange(
+  tenantId: string, client: ClientAccount, change: 'added' | 'removed' | 'suspended' | 'reactivated', approverId: string, by: string,
+): Promise<number> {
+  if (client.approvalPolicy !== 'client_and_agency') return 0;
+  auditOps(tenantId, 'approvers.changed', { orgId: client.orgId, approverId, change, by, mode: client.approvalPolicy });
+  let sent = 0;
+  try {
+    const seen = new Set<string>();
+    for (const m of await listMembers(tenantId, client.orgId)) {
+      const who = m.subject;
+      if (!who || who === by || seen.has(who)) continue;
+      seen.add(who);
+      const access = await resolveEffectiveAccess(tenantId, { subject: who, orgId: client.orgId }).catch(() => null);
+      if (!access || !access.scopes.includes('host:members:manage')) continue;
+      await getNotificationEmitter().emit({
+        tenantId,
+        recipientUserId: who,
+        type: APPROVER_CHANGE_NOTICE_TYPE,
+        priority: 'high',
+        title: `Who approves for ${client.displayName} changed`,
+        message: `A client approver was ${change} for ${client.displayName}. Client changes need one approve from the agency and one from the client, so check this was expected.`,
+        actionUrl: '/campaign-ops',
+        metadata: { kind: APPROVER_CHANGE_NOTICE_TYPE, orgId: client.orgId, approverId, change },
+      });
+      sent += 1;
+    }
+  } catch (err) {
+    portalLog.warn('campaign_ops_approver_notice_failed', { orgId: client.orgId, error: err instanceof Error ? err.message : String(err) });
+  }
+  return sent;
+}
+
 export async function addApprover(input: { tenantId: string; orgId: string; email: unknown; displayName: unknown; createdBy: string }): Promise<ClientApprover> {
   const email = cleanString(input.email, 320, '').trim().toLowerCase();
   if (!EMAIL_RE.test(email)) throw new OpenwopError('validation_error', 'Enter the approver’s email address.', 400, { field: 'email' });
@@ -201,6 +258,8 @@ export async function addApprover(input: { tenantId: string; orgId: string; emai
     tenantId: input.tenantId, orgId: input.orgId, kind: 'client-stakeholder', email, displayName, createdBy: input.createdBy,
   }));
   auditOps(input.tenantId, 'approver.added', { orgId: input.orgId, approverId: row.approverId, by: input.createdBy });
+  const client = await getClient(input.tenantId, input.orgId);
+  if (client) await noticeApproverChange(input.tenantId, client, 'added', row.approverId, input.createdBy);
   return row;
 }
 
@@ -217,6 +276,22 @@ async function dropLink(r: ApprovalLinkRecord, by: string = LINK_ACTOR): Promise
   await approvalLinks.delete(`${r.tenantId}::${r.orgId}::${r.changeSetId}::${r.approverId}`);
 }
 
+/** Census wave E (ADR 0464 §9, user decision 2026-11-26) — an erased approver's links are
+ *  dead (the collaborator record is deleted), so they are dropped: the sharing link, the
+ *  grant and the row, whose key carries the approver's id. Called from
+ *  `eraseCollaboratorRows`, before the collaborator record is deleted. */
+export async function dropApprovalLinksOfCollaborator(c: ExternalCollaborator): Promise<number> {
+  let n = 0;
+  for (const r of await approvalLinks.listForTenantIndexed(c.tenantId)) {
+    if (r.tenantId !== c.tenantId || r.orgId !== c.orgId || r.approverId !== c.collaboratorId) continue;
+    await dropLink(r);
+    n += 1;
+  }
+  // Same audit row as `revokeApprover`, so a link that went dark is explained (review, 76).
+  if (n > 0) auditOps(c.tenantId, 'approver.links-dropped', { orgId: c.orgId, approverId: c.collaboratorId, by: 'erasure', links: n });
+  return n;
+}
+
 /**
  * Revoke an approver: every link they hold goes dark now (the per-use check
  * would also refuse it; deleting the links makes it immediate). The last active
@@ -229,7 +304,7 @@ async function dropLink(r: ApprovalLinkRecord, by: string = LINK_ACTOR): Promise
  * route and the ADR 0958 collaborators panel, which reaches the same record.
  */
 async function assertNotLastApprover(tenantId: string, client: ClientAccount, cur: ExternalCollaborator): Promise<void> {
-  if (cur.status === 'active' && client.approvalPolicy === 'client' && (await countActiveApprovers(tenantId, client.orgId)) <= 1) {
+  if (cur.status === 'active' && clientVotes(client.approvalPolicy) && (await countActiveApprovers(tenantId, client.orgId)) <= 1) {
     throw new OpenwopError('conflict', 'This is the client’s only approver. Switch the client to agency approval before removing them.', 409, { reason: 'last_client_approver' });
   }
 }
@@ -251,6 +326,7 @@ export async function revokeApprover(tenantId: string, client: ClientAccount, ap
   const next = approverView(await setCollaboratorStatus(tenantId, client.orgId, approverId, 'revoked', by));
   for (const r of await linkRecordsFor(tenantId, client.orgId, (x) => x.approverId === approverId)) await dropLink(r, by);
   auditOps(tenantId, 'approver.revoked', { orgId: client.orgId, approverId, by });
+  await noticeApproverChange(tenantId, client, 'removed', approverId, by);
   return next;
 }
 
@@ -313,6 +389,16 @@ export async function eraseApproverCreators(tenantId: string, forms: ReadonlySet
   return n;
 }
 
+/** ADR 1170 P2 — read half of `eraseApproverCreators`: the approval links this
+ *  member sent (the approver, someone else, masked as `other-participant`).
+ *  Never the link URL or its grant. Read only (no legacy adoption:
+ *  that moves approver rows, not link records). */
+export async function approvalLinksSentBy(tenantId: string, forms: ReadonlySet<string>): Promise<Array<{ orgId: string; changeSetId: string; approverId: string; sentAt: string }>> {
+  return (await approvalLinks.listForTenantIndexed(tenantId))
+    .filter((r) => r.tenantId === tenantId && forms.has(r.sentBy))
+    .map((r) => ({ orgId: r.orgId, changeSetId: r.changeSetId, approverId: forms.has(r.approverId) ? r.approverId : 'other-participant', sentAt: r.sentAt }));
+}
+
 // ── Sending links (agency side) ──
 
 export interface SentLink {
@@ -346,9 +432,10 @@ export async function sendApprovalLinks(input: { tenantId: string; client: Clien
     throw new OpenwopError('validation_error', 'The client approval portal is turned off for this workspace.', 409, { reason: 'portal_off' });
   }
   if (client.status !== 'active') throw new OpenwopError('validation_error', 'This client is not active.', 409, { reason: 'client_inactive' });
-  if (client.approvalPolicy !== 'client') {
+  if (!clientVotes(client.approvalPolicy)) {
     throw new OpenwopError('validation_error', 'This client’s changes are approved by the agency, so there is no client link to send.', 409, { reason: 'policy_not_client' });
   }
+  const twoParty = client.approvalPolicy === 'client_and_agency';
   const cs = await getChangeSet(tenantId, orgId, changeSetId);
   if (!cs) throw new OpenwopError('not_found', 'Change set not found.', 404, { changeSetId });
   if (cs.status !== 'in_review') {
@@ -360,7 +447,14 @@ export async function sendApprovalLinks(input: { tenantId: string; client: Clien
   if (!approval || approval.tenantId !== tenantId || approval.status !== 'pending') {
     throw new OpenwopError('validation_error', 'Send this change for review first.', 409, { reason: 'not_in_review', status: cs.status });
   }
-  const refusal = await agencyStandInRefusal(tenantId, orgId, sentBy, approval);
+  // ADR 0924 P2b — the row was opened under the client's current policy.
+  await assertRowMatchesPolicy(approval, client);
+  // Under `client` the sender stands in for the agency (the change is written
+  // under them). Under `client_and_agency` the agency votes for itself, so the
+  // sender is any agency approver, the person who proposed the change included.
+  const refusal = twoParty
+    ? ((await resolveEffectiveAccess(tenantId, { subject: sentBy, orgId })).scopes.includes('approvals:respond') ? null : 'not_an_approver' as const)
+    : await agencyStandInRefusal(tenantId, orgId, sentBy, approval);
   if (refusal === 'separation-of-duties') {
     throw new OpenwopError('forbidden', 'You asked for this change, so someone else has to send it to the client.', 403, { reason: 'separation-of-duties' });
   }
@@ -375,7 +469,9 @@ export async function sendApprovalLinks(input: { tenantId: string; client: Clien
   // the sending side keeping its email lane. Once a client has had verified links,
   // a missing code lane is a refusal here, before anything is minted, never a quiet
   // fallback to an unbound link.
-  if (!verified && client.verifiedLinksSince) {
+  // ADR 0924 P2b (review C3.1) — a two-party client never gets an unbound link:
+  // without verification the sender could open the link and cast both votes.
+  if (!verified && (twoParty || client.verifiedLinksSince)) {
     throw new OpenwopError('validation_error', 'This client’s approval links need a one-time code, and this workspace can’t send email right now. Fix the email connection, then send again.', 409, { reason: 'verification_unavailable' });
   }
   if (verified) await markVerifiedApprovalLinks(tenantId, orgId);
@@ -444,7 +540,7 @@ async function liveContext(tenantId: string, orgId: string, resourceId: string, 
   const ids = { changeSetId: resourceId.slice(0, i) };
   if (!(await portalEnabled(tenantId))) return null;
   const client = await getClient(tenantId, orgId);
-  if (!client || client.status !== 'active' || client.approvalPolicy !== 'client') return null;
+  if (!client || client.status !== 'active' || !clientVotes(client.approvalPolicy)) return null;
   // ADR 0958 D3 — the grant behind the link, through the one per-use check
   // (grant live and unexpired, collaborator active and link-only, owner feature
   // on, client open, change set exists). Its refusal is the uniform 404.
@@ -542,6 +638,12 @@ export async function decideFromPortal(input: { token: string; ip: string; body:
   if (await isWorkspaceMemberEmail(tenantId, ctx.approver.email)) throw notFound();
   const cs = await getChangeSet(tenantId, orgId, ctx.changeSetId);
   if (!cs || typeof body.expectedChangeSetHash !== 'string' || body.expectedChangeSetHash !== cs.hash) throw notFound();
+  // ADR 0924 Q2 (user decision 2026-11-19) — the client's reject is "Request
+  // changes", and it says what to change. Checked once the link is known to be
+  // live, so a dead link answers the same 404 whatever the body says.
+  if (action === 'reject' && !comment) {
+    throw new OpenwopError('validation_error', 'Say what you would like changed.', 400, { field: 'comment', reason: 'comment_required' });
+  }
 
   // ADR 0924 P2a (review C1) — the client's vote enters the SAME host vote
   // entry as a member's, on the `client` lane: the kind's per-vote checks, the
@@ -561,7 +663,7 @@ export async function decideFromPortal(input: { token: string; ip: string; body:
     if (err instanceof OpenwopError) {
       const details = err.details as { reason?: string; status?: string } | undefined;
       const reason = details?.reason;
-      if (err.code === 'conflict' && (reason === 'request_changed' || reason === 'asset_changed' || reason === 'sender_unavailable')) throw stalePackage();
+      if (err.code === 'conflict' && (reason === 'request_changed' || reason === 'asset_changed' || reason === 'sender_unavailable' || reason === 'policy_changed' || reason === 'writer_unavailable')) throw stalePackage();
       // Decided by someone else in the meantime, a hash that moved, a vote this
       // row does not take: the same 404 as every other refusal a holder can probe.
       if (err.code === 'not_found' || err.code === 'forbidden' || err.code === 'forbidden_scope') throw notFound();

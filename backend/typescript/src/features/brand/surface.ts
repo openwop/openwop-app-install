@@ -21,6 +21,7 @@ import { assertRunScopeOrg, runOrgScopeFilter, runOrgScopeSubject } from '../../
 import { OpenwopError } from '../../types.js';
 import { getBrand, listBrands, resolveEffectiveBrandRules } from './brandService.js';
 import { getAppBrand } from '../../host/systemBrand.js';
+import { getWorkspaceIdentity } from './workspaceIdentity.js';
 import { scoreComplianceDeterministic, resolveVoice } from './scoring.js';
 import { BRAND_CHANNELS, type Brand, type BrandChannel } from './types.js';
 
@@ -90,6 +91,12 @@ export function buildBrandSurface(scope: BundleScope): FeatureSurface {
      *  reserved `brand:host-app`. Host-global (the same data `/public-brand` exposes
      *  publicly), so a workflow or the Brand Steward can read the live app identity. */
     getAppIdentity: async () => ({ identity: (await getAppBrand()).identity ?? {} }),
+
+    /** ADR 1193 D5 — the run's WORKSPACE identity (the brand its admin chose): the
+     *  name and logo only, or null (no choice, or the brand is gone) — the caller then
+     *  falls back to `getAppIdentity`. Tenant-wide by design: every member of the
+     *  workspace reads it, so no org floor applies. */
+    getWorkspaceIdentity: async () => ({ identity: await getWorkspaceIdentity(tenantId) }),
 
     /** Render a brand's voice into a prompt-injectable block (effective —
      *  parent-cascaded bans included in the NEVER-use list). */

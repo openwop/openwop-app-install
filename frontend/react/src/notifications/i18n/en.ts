@@ -324,6 +324,7 @@ export const messages = {
   emailReviewAudience: 'To {{audience}}',
   emailReviewEstimate_one: 'About {{n}} recipient (estimate)',
   emailReviewEstimate_other: 'About {{n}} recipients (estimate)',
+  emailReviewSendsOnApproval: "Approving this sends the campaign now, from your email connection. It was submitted by a campaign launch.",
   emailReviewMissing: "This review is out of date and can't be approved. Ask the submitter to submit it again.",
   approvalEmailStale: 'This campaign changed after it was submitted. Ask the submitter to submit it for review again.',
   approvalEmailClosed: 'This review was closed automatically: the campaign is no longer under this review.',

@@ -37,9 +37,11 @@
  * @see docs/adr/0192-channels-ux-identity-parity.md
  */
 
+import { declareCollection } from './dataCatalog.js';
 import { DurableCollection } from './hostExtPersistence.js';
 import type { SubjectRef } from './conversationStore.js';
 import { registerSubjectEraser } from './subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 import { subjectKeyForms } from './subjectErasureRedaction.js';
 
 export interface ReadMarker {
@@ -73,6 +75,11 @@ const markers = new DurableCollection<ReadMarker>(
   'chat:read-state',
   (m) => `${m.tenantId}:${m.conversationId}:${m.subjectRef}`,
 );
+declareCollection('chat:read-state', { // ADR 1169 P2
+  owner: 'host', description: 'How far one person has read a conversation, and their unread mention count', tenantKey: 'id-prefix', pii: ['subjectRef'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept with the conversation; removed when it is deleted or the reader is erased' },
+  references: [{ field: 'conversationId', target: 'chat:conversation', onDelete: 'cascade' }],
+});
+
 
 /** Mention counters cap here (the rail renders "99+"); keeps a hot channel from
  *  growing an unbounded int and bounds CAS-retry churn on pathological floods. */
@@ -179,6 +186,15 @@ export async function eraseSubjectReadState(tenantId: string, subjectKey: string
  *  reference). Called from the host-erasers boot step (host/hostSubjectErasers.ts). */
 export function registerReadStateErasure(): void {
   registerSubjectEraser(eraseSubjectReadState);
+  registerSubjectExporter(exportSubjectReadState, { mirrors: ['eraseSubjectReadState'] });
+}
+
+/** ADR 1170 — the subject's read markers: exactly the rows the eraser deletes. */
+export async function exportSubjectReadState(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const rows = (await markers.listByPrefix(`${tenantId}:`)).filter((m) => forms.has(m.subjectRef));
+  return rows.length ? { readMarkers: rows } : {};
 }
 
 /** ADR 0288 P2 — drop every read marker for a DELETED conversation (direct call

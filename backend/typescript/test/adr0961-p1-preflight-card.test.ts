@@ -136,7 +136,8 @@ beforeAll(async () => {
   const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
   storage = app.locals.storage;
   await new Promise<void>((res) => { server = app.listen(0, '127.0.0.1', () => { BASE = `http://127.0.0.1:${(server.address() as AddressInfo).port}`; res(); }); });
-  for (const id of ['campaign-orchestration', 'campaign-autopilot']) await setToggle(id, true);
+  // ISS-060: the email channel's fixture needs Email on (default off), or the checklist blocks it.
+  for (const id of ['campaign-orchestration', 'campaign-autopilot', 'email']) await setToggle(id, true);
   // A signed-in (`ws:`) tenant stores connection secrets only under KMS.
   configureKmsClient(createLocalAesKmsClient(randomBytes(32), 'test/local-aes'));
   const ws = await createWorkspace({ name: 'Northwind Agency', ownerSubject: 'oidc:ap1-owner' });

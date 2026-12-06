@@ -16,6 +16,7 @@
  * Erasure: the row names a person and holds no audit value, so it is deleted.
  */
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 
 export interface BrowserPresence {
   tenantId: string;
@@ -34,6 +35,9 @@ const presence = new DurableCollection<BrowserPresence>(
   undefined,
   (p) => p.tenantId,
 );
+declareCollection('computer-use:browser-presence', { // ADR 1169 P2
+  owner: 'computer-use', description: 'Which paired browser device and executor one person in a tenant has attached, and when', tenantKey: 'indexed', pii: ['subject'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per person, overwritten by each attach and deleted on detach or subject erasure' }, references: [{ field: 'deviceId', target: 'claude-code:device', onDelete: 'keep' }],
+});
 
 export async function recordBrowserAttach(row: BrowserPresence): Promise<void> {
   await presence.put(row);
@@ -58,4 +62,10 @@ export async function eraseBrowserPresence(tenantId: string, forms: ReadonlySet<
     n += 1;
   }
   return n;
+}
+
+/** ADR 1170 P2 — the access-export read of `eraseBrowserPresence`: the rows whose
+ *  person is one of `forms`, in this tenant. Read only. */
+export async function listBrowserPresenceForExport(tenantId: string, forms: ReadonlySet<string>): Promise<BrowserPresence[]> {
+  return (await presence.listForTenantIndexed(tenantId)).filter((p) => p.tenantId === tenantId && forms.has(p.subject));
 }

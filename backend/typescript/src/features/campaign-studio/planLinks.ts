@@ -24,6 +24,7 @@ import { OpenwopError } from '../../types.js';
 import { getCanvasForTenant } from '../../host/canvasSurface.js';
 import { assertCampaignRef } from '../../host/campaignRefs.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { onCanvasDeleted } from '../../host/canvasLifecycle.js';
 import { onCampaignDeleted } from '../../host/campaignLifecycle.js';
 
@@ -32,6 +33,12 @@ interface StoredPlanLink extends PlanLink { writeId?: string; clearedAt?: string
 interface PlanByCampaign { tenantId: string; campaignId: string; canvasId: string }
 
 const links = new DurableCollection<StoredPlanLink>('campaign-studio:plan-link', (l) => `${l.tenantId}::${l.canvasId}`, undefined, (l) => l.tenantId);
+declareCollection('campaign-studio:plan-by-campaign', { // ADR 1169 P2
+  owner: 'campaign-studio', description: 'The reverse index from a campaign to a plan canvas that was linked to it', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'never deleted; kept as a candidate that readers re-check against the forward link' },
+});
+declareCollection('campaign-studio:plan-link', { // ADR 1169 P2
+  owner: 'campaign-studio', description: 'The link from a Campaign Studio plan canvas to its campaign, with org, link time and a cleared marker', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'never deleted; a canvas or campaign delete marks the link cleared' }, references: [{ field: 'campaignId', target: 'campaign-orchestration:campaign', onDelete: 'unlink' }],
+});
 const byCampaign = new DurableCollection<PlanByCampaign>('campaign-studio:plan-by-campaign', (r) => `${r.tenantId}::${r.campaignId}::${r.canvasId}`, undefined, (r) => r.tenantId);
 
 async function rawPlanLink(tenantId: string, canvasId: string): Promise<StoredPlanLink | null> {

@@ -10,7 +10,7 @@
  */
 import type { BackendFeature } from '../types.js';
 import { registerChainBackedWorkflow } from '../../host/chainBackedWorkflows.js';
-import { AUTOPILOT_CHAIN_ID, AUTOPILOT_TOGGLE } from './ids.js';
+import { AUTOPILOT_CHAIN_ID, AUTOPILOT_TOGGLE, LAUNCH_CHAIN_ID } from './ids.js';
 import { setStageRunDeps } from './stageRun.js';
 import { registerCampaignAutopilotRoutes } from './routes.js';
 import { buildCampaignAutopilotSurface } from './surface.js';
@@ -27,6 +27,8 @@ export const campaignAutopilotFeature: BackendFeature = {
   recommends: ['campaign-brief'],
   registerRoutes: (deps) => {
     registerChainBackedWorkflow(AUTOPILOT_CHAIN_ID, { featureId: AUTOPILOT_TOGGLE });
+    // ADR 1154 D8 — the launch run (check → turn on ads → mark active).
+    registerChainBackedWorkflow(LAUNCH_CHAIN_ID, { featureId: AUTOPILOT_TOGGLE });
     setStageRunDeps({ storage: deps.storage, hostSuite: deps.hostSuite });
     registerCampaignAutopilotRoutes(deps);
   },

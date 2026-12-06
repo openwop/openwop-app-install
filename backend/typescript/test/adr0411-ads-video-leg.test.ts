@@ -150,7 +150,7 @@ describe('ADR 0411 §P3c — ads video-dispatch leg', () => {
   });
 
   it('misfire guard: a LIVE image leg fed an actually-video/* asset fails closed media_asset_wrong_kind — no adimages POST', async () => {
-    const { token } = await storeMediaAsset('tads', { contentBase64: MP4_B64, contentType: 'video/mp4' });
+    const { token } = await storeMediaAsset('tads', { owner: { orgId: 'tads' }, contentBase64: MP4_B64, contentType: 'video/mp4' });
     // mediaKind unset (defaults to image) but the asset is real video — the guard
     // must catch it before uploading video bytes to the image endpoint.
     const out = await adapter().publishAd(args('meta', 'brief-VID-MISFIRE', { mediaAssetId: token }));

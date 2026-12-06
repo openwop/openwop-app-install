@@ -13,6 +13,9 @@
  *  - submit is a real `<form>` submit, so Enter works; the button is disabled
  *    until `canSubmit` and while busy;
  *  - a failure keeps the dialog open with the message in it, announced;
+ *  - a page that shows a refusal on the field it belongs to resolves `false`:
+ *    the dialog stays open with no second, dialog-level copy of that message
+ *    (the field's own error is already announced);
  *  - success closes it; the page announces the result and refreshes its list,
  *    since the dialog's own region is gone by then;
  *  - while the page cannot offer the form at all (`ready` false: a failed or empty
@@ -47,8 +50,9 @@ export function CreateDialog({
   /** False while a read the form depends on failed or came back empty: the body
    *  explains it and the footer offers only Close. Default true. */
   ready?: boolean;
-  /** Create the thing. Resolve to close the dialog; throw to keep it open with the error. */
-  onSubmit: () => Promise<void>;
+  /** Create the thing. Resolve to close the dialog; throw to keep it open with the
+   *  error; resolve `false` to keep it open because the page put the error on a field. */
+  onSubmit: () => Promise<void | false>;
   onClose: () => void;
   /** Shown when the thrown value carries no message. */
   errorFallback: string;
@@ -64,7 +68,7 @@ export function CreateDialog({
     setBusy(true);
     setError(null);
     try {
-      await onSubmit();
+      if ((await onSubmit()) === false) { setBusy(false); return; }
       onClose();
     } catch (err) {
       setError(err instanceof Error && err.message ? err.message : errorFallback);

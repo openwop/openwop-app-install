@@ -85,7 +85,7 @@ describe('v2 discovery advertises agents.fanOut (RFC 0243)', () => {
     expect(agents['fanOut']).toEqual({ joinModes: ['wait-all'], onChildFailureModes: ['collect', 'absorb'], maxFanOut: 16, perItemInput: true });
 
     const ajv = new Ajv2020({ strict: false, allErrors: true });
-    const caps = corpusSchema('v2/capabilities.schema.json') as { $id?: string };
+    const caps = corpusSchema('capabilities.schema.json') as { $id?: string };
     const dir = dirname(createRequire(`${process.cwd()}/`).resolve('@openwop/spec-artifacts/schemas/v2/capabilities.schema.json'));
     let added = 0;
     for (const f of readdirSync(dir).filter((n) => n.endsWith('.json'))) {

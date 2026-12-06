@@ -34,6 +34,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { OpenwopError } from '../../../types.js';
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { cleanString } from '../../../host/boundedStrings.js';
 import { declarePiiFields } from '../../../host/dataClassification.js';
 import { appendAudit, AUDIT_KIND_GOVERNANCE_DECISION } from '../../../host/auditChainService.js';
@@ -114,9 +115,15 @@ declarePiiFields('campaignOps.intake', ['rights.credit', 'note', 'files.name']);
 
 const keyOf = (tenantId: string, orgId: string, id: string): string => `${tenantId}::${orgId}::${id}`;
 const intakes = new DurableCollection<AssetIntake>('campaign-ops:intake', (r) => r.key, undefined, (r) => r.tenantId);
+declareCollection('campaign-ops:intake', { // ADR 1169 P2
+  owner: 'campaign-ops', description: 'An asset intake from an external collaborator: campaign, grant, collaborator, files, rights with credit, note, status and the reviewing user', tenantKey: 'indexed', pii: ['collaboratorId', 'note', 'rights.credit', 'files.name', 'reviewedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the row stays as the record; the external collaborator eraser redacts or deletes it' },
+});
 /** The held bytes of a PENDING (or rejected, until purged) file. No route serves
  *  this store except the agency review download. */
 const heldBytes = new DurableCollection<HeldBytes>('campaign-ops:intake-bytes', (r) => r.key, undefined, (r) => r.tenantId);
+declareCollection('campaign-ops:intake-bytes', { // ADR 1169 P2
+  owner: 'campaign-ops', description: 'The held bytes of one file of a pending or rejected intake, base64 encoded', tenantKey: 'indexed', pii: ['contentBase64'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'held until review: accept and withdraw delete the bytes, and a reject purges them 30 days later unless the tenant is on legal hold' }, references: [{ field: 'intakeId', target: 'campaign-ops:intake', onDelete: 'cascade' }],
+});
 // CHAN-F19 follow-up C (ADR 0464 §9) — a file a collaborator supplied; deleted by the collaborator erase hook.
 declarePiiFields('campaign-ops:intake-bytes', ['contentBase64'], { maskGloballyByFieldName: false });
 
@@ -463,7 +470,7 @@ export async function acceptIntake(tenantId: string, orgId: string, intakeId: st
     for (const { file, contentBase64 } of held) {
       const existing = existingByHash.get(file.contentHash);
       const asset = existing ?? await withOrgCapacity(tenantId, orgId, file.bytes, async () => {
-        const stored = await mediaStorage.put(tenantId, { contentBase64, contentType: file.contentType });
+        const stored = await mediaStorage.put(tenantId, { contentBase64, contentType: file.contentType, owner: { orgId } }); // ADR 1211 D4 — the library row's org
         return createAsset({
           tenantId, orgId, name: file.name, contentType: file.contentType,
           sizeBytes: stored.sizeBytes, storageRef: stored.storageRef, serveToken: stored.serveToken,

@@ -7,6 +7,7 @@
  */
 import { createHash } from 'node:crypto';
 import { DurableCollection } from '../hostExtPersistence.js';
+import { declareCollection } from '../dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import type { FidelityVerdict } from './types.js';
 
@@ -16,6 +17,9 @@ const verdicts = new DurableCollection<FidelityVerdict>(
   undefined,
   (v) => v.tenantId,
 );
+declareCollection('creative:fidelity-verdict', { // ADR 1169 P2
+  owner: 'host', description: 'One fidelity verdict on a generated creative asset: content hashes, mode, the checks and their scores, an optional model-judge answer set, outcome and ruleset version', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'never deleted; content-addressed, so a repeat check converges on one row' }, references: [{ field: 'assetId', target: 'media:asset', onDelete: 'keep' }],
+});
 
 /** The id hashes the RESULT as well as the inputs: a re-check whose outcome
  *  depends on state outside the asset (the product's current photos, the

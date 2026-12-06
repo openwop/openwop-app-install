@@ -7,6 +7,12 @@
  *
  * @see docs/adr/0177-e-commerce.md
  */
+import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
+import { scrubOrderCreator, scrubRefundCreator, scrubStockMovementActor } from './commerceService.js';
+import { scrubQuoteCreator, scrubQuoteRevisionActor } from './quotes.js';
+import { scrubProductSubCreator } from './subscriptions.js';
+import { scrubPriceListCreator } from './pricing.js';
+
 import { registerProductSourceVerifier } from '../media/mediaService.js';
 import { isProductSource } from './productMedia.js';
 import type { BackendFeature } from '../types.js';
@@ -24,11 +30,16 @@ import { backfillAffiliateLedger } from './affiliate.js';
 import { registerSubscriptionRecurrence, registerProductDeletionCleanup } from './subscriptions.js';
 import { onCrmRecordDeleted } from '../../host/crmRecordLifecycle.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { registerSubjectExporter } from '../../host/subjectExport.js';
+import { exportCommerceSubject } from './commerceService.js';
 import { deleteSavedPaymentMethodsForContact, anonymizeOrderShippingForContacts, deleteCartsForUser, catalogIndexGauge } from './commerceService.js';
 import { registerIntegrityGauge } from '../../host/integrityGauges.js';
 import { registerCommerceAssetGrantProvider } from './assetGrantProvider.js';
 import { registerFeatureDataPagedExporter } from '../../host/featureDataExport.js';
 import { exportCommerceDataPage } from './dataExport.js';
+
+/** The marker an erased person's acting-user id becomes (same as CRM's ERASED_VALUE). */
+const ERASED_ACTOR = 'erased:subject';
 
 export const commerceFeature: BackendFeature = {
   id: 'commerce',
@@ -76,11 +87,21 @@ export const commerceFeature: BackendFeature = {
     // resolves at feature-DIRECTORY level, and this very function is the eraser it
     // was crediting). The subjectKey is a USER id on this lane — see
     // `deleteCartsForUser` for why a contactId-shaped key correctly matches nothing.
+    // ADR 1170 P2 — the access-export mirror of the eraser below.
+    registerSubjectExporter(exportCommerceSubject, { mirrors: ['eraseCommerce'] });
     registerSubjectEraser(async function eraseCommerce(tenantId, subjectKey) {
       const contactIds = new Set<string>([subjectKey]);
       await anonymizeOrderShippingForContacts(tenantId, contactIds);
       await deleteSavedPaymentMethodsForContact(tenantId, subjectKey);
       await deleteCartsForUser(tenantId, subjectKey);
+      // Data A+ assessment — the person's user id as the acting user on orders,
+      // refunds, stock movements, quotes, quote revisions, subscriptions and price
+      // lists. Rows stay (commercial and accounting records); the id is redacted.
+      const { forms } = subjectKeyForms(subjectKey);
+      const isThem = (id: string): boolean => forms.has(id);
+      for (const scrub of [scrubOrderCreator, scrubRefundCreator, scrubStockMovementActor, scrubQuoteCreator, scrubQuoteRevisionActor, scrubProductSubCreator, scrubPriceListCreator]) {
+        await scrub(tenantId, isThem, ERASED_ACTOR);
+      }
     });
     // ADR 0905 D6 — the transactional transport (the brokered spine) is registered by
     // the `email` feature now, which owns it; commerce only sends through the host seam,

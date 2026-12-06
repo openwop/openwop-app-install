@@ -17,6 +17,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { OpenwopError } from '../../../types.js';
 import { cleanString, cleanOpaqueToken } from '../../../host/boundedStrings.js';
 import { validateCommissionPlan } from './rowGuards.js';
@@ -81,6 +82,10 @@ const CURRENCY_RE = /^[A-Z]{3}$/;
 const ASSIGNMENT_KINDS: readonly AssignmentKind[] = ['territory', 'role', 'rep'];
 
 const plans = new DurableCollection<CommissionPlan>('commissions:commission-plan', (p) => p.planId, validateCommissionPlan, (p) => p.tenantId);
+declareCollection('commissions:commission-plan', { // ADR 1169 P2
+  owner: 'sales-commissions', description: 'A commission plan of one org: name, currency, who it pays (territory, role or one rep), rate rules with accelerators and caps, effective window, and the creating and last editing users', tenantKey: 'indexed', pii: ['assignment.ref', 'createdBy', 'updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a manager deletes it, which is refused while it has approved or paid statements; erasure clears a rep assignment and anonymizes the authors' },
+  references: [{ field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }, { field: 'assignment.ref', target: 'crm:territory', onDelete: 'keep' }],
+});
 
 const nowIso = (): string => new Date().toISOString();
 const scoped = <T extends { tenantId: string; orgId: string }>(rows: T[], tenantId: string, orgId: string): T[] =>
@@ -278,3 +283,8 @@ export async function erasePlanSubject(tenantId: string, subjectKey: string): Pr
   }
 }
 
+/** ADR 1170 P2 — the read twin of `erasePlanSubject`: the tenant's plans, over the
+ *  same index and tenant check. Read only. */
+export async function listPlansForSubjectExport(tenantId: string): Promise<CommissionPlan[]> {
+  return (await plans.listForTenantIndexed(tenantId)).filter((p) => p.tenantId === tenantId);
+}

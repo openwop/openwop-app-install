@@ -10,12 +10,16 @@ import { createHash, randomUUID } from 'node:crypto';
 import { registerRetentionPurger, purgeRowsByAge } from '../../host/retentionPurger.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { insertOwnedOrConflict } from '../../host/ownedInsert.js';
 import { OpenwopError } from '../../types.js';
 import { assertCampaignRef } from '../../host/campaignRefs.js';
 import { smsBodyProblem } from '../../host/smsText.js';
 import { listContacts, type Contact, type ContactStage } from '../crm/contactsService.js';
-import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
+import { subjectKeyForms, ERASED_USER_REF } from '../../host/subjectErasureRedaction.js';
+import { tombstoneSubjectFields } from '../../host/subjectFieldTombstone.js';
 import { onCrmRecordMerged, onCrmRecordUnmerged } from '../../host/crmRecordLifecycle.js';
 import { resolveToggle } from '../../host/featureToggles/service.js';
 import { createActivity, getActivity } from '../crm/crmEntitiesService.js';
@@ -23,8 +27,8 @@ import { getSegment, resolveSegmentMembers } from '../crm/segmentsService.js';
 import { checkChannelEligibility } from '../crm/channelEligibility.js';
 import { noteFirstSend, recordSends, senderPaused, warmupRemaining } from '../crm/senderHealth.js';
 import { assertSenderAuthenticated } from './senderAuth.js';
-import { instrumentBodyWithUnsubscribe, mintToken, renderHtmlBody, deleteSubjectEngagement } from './engagementService.js';
-import { deleteSubjectBounceCounts } from './bounceWebhooks.js';
+import { instrumentBodyWithUnsubscribe, mintToken, renderHtmlBody, deleteSubjectEngagement, exportSubjectEngagementEvents } from './engagementService.js';
+import { deleteSubjectBounceCounts, exportSubjectBounceCount } from './bounceWebhooks.js';
 import { renderMarkdownBody } from './safeMarkdown.js';
 import { createLogger } from '../../observability/logger.js';
 import { vendorPublicBase } from '../featureRoute.js';
@@ -182,10 +186,19 @@ export interface SendLog { sendId: string; tenantId: string; campaignId: string;
 // through `insertOwnedOrConflict` (an id another workspace holds is a 409, never a put).
 // `ensureTenantIndex` backfills legacy rows on the first indexed read — no migration.
 const templates = new DurableCollection<EmailTemplate>('email:template', (t) => t.templateId, undefined, (t) => t.tenantId);
+declareCollection('email:template', { // ADR 1169 P2
+  owner: 'email', description: 'An email template of an org: name, subject, body, format, current version and content hash, send hold and the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'tenant-only', retention: { kind: 'permanent', reason: 'kept until a user deletes the template; a template a not-yet-sent campaign uses cannot be deleted' },
+});
 // ADR 0905 D1 — immutable template versions, keyed `${templateId}@${version}` so every
 // read is a point read (no tenant scan) and a version number can never hold two rows.
 const templateVersions = new DurableCollection<EmailTemplateVersion>('email:template-version', (v) => `${v.templateId}@${v.version}`, undefined, (v) => v.tenantId);
+declareCollection('email:template-version', { // ADR 1169 P2
+  owner: 'email', description: 'One immutable content version of an email template: subject, body, format, content hash and the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'tenant-only', retention: { kind: 'permanent', reason: 'kept with the template; deleted with it unless a sent campaign still references it' }, references: [{ field: 'templateId', target: 'email:template', onDelete: 'cascade' }],
+});
 const campaigns = new DurableCollection<Campaign>('email:campaign', (c) => c.campaignId, undefined, (c) => c.tenantId);
+declareCollection('email:campaign', { // ADR 1169 P2
+  owner: 'email', description: 'An email campaign of an org: template, audience, status, send stats, send generation and pinned content, review cycle, topic, brief and marketing campaign links and the creating user', tenantKey: 'indexed', pii: ['createdBy', 'review'], erasure: 'tenant-only', retention: { kind: 'permanent', reason: 'kept until a user deletes the campaign' }, references: [{ field: 'templateId', target: 'email:template', onDelete: 'refuse' }, { field: 'topicId', target: 'email:topic', onDelete: 'refuse' }],
+});
 // CRM-11 fold-in (B4) — `tenantOf` arms the `hostextidx:` TENANT SECONDARY INDEX,
 // so every read below is a bounded scan of ONE tenant's ledger instead of
 // `list()`'s cross-tenant sweep of the whole collection. The primary rows are not
@@ -198,6 +211,9 @@ const campaigns = new DurableCollection<Campaign>('email:campaign', (c) => c.cam
 // — never a cross-tenant scan)", and it was doing exactly the forbidden thing on
 // the merge hot path.
 const sendLogs = new DurableCollection<SendLog>('email:sendlog', (s) => s.sendId, undefined, (s) => s.tenantId);
+declareCollection('email:sendlog', { // ADR 1169 P2
+  owner: 'email', description: 'One send attempt of a campaign to one CRM contact: status, error, generation and merge provenance', tenantKey: 'indexed', pii: ['contactId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it' },
+});
 // ADR 0655 D9 (EM-18) — a per-contact send ledger is subject-linked behavioural data.
 declarePiiFields('email.sendlog', ['contactId'], { maskGloballyByFieldName: false });
 // ADR 0655 D9 (EM-17) — the send log ages like the engagement rows (tenant-indexed;
@@ -231,6 +247,11 @@ export interface EmailSettings {
   updatedBy: string; updatedAt: string;
 }
 const settings = new DurableCollection<EmailSettings>('email:settings', (s) => `${s.tenantId}::${s.orgId}`);
+// Census wave G — `updatedBy` is the member who last saved the org's email settings.
+declarePiiFields('email:settings', ['updatedBy'], { maskGloballyByFieldName: false });
+declareCollection('email:settings', { // ADR 1169 P2
+  owner: 'email', description: 'The email settings of an org: verified sender address, extra approver roles and groups, and the last editor', tenantKey: 'id-prefix', pii: ['senderAddress', 'updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per org, overwritten in place' },
+});
 
 // ── ADR 0905 D7 — subscription topics (definitions; opt-outs are consent's) ──
 export interface EmailTopic {
@@ -240,6 +261,9 @@ export interface EmailTopic {
 }
 export const MAX_TOPICS_PER_ORG = 20;
 const topics = new DurableCollection<EmailTopic>('email:topic', (t) => t.topicId, undefined, (t) => t.tenantId);
+declareCollection('email:topic', { // ADR 1169 P2
+  owner: 'email', description: 'A subscription topic of an org: name, description and the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'tenant-only', retention: { kind: 'permanent', reason: 'kept until a user deletes the topic; refused while an unsent campaign targets it' },
+});
 
 export async function listTopics(tenantId: string, orgId: string): Promise<EmailTopic[]> {
   return (await topics.listForTenantIndexed(tenantId)).filter((t) => t.tenantId === tenantId && t.orgId === orgId).sort((a, b) => a.name.localeCompare(b.name));
@@ -1491,6 +1515,53 @@ const emailEraser = async (tenantId: string, subjectKey: string): Promise<void> 
   }
 };
 registerSubjectEraser(emailEraser);
+
+/**
+ * Census wave G (user decision 2026-11-28) — the org's email settings keep their
+ * sender and approvers after the member who saved them leaves, so each row is
+ * KEPT and `updatedBy` becomes the erased-user tombstone. The `senderAddress` is
+ * the org's sending mailbox, not the editor, and stays. Keys start with
+ * `${tenantId}::` and the store has no tenant index, so rows list by key prefix.
+ */
+export async function eraseEmailSettingsSubject(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
+  if (!tenantId || !subjectKey || subjectKey === ERASED_USER_REF) return { rowsTouched: 0 }; // never an unscoped sweep
+  const { forms } = subjectKeyForms(subjectKey);
+  return { rowsTouched: await tombstoneSubjectFields(settings, (r) => `${r.tenantId}::${r.orgId}`, tenantId, forms, ['updatedBy'], { list: 'key-prefix' }) };
+}
+registerSubjectEraser(eraseEmailSettingsSubject);
+
+/**
+ * ADR 1170 — the access-export mirror of `eraseEmailSettingsSubject`: the org
+ * settings rows the subject last saved, with the same `${tenantId}::` key-prefix
+ * listing and tenant re-check. Read only.
+ */
+async function exportEmailSettingsSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const saved = (await settings.listByPrefix(`${tenantId}::`))
+    .filter((s) => s.tenantId === tenantId && forms.has(s.updatedBy))
+    .map((s) => ({ orgId: s.orgId, senderAddress: s.senderAddress, updatedBy: s.updatedBy, updatedAt: s.updatedAt }));
+  return saved.length ? { emailSettingsSaved: saved } : {};
+}
+registerSubjectExporter(exportEmailSettingsSubject, { mirrors: ['eraseEmailSettingsSubject'] });
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `emailEraser`: the send log rows for
+ * the contact, its engagement events, and the soft-bounce counter for an
+ * address. Read only.
+ */
+async function exportEmailSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!subjectKey) return {};
+  const sends = (await sendLogs.listForTenantIndexed(tenantId)).filter((x) => x.tenantId === tenantId && x.contactId === subjectKey);
+  const engagement = await exportSubjectEngagementEvents(tenantId, subjectKey);
+  const bounces = await exportSubjectBounceCount(tenantId, subjectKey);
+  return {
+    ...(sends.length ? { emailSends: sends } : {}),
+    ...(engagement.length ? { emailEngagement: engagement } : {}),
+    ...(bounces.length ? { softBounces: bounces } : {}),
+  };
+}
+registerSubjectExporter(exportEmailSubject, { mirrors: ['emailEraser'] });
 
 /**
  * CRM-5 — move the source contact's send ledger onto the survivor.

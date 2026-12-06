@@ -26,6 +26,7 @@
  */
 
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 
 /** The closed host vocabulary of identifier types. Adding one is a host change
@@ -77,6 +78,9 @@ const identIndex = new DurableCollection<IdentIndexRow>(
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('cdp:contact-ident', { // ADR 1169 P2
+  owner: 'crm', description: 'The index from one normalized contact identifier (email, phone, loyalty, device, cookie or external id) to its contact id', tenantKey: 'indexed', pii: ['key', 'value', 'contactId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'a derived index kept in step with its contact; a stale key is deleted on reindex and an erasure deletes the rows' },
+});
 
 function indexKey(tenantId: string, type: string, normValue: string): string {
   return `${tenantId}::${type}::${normValue}`;

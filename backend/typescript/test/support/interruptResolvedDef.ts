@@ -17,7 +17,7 @@ interface StringProp { enum?: string[] }
 interface ClosedDef { additionalProperties?: boolean; properties: Record<string, StringProp> }
 
 function defV2(name: string): ClosedDef {
-  const doc = corpusSchema('v2/run-event-payloads.schema.json') as { $defs: Record<string, ClosedDef> };
+  const doc = corpusSchema('run-event-payloads.schema.json') as { $defs: Record<string, ClosedDef> };
   return doc.$defs[name]!;
 }
 

@@ -43,6 +43,7 @@ import { liveOperatorActivation } from './operatorActivationLedger.js';
 import { featureActivationRoleFor, featureAdminScopes, setHostScopeVocabulary } from './featureScopes.js';
 import { randomUUID, createHash } from 'node:crypto';
 import { DurableCollection, countOrgHostExtRows } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { registerTenantIndexAdoption } from './tenantIndexAdoption.js';
 import { createLogger } from '../observability/logger.js';
 import { clearActiveWorkspaceIfPointingAt } from './activeWorkspacePref.js';
@@ -50,6 +51,7 @@ import { invalidateMcpCacheForPrincipal } from './mcpClientCache.js';
 import { OpenwopError } from '../types.js';
 import { demoMode } from './demoMode.js';
 import { registerSubjectEraser } from './subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 import { ERASED, subjectKeyForms } from './subjectErasureRedaction.js';
 import { isPersonalTenantId } from './requestSubject.js';
 import { delegationOf, isConfiguredOperatorIssuerFor, isDelegatedSubject, isNarrowingDeclaration, keyPolicyMode, notifyIssuerRemoved, notifySubjectRekeyed, reportKeyPolicy } from './delegatedSubject.js';
@@ -57,6 +59,7 @@ import { isSessionAuthorityRegistered, resolveSessionSubject } from './sessionAu
 import { appendAudit, AUDIT_KIND_GOVERNANCE_DECISION } from './auditChainService.js';
 import { registerDefaultWindowSweep } from './retentionPurger.js';
 import { getRetentionHold } from './retentionHold.js';
+import { afterEntityDeleted } from './entityDeleted.js';
 
 const accessLog = createLogger('host.accessControl');
 
@@ -471,7 +474,13 @@ export interface CustomRole {
 // backfills legacy rows once behind a sentinel, stale markers self-heal, and
 // concurrent backfills are harmless because marker writes are idempotent.
 const orgs = new DurableCollection<Organization>('access-orgs', (o) => o.orgId, undefined, (o) => o.tenantId);
+declareCollection('access-orgs', { // ADR 1169 P2
+  owner: 'host', description: 'One organization inside a tenant (workspace): name, slug, description and the principal that created it', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'org structure, kept until the org is deleted' },
+});
 const teams = new DurableCollection<Team>('access-teams', (t) => t.teamId);
+declareCollection('access-teams', { // ADR 1169 P2
+  owner: 'host', description: 'One team inside an org: name, description and colour (a collaboration grouping that grants no authority)', tenantKey: 'field', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'org structure, kept until the team or its org is deleted' }, references: [{ field: 'orgId', target: 'access-orgs', onDelete: 'cascade' }],
+});
 // ADR 0434 / IDN-7 — `tenantOf` enables the TENANT SECONDARY INDEX so
 // `isWorkspaceMember` can do a BOUNDED scan of one workspace's members instead of
 // `list()`'s full CROSS-TENANT scan on every authenticated request. The primary
@@ -489,6 +498,9 @@ const members = new DurableCollection<OrgMember>(
 // ADR 0866 — the authorization resolvers read through the index only once an
 // hourly reconcile has verified it (see `tenantMembers`).
 registerTenantIndexAdoption('access-members', members);
+declareCollection('access-members', { // ADR 1169 P2
+  owner: 'host', description: 'One member of an org: the principal subject it maps to, display name, email, roles and teams', tenantKey: 'indexed', pii: ['subject', 'displayName', 'email'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'membership, kept until the member or its org is deleted; erasure redacts the name and email and keeps the subject and roles as ACL structure' }, references: [{ field: 'orgId', target: 'access-orgs', onDelete: 'cascade' }, { field: 'teamIds', target: 'access-teams', onDelete: 'unlink' }, { field: 'roles', target: 'access-custom-roles', onDelete: 'unlink' }],
+});
 
 /** Every member row of one tenant, by the full scan. The authoritative read. */
 async function scanTenantMembers(tenantId: string): Promise<OrgMember[]> {
@@ -549,6 +561,9 @@ interface WorkspaceMemberIndexRow { id: string; tenantId: string; memberId: stri
 const memberIndex = new DurableCollection<WorkspaceMemberIndexRow>(
   'access-member-index', (r) => r.id, undefined, (r) => r.tenantId,
 );
+declareCollection('access-member-index', { // ADR 1169 P2
+  owner: 'host', description: 'A point-read fast path for workspace-root membership, keyed by (workspace, subject), pointing at the member row', tenantKey: 'indexed', pii: ['id'], erasure: 'tenant-only', retention: { kind: 'permanent', reason: 'kept while the workspace-root membership exists; deleteMember removes it' }, references: [{ field: 'memberId', target: 'access-members', onDelete: 'cascade' }],
+});
 const memberIndexKey = (workspaceId: string, subject: string): string => `${workspaceId}::${subject}`;
 
 /** The DETERMINISTIC id of a workspace-root membership, derived from the
@@ -590,7 +605,13 @@ async function unindexWorkspaceMember(m: OrgMember): Promise<void> {
 }
 
 const groups = new DurableCollection<Group>('access-groups', (g) => g.groupId);
+declareCollection('access-groups', { // ADR 1169 P2
+  owner: 'host', description: 'One RBAC group inside an org: name, description, the roles it grants and the member ids it grants them to', tenantKey: 'field', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'org structure, kept until the group or its org is deleted' }, references: [{ field: 'orgId', target: 'access-orgs', onDelete: 'cascade' }, { field: 'memberIds', target: 'access-members', onDelete: 'unlink' }, { field: 'roles', target: 'access-custom-roles', onDelete: 'unlink' }],
+});
 const customRoles = new DurableCollection<CustomRole>('access-custom-roles', (r) => r.roleId);
+declareCollection('access-custom-roles', { // ADR 1169 P2
+  owner: 'host', description: 'One org-defined custom role: name, description and the protocol scopes it grants', tenantKey: 'field', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'org configuration, kept until the role or its org is deleted' }, references: [{ field: 'orgId', target: 'access-orgs', onDelete: 'cascade' }],
+});
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -867,7 +888,12 @@ export async function deleteOrg(
   const orgGroups = await groups.listForOrg(orgId);
   const orgRoles = await customRoles.listForOrg(orgId);
   for (const t of orgTeams) await teams.delete(t.teamId);
-  for (const m of orgMembers) await members.delete(m.memberId);
+  for (const m of orgMembers) {
+    await members.delete(m.memberId);
+    // The point-read index says "yes" without reading the member row, so a
+    // member removed here without this kept passing `isWorkspaceMember`.
+    await unindexWorkspaceMember(m);
+  }
   // ADR 0795 D6 — deleting an org removes its members without `deleteMember`.
   // Anyone that left with no membership in the tenant takes their keys too.
   for (const m of orgMembers) {
@@ -880,6 +906,7 @@ export async function deleteOrg(
   // fails leaves unreachable rows (retried by the sweep), never a live org with
   // half its data gone. Best-effort; never blocks or reverses the delete.
   await runOrgDeletedHooks({ tenantId: org.tenantId, orgId });
+  afterEntityDeleted('access-orgs', org.tenantId, orgId); // ADR 1188 compare mode
   return { org: true, teams: orgTeams.length, members: orgMembers.length, groups: orgGroups.length, roles: orgRoles.length };
 }
 
@@ -1239,17 +1266,49 @@ export async function runMemberAuthorityLostHooks(lost: MemberAuthorityLost): Pr
  */
 export interface OrgDeleted { tenantId: string; orgId: string }
 export type OrgDeletedHook = (deleted: OrgDeleted) => Promise<number | void>;
-const orgDeletedHooks: Array<{ id: string; hook: OrgDeletedHook }> = [];
-/** Register by id (a repeated boot registration is ignored). */
-export function onOrgDeleted(id: string, hook: OrgDeletedHook): void {
-  if (!orgDeletedHooks.some((h) => h.id === id)) orgDeletedHooks.push({ id, hook });
+/** ADR 1191 (REF-4 step 1) — what a hook says it deletes, so the hand-registered
+ *  hooks can be compared with the subscribers the catalog implies. Optional: a
+ *  hook that names no collection is reported as `unmapped`. */
+export interface OrgDeletedHookOptions {
+  collections?: readonly string[];
+  /** ADR 1191 review M4 — the org link of these collections is in the row KEY,
+   *  not a field, so no catalog reference can declare it: `true` for every
+   *  collection the hook names, or the keyed ones by name. */
+  keyedByOrg?: boolean | readonly string[];
 }
+type OrgDeletedHookInfo = { id: string; collections?: readonly string[]; keyedByOrg?: boolean | readonly string[] };
+const orgDeletedHooks: Array<OrgDeletedHookInfo & { hook: OrgDeletedHook }> = [];
+/** Register by id (a repeated boot registration is ignored). */
+export function onOrgDeleted(id: string, hook: OrgDeletedHook, opts: OrgDeletedHookOptions = {}): void {
+  if (orgDeletedHooks.some((h) => h.id === id)) return;
+  const keyed = opts.keyedByOrg;
+  orgDeletedHooks.push({
+    id, hook,
+    ...(opts.collections ? { collections: [...opts.collections] } : {}),
+    ...(keyed !== undefined && keyed !== false ? { keyedByOrg: keyed === true ? true : [...keyed] } : {}),
+  });
+}
+/** ADR 1191 — the registered hooks' ids, declared collections and keyed-by-org
+ *  marks (no functions). */
+export function listOrgDeletedHooks(): OrgDeletedHookInfo[] {
+  return orgDeletedHooks.map((h) => ({
+    id: h.id,
+    ...(h.collections ? { collections: h.collections } : {}),
+    ...(h.keyedByOrg !== undefined ? { keyedByOrg: h.keyedByOrg } : {}),
+  }));
+}
+/** ADR 1191 — the collections {@link deleteOrg} deletes from itself, before the
+ *  hooks run (the org row itself excluded). Kept beside the code that does it. */
+export const ORG_DELETE_OWN_CASCADE: readonly string[] = ['access-teams', 'access-members', 'access-groups', 'access-custom-roles'];
 /** Test-only: forget registered hooks. */
 export function __resetOrgDeletedHooksForTests(): void { orgDeletedHooks.length = 0; }
 
 /** A hook run that failed, kept until it succeeds or runs out of attempts. Ids only. */
 interface OrgDeletedRetry { key: string; tenantId: string; orgId: string; hookId: string; attempts: number; firstFailedAt: string; lastFailedAt: string; gaveUp?: true }
 const orgDeletedRetries = new DurableCollection<OrgDeletedRetry>('access-org-deleted-retry', (r) => r.key, undefined, (r) => r.tenantId);
+declareCollection('access-org-deleted-retry', { // ADR 1169 P2
+  owner: 'host', description: 'One failed org-deleted feature hook awaiting retry: ids, hook id, attempt count and failure times', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'deleted when the hook succeeds; a row that gave up after 10 attempts is kept as the record' }, references: [{ field: 'orgId', target: 'access-orgs', onDelete: 'keep' }],
+});
 export const ORG_DELETED_HOOK_MAX_ATTEMPTS = 10;
 const retryKey = (d: OrgDeleted, hookId: string): string => `${d.tenantId}:${d.orgId}:${hookId}`;
 
@@ -2520,6 +2579,36 @@ export async function eraseSubjectAccessControl(tenantId: string, subjectKey: st
  *  reference). Called from the host-erasers boot step (host/hostSubjectErasers.ts). */
 export function registerAccessControlErasure(): void {
   registerSubjectEraser(eraseSubjectAccessControl);
+  registerSubjectExporter(exportSubjectAccessControl, { mirrors: ['eraseSubjectAccessControl'] }); // ADR 1170 P2
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectAccessControl`, matched
+ * the SAME way (this tenant's members by `subjectKeyForms` on `subject`; this
+ * tenant's orgs by `createdBy`):
+ *  - `orgMemberships`: each membership the person holds: the org, the display
+ *    name and email on it (what the eraser redacts), their roles and teams.
+ *  - `orgsCreated`: each org they created: id, name and when.
+ * Read only.
+ */
+export async function exportSubjectAccessControl(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const memberships = (await members.list())
+    .filter((m) => m.tenantId === tenantId && m.subject !== undefined && forms.has(m.subject))
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.memberId.localeCompare(b.memberId))
+    .map((m) => ({
+      memberId: m.memberId, orgId: m.orgId, subject: m.subject, displayName: m.displayName,
+      ...(m.email !== undefined ? { email: m.email } : {}),
+      roles: [...m.roles], teamIds: [...m.teamIds], createdAt: m.createdAt, updatedAt: m.updatedAt,
+    }));
+  const created = (await listOrgs(tenantId))
+    .filter((o) => o.tenantId === tenantId && forms.has(o.createdBy))
+    .map((o) => ({ orgId: o.orgId, name: o.name, createdBy: o.createdBy, createdAt: o.createdAt }));
+  return {
+    ...(memberships.length ? { orgMemberships: memberships } : {}),
+    ...(created.length ? { orgsCreated: created } : {}),
+  };
 }
 
 // ── Test-only resets ───────────────────────────────────────────────────────────

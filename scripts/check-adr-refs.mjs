@@ -242,7 +242,11 @@ const listed = (args) => {
   }
 };
 const tracked = [...new Set([...listed(''), ...listed('--others --exclude-standard')])]
-  .filter((f) => f && !f.startsWith('docs/assessments-archive/') && /\.(md|ts|tsx|mjs|js|json)$/.test(f));
+// STATUS.md records each session's IN-FLIGHT work before a reboot, so it cites ADRs
+// that exist only on unmerged branches by design. Scanning it turned main red the
+// moment it merged (2026-12-01: ADR 1197, 1205, 1206 from three open PRs).
+// ADR 1230 D4: the per-session files under status/ are the same ledger, split.
+  .filter((f) => f && f !== 'STATUS.md' && !f.startsWith('status/') && !f.startsWith('docs/assessments-archive/') && /\.(md|ts|tsx|mjs|js|json)$/.test(f));
 
 // ABSTAIN RATHER THAN PASS on an empty enumeration. Zero files is never a real
 // answer in this repo, so it means the enumeration failed — no working copy, a

@@ -81,7 +81,7 @@ beforeEach(async () => {
 });
 
 async function store(b64: string, grounding?: unknown) {
-  const s = await mediaStorage.put(TENANT, { contentBase64: b64, contentType: 'image/png' });
+  const s = await mediaStorage.put(TENANT, { owner: { orgId: TENANT }, contentBase64: b64, contentType: 'image/png' });
   return createAsset({ tenantId: TENANT, orgId: ORG, name: 'x.png', contentType: 'image/png', sizeBytes: s.sizeBytes, storageRef: s.storageRef, serveToken: s.serveToken, uploadedBy: 'u', contentHash: sha(b64), ...(grounding ? { grounding } : {}) });
 }
 
@@ -265,5 +265,8 @@ describe('protection mask', () => {
     const oai = await protectionMask(TENANT, ORG, s.productId, s.cutout.assetId, 'openai');
     expect(px(oai.maskBase64, 100, 150)[3]).toBe(255);
     expect(px(oai.maskBase64, 10, 10)[3]).toBe(0);
-  });
+    // Two sharp mask encodes plus four resvg renders: measured 17.4-17.9 s inside
+    // the full suite at VITEST_MAX_WORKERS=2 (load 3-6) against the 15 s default,
+    // 20/20 alone. Its own budget, so a contended gate does not read it as red.
+  }, 45_000);
 });

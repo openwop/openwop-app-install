@@ -25,6 +25,7 @@ import { registerSubjectDependent } from '../../host/subjectDependents.js';
 import { onKnowledgeDocumentChanged } from '../../host/knowledgeLifecycle.js';
 import { countNotebookSourceState, purgeNotebookSourceState, onNotebookSourceChanged, eraseNotebookSourceStateSubject } from './notebooksService.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { declareSubjectExportExempt } from '../../host/subjectExport.js';
 
 export const notebooksFeature: BackendFeature = {
   id: 'notebooks',
@@ -50,6 +51,7 @@ export const notebooksFeature: BackendFeature = {
     // CHAN-F19 #8 (ADR 0464 §9) — the strict backstop: the seam above is best-effort,
     // so a DSAR also drops every summary whose source document is gone.
     registerSubjectEraser(eraseNotebookSourceStateSubject);
+    declareSubjectExportExempt('eraseNotebookSourceStateSubject', 'not keyed by the subject: it deletes every summary whose source document is gone, so an export would hand one person summaries of other people\'s documents'); // ADR 1170 P2
   },
   // ctx.features.notebooks (ADR 0084 / ADR 0014) — list/get sources, list notes,
   // grounded search, per-source context levels (reads) + the narrow writes the

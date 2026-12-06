@@ -26,6 +26,7 @@ import remarkGfm from 'remark-gfm';
 // ADR 0129 — KaTeX math. `remark-math` + `rehype-katex` + `katex` are pinned into
 // the lazy `markdown` chunk by vite manualChunks, so they stay OFF the entry bundle.
 import remarkMath from 'remark-math';
+import { escapeCurrencyDollars } from './currencyDollars.js';
 import rehypeKatex from 'rehype-katex';
 import { CodeBlock } from './CodeBlock.js';
 const MermaidDiagram = lazy(() => import('./MermaidDiagram.js').then((m) => ({ default: m.MermaidDiagram })));
@@ -207,7 +208,7 @@ function MarkdownText({ content }: { content: string }): JSX.Element {
         // feature scheme survives to be resolved (an unregistered one is blanked).
         urlTransform={chatUrlTransform}
       >
-        {content}
+        {escapeCurrencyDollars(content)}
       </ReactMarkdown>
     </div>
   );

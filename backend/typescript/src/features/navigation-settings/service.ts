@@ -13,8 +13,10 @@
  * @see docs/adr/0139-configurable-navigation-menu.md
  */
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { OpenwopError } from '../../types.js';
 import {
   EMPTY_MENU_CONFIG,
@@ -27,6 +29,9 @@ import {
 } from './types.js';
 
 const store = new DurableCollection<StoredMenuConfig>('navigation-settings:config', (s) => s.id);
+declareCollection('navigation-settings:config', { // ADR 1169 P2
+  owner: 'navigation-settings', description: 'One navigation menu layer: the workspace default or one user personalization of item overrides and headers, with the user who last saved it', tenantKey: 'id-prefix', pii: ['subject', 'id', 'updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per workspace and per personalizing user, overwritten in place; a user layer is deleted by subject erasure' },
+});
 
 // Defensive caps — a menu config is small by nature; these bound abuse/DoS.
 const MAX_ITEMS = 500;
@@ -231,3 +236,32 @@ export async function eraseNavigationSettingsSubject(tenantId: string, subjectKe
 }
 
 registerSubjectEraser(eraseNavigationSettingsSubject);
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseNavigationSettingsSubject`,
+ * matched the SAME way (a point read of the user layer per `subjectKeyForms`
+ * spelling; the tenant layer only when its `updatedBy` is the person).
+ *  - `navigationMenuPersonal`: the person's own menu layer (item overrides and
+ *    headers) and when it changed;
+ *  - `navigationMenuTenantEdits`: that they last edited the workspace menu, and
+ *    when, without the workspace's menu itself (the org's configuration).
+ * Read only.
+ */
+export async function exportNavigationSettingsSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const personal: unknown[] = [];
+  for (const form of forms) {
+    const r = await store.get(userKey(tenantId, form));
+    if (!r || r.tenantId !== tenantId || r.scope !== 'user') continue;
+    personal.push({ subject: r.subject ?? form, config: r.config, updatedAt: r.updatedAt });
+  }
+  const tenantRow = await store.get(tenantKey(tenantId));
+  const edits = tenantRow && tenantRow.tenantId === tenantId && forms.has(tenantRow.updatedBy)
+    ? [{ scope: 'tenant', updatedBy: tenantRow.updatedBy, updatedAt: tenantRow.updatedAt }] : [];
+  return {
+    ...(personal.length ? { navigationMenuPersonal: personal } : {}),
+    ...(edits.length ? { navigationMenuTenantEdits: edits } : {}),
+  };
+}
+registerSubjectExporter(exportNavigationSettingsSubject, { mirrors: ['eraseNavigationSettingsSubject'] });

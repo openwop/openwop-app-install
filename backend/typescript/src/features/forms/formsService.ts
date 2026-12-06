@@ -12,6 +12,7 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { registerRetentionPurger, purgeRowsByAge } from '../../host/retentionPurger.js';
 import { getRetentionHold } from '../../host/retentionHold.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
@@ -22,6 +23,10 @@ import { createLogger } from '../../observability/logger.js';
 import { runSubmissionSinks, type SubmissionCapture } from './submissionSinks.js';
 import { formSubmissionCreated } from './emit.js';
 import { sanitizeWhen, visibleFieldKeys, type FieldWhen } from '../../host/formFieldConditions.js';
+import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
+import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
+import { reattributeSubjectActors, exportRowsNamingSubject } from '../../host/subjectActorReattribution.js';
 
 const log = createLogger('forms.capture');
 
@@ -36,6 +41,18 @@ export const FIELD_TYPES: readonly FieldType[] = ['text', 'email', 'number', 'te
 /** ADR 0951 D2 — what a field collects, for behavior capture. Closed vocabulary. */
 export type FieldSensitivity = 'payment' | 'health' | 'credential';
 export const FIELD_SENSITIVITIES: readonly FieldSensitivity[] = ['payment', 'health', 'credential'];
+
+/** Issue 6237 (WCAG 1.3.5, Identify Input Purpose) — the HTML autofill detail
+ *  tokens a public form field may carry, so a browser can fill name, organization
+ *  or email. Closed vocabulary: the contact and address purposes a public form
+ *  plausibly asks for. Payment (`cc-*`) and credential (`current-password`,
+ *  `one-time-code`, …) tokens are deliberately absent: a public form that asks
+ *  the browser to fill a card or a password is the phishing shape. */
+export const FIELD_AUTOCOMPLETE_TOKENS = [
+  'name', 'given-name', 'family-name', 'email', 'tel', 'organization', 'organization-title',
+  'street-address', 'address-level2', 'address-level1', 'postal-code', 'country-name', 'url',
+] as const;
+export type FieldAutocomplete = typeof FIELD_AUTOCOMPLETE_TOKENS[number];
 
 export interface FormField {
   key: string;
@@ -63,6 +80,9 @@ export interface FormField {
    *  it on the control as `data-owx-sensitivity`, and session recording never
    *  records a page carrying one (`replayCapture.NEVER_RECORD_SELECTOR`). */
   sensitivity?: FieldSensitivity;
+  /** Issue 6237 — the HTML autofill token passed through to the rendered control
+   *  (`FIELD_AUTOCOMPLETE_TOKENS`). Not kept on a `checkbox`, where it means nothing. */
+  autocomplete?: FieldAutocomplete;
 }
 
 export type FormStatus = 'draft' | 'published';
@@ -211,7 +231,13 @@ const MAX_VALUES_CHARS = 20_000;
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
 
 const forms = new DurableCollection<FormDef>('forms:def', (f) => f.formId, undefined, (f) => f.tenantId);
+declareCollection('forms:def', { // ADR 1169 P2
+  owner: 'forms', description: 'A form definition of an org: title, status, fields, routing flags, opt-in field, intake binding, template origin and the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the form' }, references: [{ field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }, { field: 'intakeBinding.listId', target: 'priority-matrix:list', onDelete: 'keep' }],
+});
 const submissions = new DurableCollection<Submission>('forms:submission', (s) => s.submissionId, undefined, (s) => s.tenantId);
+declareCollection('forms:submission', { // ADR 1169 P2
+  owner: 'forms', description: 'One captured form submission: the visitor answers, visitor meta, the CRM contact it created or attached, quarantine flag, opt-in snapshot and the releasing user', tenantKey: 'indexed', pii: ['values', 'meta', 'releasedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it' }, references: [{ field: 'formId', target: 'forms:def', onDelete: 'cascade' }, { field: 'contactId', target: 'crm:contact', onDelete: 'unlink' }, { field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }],
+});
 
 // Grade-data FRMD-1 — submissions are captured third-party PII (a visitor's
 // values carry name/email). Log-mask the value bag + retention-purge by age,
@@ -361,6 +387,9 @@ async function removeSubmission(id: string, guard?: (cur: Submission) => boolean
  *  It is a history of refusals, not an occupancy. */
 interface SubmissionCount { formId: string; tenantId: string; count: number; flaggedCount?: number; droppedCount?: number }
 const submissionCounts = new DurableCollection<SubmissionCount>('forms:subcount', (c) => c.formId, undefined, (c) => c.tenantId);
+declareCollection('forms:subcount', { // ADR 1169 P2
+  owner: 'forms', description: 'The per-form occupancy counters of held and quarantined submissions plus the lifetime refused count, the public submit abuse ceiling', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per form, deleted with the form' }, references: [{ field: 'formId', target: 'forms:def', onDelete: 'cascade' }],
+});
 /** Hard cap per form — an abuse ceiling, refused honestly (429), recorded in
  *  the ADR 0330 addendum. Legit volume near this scale needs export/retention
  *  tooling, not silent growth. */
@@ -482,6 +511,14 @@ function sanitizeFields(input: unknown): FormField[] {
         throw new OpenwopError('validation_error', `fields[${i}].sensitivity MUST be one of: ${FIELD_SENSITIVITIES.join(', ')}.`, 400, { field: key });
       }
       field.sensitivity = f.sensitivity as FieldSensitivity;
+    }
+    // Issue 6237 — an unknown token is an authoring error (a typo would silently
+    // lose autofill); on a checkbox the token is dropped, like `options` off a select.
+    if (f.autocomplete !== undefined && f.autocomplete !== null && f.autocomplete !== '') {
+      if (!(FIELD_AUTOCOMPLETE_TOKENS as readonly unknown[]).includes(f.autocomplete)) {
+        throw new OpenwopError('validation_error', `fields[${i}].autocomplete MUST be one of: ${FIELD_AUTOCOMPLETE_TOKENS.join(', ')}.`, 400, { field: key });
+      }
+      if (type !== 'checkbox') field.autocomplete = f.autocomplete as FieldAutocomplete;
     }
     earlier.push(key);
     return field;
@@ -1014,3 +1051,30 @@ export async function __resetFormsStore(): Promise<void> {
   await forms.__clear();
   await submissions.__clear();
 }
+
+// ── CAT-11 (ADR 1169/1170) — form DEFINITION erasure and access export ──────
+// A form definition is a public page's configuration and must keep working when
+// its author leaves, so erasure RE-ATTRIBUTES `createdBy` to `ERASED_USER_REF`
+// and keeps the form. FORM-1 left this undone for want of a surviving owner to
+// re-attribute to; nothing reads `createdBy` for authority (edit rights are the
+// org role), so the tombstone is the target. Submissions are erased by
+// `eraseFormsSubject` (erasure.ts).
+const FORM_DEF_ACTOR_FIELDS = ['createdBy'] as const;
+
+export async function eraseFormDefinitionsSubject(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
+  if (!tenantId || !subjectKey) return { rowsTouched: 0 };
+  const rows = (await forms.listForTenantIndexed(tenantId)).filter((f) => f.tenantId === tenantId);
+  return { rowsTouched: await reattributeSubjectActors(forms, (f) => f.formId, rows, FORM_DEF_ACTOR_FIELDS, subjectKeyForms(subjectKey).forms, 'forms:def') };
+}
+registerSubjectEraser(eraseFormDefinitionsSubject);
+
+/** ADR 1170 — the mirror of `eraseFormDefinitionsSubject`: the forms the person
+ *  created (id, org, title, status, when). Read only. */
+export async function exportFormDefinitionsSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const rows = (await forms.listForTenantIndexed(tenantId)).filter((f) => f.tenantId === tenantId);
+  const out = exportRowsNamingSubject(rows, FORM_DEF_ACTOR_FIELDS, subjectKeyForms(subjectKey).forms,
+    (f) => ({ formId: f.formId, orgId: f.orgId, title: f.title, status: f.status, createdBy: f.createdBy, createdAt: f.createdAt, updatedAt: f.updatedAt }));
+  return out.length ? { formDefinitions: out } : {};
+}
+registerSubjectExporter(exportFormDefinitionsSubject, { mirrors: ['eraseFormDefinitionsSubject'] });

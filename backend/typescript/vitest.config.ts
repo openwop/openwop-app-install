@@ -1,4 +1,5 @@
-import { defineConfig } from 'vitest/config';
+import { readFileSync } from 'node:fs';
+import { configDefaults, defineConfig } from 'vitest/config';
 // ADR 1031 — generate the adopter-feature registry module (gitignored) at config
 // load, so a bare `vitest run` (Tracegate, the gate, an editor) never compiles
 // against a missing or stale one. A no-op write when nothing changed.
@@ -6,11 +7,28 @@ import { generateAdopterFeatures } from './scripts/gen-adopter-features.mjs';
 
 generateAdopterFeatures();
 
+// The gate's serial load-sensitive lane (scripts/lib/load-sensitive-tests.txt):
+// scripts/ci.sh sets OPENWOP_VITEST_EXCLUDE_LIST on its PARALLEL backend run only,
+// then runs the listed files in their own one-worker vitest. Unset (every other
+// run, targeted ones included), nothing is excluded. An unreadable list throws:
+// a gate that asked for the exclusion must not silently run without it.
+const serialLaneExclude = process.env.OPENWOP_VITEST_EXCLUDE_LIST
+  ? readFileSync(process.env.OPENWOP_VITEST_EXCLUDE_LIST, 'utf8')
+      .split('\n')
+      .map((l) => l.replace(/#.*/, '').trim())
+      .filter(Boolean)
+  : [];
+
 export default defineConfig({
   test: {
     globals: false,
     environment: 'node',
     include: ['test/**/*.test.ts', 'src/**/*.test.ts'],
+    // ADR 0498 addendum — `*.external.test.ts` witnesses run ONLY against an explicitly
+    // supplied, hash-pinned external pack overlay (OPENWOP_CORE_AI_SCALAR_OVERLAY +
+    // _SHA256; see test/support/coreAiScalarOverlay.ts). Without one they are not part of
+    // the ordinary suite, so they never red a gate that has no overlay to test.
+    exclude: [...configDefaults.exclude, ...(process.env.OPENWOP_CORE_AI_SCALAR_OVERLAY ? [] : ['test/**/*.external.test.ts']), ...serialLaneExclude],
     testTimeout: 15_000,
     // 540 test files boot the whole app (`createApp`) in a `beforeAll`, and that
     // boot alone costs ~10s — exactly vitest's DEFAULT hookTimeout. None of them
@@ -42,9 +60,11 @@ export default defineConfig({
     ],
     // ADR 0880 — the recorder needs each file's verdict, which a setup file cannot
     // see. The JSON reporter rides beside the default one; unset, reporters are
-    // exactly vitest's default.
+    // exactly vitest's default. The gate's serial lane records into the SAME run
+    // dir under another name (OPENWOP_TRACEGATE_RESULTS_NAME) and ci.sh merges it
+    // into results.json before `tracegate.mjs report` reads it.
     ...(process.env.OPENWOP_TRACEGATE_RECORD
-      ? { reporters: ['default', ['json', { outputFile: `${process.env.OPENWOP_TRACEGATE_RECORD}/results.json` }]] }
+      ? { reporters: ['default', ['json', { outputFile: `${process.env.OPENWOP_TRACEGATE_RECORD}/${process.env.OPENWOP_TRACEGATE_RESULTS_NAME || 'results.json'}` }]] }
       : {}),
   },
 });

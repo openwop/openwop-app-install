@@ -10,10 +10,14 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { DurableCollection, hostExtStorage } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { fireMediaAssetDeleted } from '../../host/mediaAssetLifecycle.js';
 import { OpenwopError } from '../../types.js';
 import { resolveHeadlessAi } from '../../host/headlessAi.js';
-import { resolveMediaAsset } from '../../host/inMemorySurfaces.js';
+import { resolveMediaAsset, setMediaAssetOwner, type MediaOwnerSubject } from '../../host/inMemorySurfaces.js';
+import { resolveSubjectOrg } from '../../host/subjectOrgScope.js';
+import { subjectWriteAllowed, type SubjectCaller } from '../../host/subjectAccess.js';
+import { assetProjectReader } from '../../host/assetAccess.js';
 import { cleanString, cleanTagList, optionalCleanString } from '../../host/boundedStrings.js';
 import * as mediaStorage from './mediaStorage.js';
 import { IMAGE_HEADER_PREFIX_BYTES, imageDimensions, type ImageDimensions } from '../../host/imageDimensions.js';
@@ -184,6 +188,9 @@ export interface MediaAsset {
    *  predating the field and on non-image assets. */
   altText?: string;
   altTextSource?: MediaAltTextSource;
+  /** ADR 1211 D5.1 — the project that owns this asset (`kind: 'project'` only). Its
+   *  org is always `orgId`. Absent: owned by the org. Mirrored onto the byte row. */
+  ownerSubject?: MediaOwnerSubject;
   createdAt: string;
   updatedAt: string;
 }
@@ -220,7 +227,13 @@ const isLibraryAsset = (parsed: unknown): MediaAsset | null => {
   return typeof a.assetId === 'string' && typeof a.tenantId === 'string' && typeof a.orgId === 'string' ? (parsed as MediaAsset) : null;
 };
 const collections = new DurableCollection<MediaCollection>('media:collection', (c) => c.collectionId, undefined, (c) => c.tenantId);
+declareCollection('media:collection', { // ADR 1169 P2
+  owner: 'media', description: 'A named folder of an org\'s media library, with the member who created it', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the org deletes it; its assets are rehomed to uncategorized' },
+});
 const assets = new DurableCollection<MediaAsset>('media:asset', (a) => a.assetId, isLibraryAsset, (a) => a.tenantId);
+declareCollection('media:asset', { // ADR 1169 P2
+  owner: 'media', description: 'One media library asset: name, type, size, storage ref, serve token, collection, tags, alt text, lineage (with the generation prompt) and the uploader. The namespace also holds legacy token-keyed byte rows, read and drained by the byte store', tenantKey: 'indexed', pii: ['uploadedBy', 'lineage.prompt'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'library assets are kept until the owner deletes them' }, references: [{ field: 'collectionId', target: 'media:collection', onDelete: 'unlink' }, { field: 'ownerSubject.id', target: 'projects:project', onDelete: 'keep' }], // ADR 1211 D8
+});
 
 /** ADR 0945 D1 — the serve-token → asset index, so a product's
  *  `imageAssetTokens` resolve by point lookup, not a scan. Keyed by the SHA-256
@@ -231,6 +244,9 @@ const assets = new DurableCollection<MediaAsset>('media:asset', (a) => a.assetId
  *  the bounded tenant slice (rows created before the index existed). */
 interface MediaTokenIndexRow { key: string; tenantId: string; assetId: string }
 const tokenIndex = new DurableCollection<MediaTokenIndexRow>('media:token-idx', (r) => r.key, undefined, (r) => r.tenantId);
+declareCollection('media:token-idx', { // ADR 1169 P2
+  owner: 'media', description: 'The lookup from a hash of a media serve token to its library asset', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'a cache row per asset; deleted with the asset and healed on a stale read' }, references: [{ field: 'assetId', target: 'media:asset', onDelete: 'cascade' }],
+});
 const tokenKey = (tenantId: string, token: string): string => `${tenantId}::${createHash('sha256').update(token).digest('hex')}`;
 
 // ── #5928 — the declared media indexes (ADR 1110 P5's store index, over media's own rows) ──
@@ -833,6 +849,9 @@ export async function createAsset(input: {
   suppliedBy?: MediaSupplier;
   /** ADR 1051 D5 — SERVER-ONLY: the avatar render's attestation pointer. */
   likenessConsent?: MediaLikenessConsent;
+  /** ADR 1211 D5.1 — the owning project, ALREADY validated by
+   *  `resolveAssetOwnerSubject` at the door. The bytes must carry the same owner. */
+  ownerSubject?: MediaOwnerSubject;
   /** #5928 ask 4 — the bytes (or a leading slice) when the caller already holds them, so
    *  the dimensions are read without a storage round trip. Absent: read from the stored
    *  bytes' head (`mediaStorage.readHead`), so EVERY create lane gets them. */
@@ -876,6 +895,7 @@ export async function createAsset(input: {
     ...(marketing ? { marketing } : {}),
     ...(input.contentHash ? { contentHash: input.contentHash } : {}),
     ...(dims ? { width: dims.width, height: dims.height } : {}),
+    ...(input.ownerSubject ? { ownerSubject: { kind: 'project' as const, id: input.ownerSubject.id } } : {}),
     createdAt: ts,
     updatedAt: ts,
   };
@@ -1066,6 +1086,17 @@ export async function orgOfServeTokenIndexed(tenantId: string, token: string): P
   return a && a.tenantId === tenantId && a.serveToken === token ? a.orgId : undefined;
 }
 
+/** ADR 1211 D6 — the owner (org and project) of the library asset served by `token`:
+ *  the same index-only point read as `orgOfServeTokenIndexed`. */
+export async function ownerOfServeTokenIndexed(tenantId: string, token: string): Promise<{ orgId: string; ownerSubject?: MediaOwnerSubject } | undefined> {
+  if (!token) return undefined;
+  const idx = await tokenIndex.get(tokenKey(tenantId, token));
+  if (!idx || idx.tenantId !== tenantId) return undefined;
+  const a = await assets.get(idx.assetId);
+  if (!a || a.tenantId !== tenantId || a.serveToken !== token) return undefined;
+  return { orgId: a.orgId, ...(a.ownerSubject ? { ownerSubject: { kind: 'project' as const, id: a.ownerSubject.id } } : {}) };
+}
+
 /** ADR 1122 P1c — one bounded step of filling the serve-token index for library rows
  *  written before it existed. Pages the `media:asset` rows by key; the shape guard
  *  skips the legacy byte rows that share the prefix. `next` absent = complete. */
@@ -1103,9 +1134,87 @@ export function parseFilenameTags(filename: string): string[] {
  *  aimed at a DIFFERENT collection are a deliberate organizational copy, not a
  *  duplicate — swallowing them would silently discard the caller's intent
  *  (review finding). Bounded (tenant, org) slice via the tenant index (DEBT-2). */
-export async function findAssetByContentHash(tenantId: string, orgId: string, contentHash: string, collectionId?: string): Promise<MediaAsset | null> {
+export async function findAssetByContentHash(tenantId: string, orgId: string, contentHash: string, collectionId?: string, ownerSubject?: MediaOwnerSubject): Promise<MediaAsset | null> {
   const orgAssets = await orgAssetsByHash(tenantId, orgId, contentHash); // #5928 — the `h` slice
-  return orgAssets.find((a) => a.contentHash === contentHash && (a.collectionId ?? '') === (collectionId ?? '')) ?? null;
+  // ADR 1211 D5.1 — a hit owned by a different project (or by none, when one is
+  // asked for) never merges: that would widen or narrow someone else's asset, and
+  // the dedup answer would hand back a row the caller may not read.
+  return orgAssets.find((a) => a.contentHash === contentHash && (a.collectionId ?? '') === (collectionId ?? '') && a.ownerSubject?.id === ownerSubject?.id) ?? null;
+}
+
+/**
+ * ADR 1211 D5.1 — validate an asset owner from a request or a node: the same
+ * checks as Documents' `resolveOwnerSubject`, narrowed to `project`.
+ *  - not `{kind:'project', id: non-empty string}`: 400 `validation_error`;
+ *  - the project is not in `orgId` (or does not exist): 404 "Owning project not
+ *    found in this organization." (no existence leak);
+ *  - `caller` cannot write the project (`subjectWriteAllowed`): the same 404.
+ * `null`/`undefined` is "no project". A caller with `preAuthorized` (an actorless
+ * run, ADR 0832) skips the write check; the project must still be in the org.
+ */
+export async function resolveAssetOwnerSubject(tenantId: string, orgId: string, value: unknown, caller: SubjectCaller): Promise<MediaOwnerSubject | undefined> {
+  if (value == null) return undefined;
+  const raw = value as Record<string, unknown>;
+  if (typeof value !== 'object' || Array.isArray(value) || raw.kind !== 'project' || typeof raw.id !== 'string' || raw.id.trim().length === 0) {
+    throw new OpenwopError('validation_error', '`ownerSubject` MUST be `{kind: "project", id}`.', 400, { field: 'ownerSubject' });
+  }
+  const subject: MediaOwnerSubject = { kind: 'project', id: raw.id };
+  const notFound = (): OpenwopError => new OpenwopError('not_found', 'Owning project not found in this organization.', 404, {});
+  if ((await resolveSubjectOrg(tenantId, subject)) !== orgId) throw notFound();
+  if (!(await subjectWriteAllowed(tenantId, subject, caller))) throw notFound();
+  return subject;
+}
+
+/**
+ * ADR 1211 D5.1 — a per-request filter for library reads: may `subject` read this
+ * asset's project? Rows with no `ownerSubject` pass (the org gate at the door
+ * decided). The rule is `assetProjectReader`, the serve route's own, so a URL never
+ * leaks through a list the serve route would refuse.
+ */
+export function assetReadFilter(tenantId: string, subject: string | undefined): (a: Pick<MediaAsset, 'ownerSubject'>) => Promise<boolean> {
+  const reads = assetProjectReader(tenantId, subject);
+  return (a) => (a.ownerSubject ? reads(a.ownerSubject.id) : Promise.resolve(true));
+}
+
+/** Keep the rows `keep` admits, in order. */
+export async function filterReadableAssets<T extends Pick<MediaAsset, 'ownerSubject'>>(rows: T[], keep: (a: T) => Promise<boolean>): Promise<T[]> {
+  const verdicts = await Promise.all(rows.map((a) => keep(a)));
+  return rows.filter((_, i) => verdicts[i]);
+}
+
+/**
+ * ADR 1211 D5.1 — change (or clear, `null`) an asset's owning project. The route
+ * has checked `workspace:write` in the org; this checks `subjectWriteAllowed` on
+ * the new project and on the old one (an old project that no longer exists does
+ * not block: that is how a deleted project's assets are recovered, as
+ * `canWriteDocument` does), commits the library row, THEN re-stamps the byte row.
+ * A failed byte re-stamp is logged and left to the P2 backfill's library repair.
+ * Returns null when the asset is not in this org.
+ */
+export async function setAssetOwnerSubject(tenantId: string, orgId: string, assetId: string, value: unknown, caller: SubjectCaller): Promise<MediaAsset | null> {
+  const current = await getAsset(tenantId, orgId, assetId);
+  if (!current) return null;
+  const next = value === null ? undefined : await resolveAssetOwnerSubject(tenantId, orgId, value, caller);
+  if (current.ownerSubject && current.ownerSubject.id !== next?.id) {
+    const old = current.ownerSubject;
+    const oldExists = (await resolveSubjectOrg(tenantId, old)) !== null;
+    if (oldExists && !(await subjectWriteAllowed(tenantId, old, caller))) {
+      throw new OpenwopError('not_found', 'Asset not found.', 404, { assetId });
+    }
+  }
+  const result = await mutateAsset(tenantId, orgId, assetId, (a) => {
+    if (a.ownerSubject?.id === next?.id) return null;
+    const { ownerSubject: _old, ...rest } = a;
+    void _old;
+    return { ...rest, ...(next ? { ownerSubject: next } : {}), updatedAt: nowIso() };
+  });
+  if (!result) return null;
+  try {
+    await setMediaAssetOwner(tenantId, result.asset.serveToken, { orgId, ...(next ? { ownerSubject: next } : {}) }, 'any');
+  } catch (err) {
+    log.error('media_owner_restamp_failed', { tenantId, assetId, error: err instanceof Error ? err.message : String(err), note: 'the library row is right; the backfill repairs the byte row (ADR 1211 D5.1)' });
+  }
+  return result.asset;
 }
 
 /** MEDIA-CODE-5 / CS-DATA-8 — a dedup hit must not silently discard the
@@ -1445,6 +1554,9 @@ export interface MediaUsageRef {
 // DEBT-2 — tenant-indexed like `assets` (see the note there): reads are bounded
 // per-tenant marker scans; pre-index deployed rows heal via the one-time backfill.
 const usageRefs = new DurableCollection<MediaUsageRef>('media:usage', (u) => u.usageId, undefined, (u) => u.tenantId);
+declareCollection('media:usage', { // ADR 1169 P2
+  owner: 'media', description: 'One "used by" edge from a media asset to the page, campaign, brief or render that references it, with that document\'s label', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'reconciled on each save of the referencing document; deleted with the asset or the document' }, references: [{ field: 'assetId', target: 'media:asset', onDelete: 'cascade' }],
+});
 
 const usageKey = (assetId: string, refKind: string, refId: string): string => `musage:${assetId}:${refKind}:${refId}`;
 
@@ -1632,15 +1744,18 @@ function scoreAsset(a: MediaAsset, c: SelectCriteria, newestAt: string, oldestAt
  *  TERMINAL level is criteria-free (MEDIA-CODE-6 review: levels 3 and 4 were
  *  identical), so `needsAsset` now means "the library has no images at all",
  *  not "nothing matched" — there is always something to start from. */
-export async function selectAssets(tenantId: string, orgId: string, criteria: SelectCriteria): Promise<SelectResult> {
+export async function selectAssets(tenantId: string, orgId: string, criteria: SelectCriteria, readable?: (a: MediaAsset) => Promise<boolean>): Promise<SelectResult> {
   const limit = Math.max(1, Math.min(criteria.limit ?? 5, 20));
   // DEBT-2 — bounded (tenant, org) pool. Determinism is unaffected by marker
   // enumeration order: every ranking below sorts with full tiebreakers
   // (score → updatedAt → assetId), and the recency normalization depends only
   // on the pool's CONTENTS, which are identical.
-  const all = (await assetsForOrg(tenantId, orgId)).filter((a) =>
+  const pool = (await assetsForOrg(tenantId, orgId)).filter((a) =>
     a.contentType.startsWith('image/')
     && (!criteria.collectionId || a.collectionId === criteria.collectionId));
+  // ADR 1211 D5.1 — a project's private assets never enter the ranking for a
+  // caller who cannot read the project.
+  const all = readable ? await filterReadableAssets(pool, readable) : pool;
   if (all.length === 0) return { assets: [], fallbackLevel: 4, needsAsset: { criteria } };
 
   const times = all.map((a) => a.updatedAt).sort();

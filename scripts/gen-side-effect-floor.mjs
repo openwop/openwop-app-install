@@ -41,6 +41,12 @@
  * `scripts/lib/packNodeReach.mjs` owns the reach analysis and its failure
  * direction.
  *
+ * CORRECTED 2026-12-01 (ADR 1151): the subtraction above is a GLOBAL type policy
+ * and stays one. It is no longer the whole runtime policy for a pack node: the
+ * tarball loader honours an accepted module's explicit `role: "side-effect"`
+ * before this holdback, so a selected AI side-effect module is served, not run
+ * live. This generator still does not promote any AI typeId into its sets.
+ *
  * WHAT IT DOES ENFORCE, TODAY
  * ===========================
  * Every manifest node MUST declare a role from the closed taxonomy. A missing
@@ -123,6 +129,12 @@ function render(nodes) {
  * ADR 0572, not here: a build-only invariant forbids \`src/\` from referencing
  * it, and that guard matches the filename in ANY spelling, comments included.)
  *
+ * CORRECTED 2026-12-01 (ADR 1151): \`MANIFEST_FAST_PATH_SERVED\` is the GLOBAL
+ * static fast path. It is not the selected module's whole runtime policy: an
+ * accepted pack module's explicit \`role: "side-effect"\` is served even when its
+ * typeId is held back here, and current refusal/revocation admission precedes
+ * serving. A \`pure\` declaration cannot lower any floor.
+ *
  * Manifest census at generation time (${nodes.size} distinct typeIds):
 ${census}
  *
@@ -145,7 +157,8 @@ ${floor.map((t) => `  '${t}',`).join('\n')}
  *  \`core.storage.blob-put\`, ADR 0533's ten \`core.openwop.http.*\` senders).
  *
  *  A typeId ABSENT here is not "safe to re-execute" — it is "not yet served",
- *  and at runtime it still reaches an ADR 0531 seam and throws. */
+ *  and at runtime it still reaches an ADR 0531 seam and throws. Selected-module
+ *  runtime floors and current admission also apply (ADR 1151). */
 export const MANIFEST_FAST_PATH_SERVED: ReadonlySet<string> = new Set([
 ${served.map((t) => `  '${t}',`).join('\n')}
 ]);

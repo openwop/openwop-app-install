@@ -26,18 +26,21 @@
  * @see docs/adr/0038-per-agent-knowledge-memory.md
  */
 
+import { declareCollection } from './dataCatalog.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { AgentMemoryPort } from './agentDispatch.js';
 import { MEMORY_UNTRUSTED_TAG } from './agentDispatch.js';
 import { hasLegacyAutoExtractedPrefix, isUntrustedMemoryRow } from './memoryTrust.js';
-import { writeMemoryEntry, listMemoryEntries, getMemoryEntry, removeMemoryEntry, clearMemoryScope, buildHostSurfaceBundle } from './inMemorySurfaces.js';
+import { writeMemoryEntry, listMemoryEntries, getMemoryEntry, removeMemoryEntry, clearMemoryScope, buildHostSurfaceBundle, readWholeMemoryScope } from './inMemorySurfaces.js';
 import { embedText, effectiveEmbedDims } from '../aiProviders/localEmbedding.js';
 import { scrubSecretShaped } from './redactSecrets.js';
 import { DurableCollection } from './hostExtPersistence.js';
 import { type Subject, subjectScope, personSubject } from './subject.js';
 import { registerSubjectEraser } from './subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 import { subjectKeyForms, ERASED_USER_REF } from './subjectErasureRedaction.js';
 import { purgeNamespaceVectors } from './vector/vectorTenantPurge.js';
+import { localEmbedderId } from './vector/embedderIdentity.js';
 import { createLogger } from '../observability/logger.js';
 import { OpenwopError } from '../types.js';
 
@@ -117,6 +120,7 @@ async function persistAndIndex(
     await vector.upsert({
       namespace: scope,
       items: [{ id: row.id, vector: embedText(content, effectiveEmbedDims()), metadata: { content, contentTrust: trustOf(opts.tags, content) } }],
+      embedderId: localEmbedderId(effectiveEmbedDims()), // ADR 1184
     });
   } catch (err) {
     // ADR 0666 follow-up (`RCLWF-2`) — this was a BARE catch with no log, and the comment above
@@ -134,6 +138,94 @@ async function persistAndIndex(
     });
   }
   return { id: row.id, content, createdAt: row.createdAt };
+}
+
+/** ADR 1184 — `${tenantId}\u0000${scope}` re-indexed this process (see `reindexScopeOnce`). */
+const reindexedScopes = new Set<string>();
+
+/** ADR 1184 (review) — the stray-legacy sweep's page size and page cap per scope. */
+const LEGACY_SWEEP_BATCH = 500;
+const LEGACY_SWEEP_MAX_BATCHES = 20;
+
+/**
+ * ADR 1184 (review) — delete the scope's LEGACY vectors (no embedder id) that have no
+ * memory row behind them, so the scope stops raising `reembedNeeded` and the re-index
+ * is not repeated on every cold start. An unstamped query sees legacy rows only (the
+ * shared rule in `vector/embedderIdentity.ts`), so it pages exactly those rows; a
+ * stamped row is never returned. Tenant + namespace scoped by the surface itself.
+ * Bounded: at most `LEGACY_SWEEP_MAX_BATCHES` pages.
+ *
+ * ADR 1184 (grade-data VEC-1) — a vector is deleted only when its memory row is
+ * PROVABLY absent. `liveIds` reads the WHOLE scope (`readWholeMemoryScope`: no 500-row
+ * read cap, no TTL filter) and is called again immediately before every delete, so a
+ * row written after the re-index's own read is kept too. It throws rather than
+ * answering short, and a throw ends the sweep with nothing further deleted. The first
+ * version built the keep-set from `listMemoryEntries`, capped at 500 of a scope's
+ * 2000 rows, and permanently deleted the vectors of live rows 501–2000.
+ */
+async function sweepStrayLegacyVectors(
+  vector: VectorSurface,
+  scope: string,
+  liveIds: () => Promise<ReadonlySet<string>>,
+  dims: number,
+): Promise<number> {
+  let swept = 0;
+  for (let page = 0; page < LEGACY_SWEEP_MAX_BATCHES; page++) {
+    const res = await vector.query({ namespace: scope, vector: embedText('legacy-sweep', dims), topK: LEGACY_SWEEP_BATCH });
+    const matches = (res.matches ?? []) as Array<{ id?: unknown }>;
+    const candidates = matches.map((m) => m.id).filter((id): id is string => typeof id === 'string');
+    if (candidates.length === 0) break;
+    const live = await liveIds(); // point check: read the scope again right before deleting
+    const ids = candidates.filter((id) => !live.has(id));
+    if (ids.length > 0) {
+      await vector.delete({ namespace: scope, ids });
+      swept += ids.length;
+    }
+    if (matches.length < LEGACY_SWEEP_BATCH || ids.length === 0) break;
+  }
+  return swept;
+}
+
+/**
+ * ADR 1184 — re-embed a scope's durable memory rows under the current embedder id, at
+ * most once per scope per process, then delete the scope's legacy vectors that have no
+ * memory row (`sweepStrayLegacyVectors`), so the scope converges and the next process
+ * does not repeat it. True when anything changed. Best-effort: a failure leaves recall
+ * as it was, and a failed or partial scope read deletes nothing (grade-data VEC-1).
+ *
+ * The re-stamp reads EVERY row (`readWholeMemoryScope`), expired rows included: their
+ * vectors stay legacy otherwise and the sweep is not the place that decides expiry.
+ */
+async function reindexScopeOnce(tenantId: string, vector: VectorSurface, scope: string): Promise<boolean> {
+  const key = `${tenantId}\u0000${scope}`;
+  if (reindexedScopes.has(key)) return false;
+  reindexedScopes.add(key);
+  try {
+    const rows = await readWholeMemoryScope(tenantId, scope);
+    const dims = effectiveEmbedDims();
+    if (rows.length > 0) {
+      await vector.upsert({
+        namespace: scope,
+        items: rows.map((r) => ({ id: r.id, vector: embedText(r.content, dims), metadata: { content: r.content, contentTrust: trustOf(r.tags, r.content) } })),
+        embedderId: localEmbedderId(dims),
+      });
+    }
+    const liveIds = async (): Promise<ReadonlySet<string>> => {
+      const now = await readWholeMemoryScope(tenantId, scope);
+      return new Set([...rows, ...now].map((r) => r.id));
+    };
+    const swept = await sweepStrayLegacyVectors(vector, scope, liveIds, dims);
+    log.info('subject_memory_scope_reindexed', { tenantId, rows: rows.length, strayLegacyDeleted: swept });
+    return rows.length > 0 || swept > 0;
+  } catch (err) {
+    log.warn('subject_memory_scope_reindex_failed', { tenantId, error: err instanceof Error ? err.message : String(err) });
+    return false;
+  }
+}
+
+/** Test seam: forget which scopes this process re-indexed (a fresh process). */
+export function _resetSubjectMemoryReindexForTesting(): void {
+  reindexedScopes.clear();
 }
 
 /**
@@ -157,11 +249,18 @@ export function createSubjectMemoryPort(tenantId: string): AgentMemoryPort {
       // used on write (effectiveEmbedDims()) so cosine is valid.
       if (query && query.trim().length > 0) {
         try {
-          const res = await vector.query({
+          const ask = () => vector.query({
             namespace: scope,
             vector: embedText(query, effectiveEmbedDims()),
             topK: RAG_TOP_K,
+            embedderId: localEmbedderId(effectiveEmbedDims()), // ADR 1184
           });
+          let res = await ask();
+          // ADR 1184 — the scope holds rows written before embedder stamping (or at another
+          // width). They are no longer compared, so a note written before the upgrade would
+          // drop out of recall. Re-index the scope from its durable rows once per process
+          // (local hash: CPU only), then ask again.
+          if (res.reembedNeeded === true && await reindexScopeOnce(tenantId, vector, scope)) res = await ask();
           const matches = (res.matches ?? []) as Array<{ id?: unknown; metadata?: { content?: unknown; contentTrust?: unknown } }>;
           let ranked = matches
             .filter((m): m is { id?: unknown; metadata: { content: string; contentTrust?: unknown } } => typeof m.metadata?.content === 'string')
@@ -286,6 +385,10 @@ interface DurableNote {
 export const CLIENT_SUMMARY_TTL_DAYS = 180;
 
 const notesStore = new DurableCollection<DurableNote>('subject-memory:note', (r) => r.key);
+declareCollection('subject-memory:note', { // ADR 1169 P2
+  owner: 'host', description: 'A note the app remembers about a person, with its source and trust level', tenantKey: 'id-prefix', pii: ['content', 'scope', 'authoredBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the person removes it or is erased' },
+});
+
 
 /** Project a stored row's provenance + trust, honouring the legacy prefix for
  *  rows that predate ADR 0587 (fail-closed: legacy prefix ⇒ untrusted). */
@@ -322,6 +425,10 @@ export function normalizeFactText(text: string): string {
 
 interface ForgottenFact { key: string; tenantId: string; scope: string; hash: string; at: string }
 const forgottenStore = new DurableCollection<ForgottenFact>('subject-memory:forgotten', (r) => r.key, undefined, (r) => r.tenantId);
+declareCollection('subject-memory:forgotten', { // ADR 1169 P2
+  owner: 'host', description: 'A hash of a fact a person asked the app to forget, so it is not learned again', tenantKey: 'indexed', pii: ['scope'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept so the fact stays forgotten; removed when the person is erased' },
+});
+
 const factHashOf = (text: string): string => createHash('sha256').update(normalizeFactText(text)).digest('hex');
 
 /** Record that the person deleted this learned fact, so the extraction lane never re-learns it. */
@@ -603,6 +710,23 @@ export async function eraseSubjectMemory(tenantId: string, subjectKey: string): 
  *  reference). Called from the host-erasers boot step (host/hostSubjectErasers.ts). */
 export function registerSubjectMemoryErasure(): void {
   registerSubjectEraser(eraseSubjectMemory);
+  registerSubjectExporter(exportSubjectMemory, { mirrors: ['eraseSubjectMemory'] });
+}
+
+/** ADR 1170 — what the app remembers about the subject (durable notes) and the
+ *  memories they asked it to forget: the durable rows the eraser deletes, read
+ *  under every key form the eraser uses. */
+export async function exportSubjectMemory(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const scopes = [...new Set([...forms].map((f) => subjectMemoryScope(personSubject(f))))];
+  const notes: unknown[] = [];
+  const forgotten: unknown[] = [];
+  for (const scope of scopes) {
+    notes.push(...await notesStore.listByPrefix(notePrefix(tenantId, scope)));
+    forgotten.push(...await forgottenStore.listByPrefix(`${tenantId}:${scope}:`));
+  }
+  return { ...(notes.length ? { memoryNotes: notes } : {}), ...(forgotten.length ? { forgottenMemories: forgotten } : {}) };
 }
 
 /** ADR 0666 D2 follow-up — the outcome of a single-note removal.

@@ -28,15 +28,14 @@ import { CAS_RETRIES, entityEtag, etagHeader, parseIfMatch, staleWriteError } fr
 import { getAgentRegistry, type ResolvedAgentManifest } from '../executor/agentRegistry.js';
 import { createLogger } from '../observability/logger.js';
 import {
-  canonicalRequestDigest,
-  idempotencyLeaseMs,
+  claimIdempotentLedger,
   redactKey,
   type IdempotentEndpoint,
 } from '../host/idempotentResponse.js';
 import { idempotencyOutcomeOf, recordIdempotencyClaim } from '../observability/metricSeams.js';
 import { requireTenantWrite } from '../features/featureRoute.js';
 import { deleteCaptureSetting } from '../host/evals/toolBoundary.js';
-import { alignHead, currentRevision, onUserAgentDeleted, revisionContentKey, revisionForRecord, revisionOfContent } from '../host/userAgentRevisions.js';
+import { alignHead, currentRevision, onUserAgentDeleted, prepareUserAgentIdForCreate, revisionContentKey, revisionForRecord, revisionOfContent } from '../host/userAgentRevisions.js';
 
 const log = createLogger('routes.userAgents');
 
@@ -72,7 +71,7 @@ interface Deps {
 }
 
 /** ADR 0549 P0 — this route's entry in the ledger's closed endpoint union. */
-const AGENTS_ENDPOINT: IdempotentEndpoint = 'POST:/v1/host/openwop-app/agents';  // ADR 0812 KEEP: the persisted idempotency-key namespace (see idempotentResponse.ts)
+const AGENTS_ENDPOINT: IdempotentEndpoint = 'POST:/host/openwop-app/agents';  // canonical id; the persisted spelling is ADR 1194's LEGACY_LEDGER_NAMESPACE
 
 /* ADR 0549 P0 — the local `idempotencyBodyHashes` Map and `hashRequestBody`
  * are gone, and so is the reasoning that kept them here: "Kept local to this
@@ -89,6 +88,7 @@ export function registerUserAgentRoutes(app: Express, deps: Deps): void {
     // ADR 0549 P1 — hoisted above the try so the `finally` can release a claim
     // this handler won but never committed.
     let heldClaimToken: string | undefined;
+    let heldNamespace: string | undefined;
     let heldKey: string | undefined;
     let heldTenantId: string | undefined;
     try {
@@ -112,18 +112,19 @@ export function registerUserAgentRoutes(app: Express, deps: Deps): void {
       if (idempotencyKey) {
         heldKey = idempotencyKey;
         heldTenantId = tenantId;
-        const claim = await storage.claimIdempotentResponse({
+        const claim = await claimIdempotentLedger(storage, {
           tenantId,
           endpoint: AGENTS_ENDPOINT,
           key: idempotencyKey,
-          requestDigest: canonicalRequestDigest(req.body, AGENTS_ENDPOINT),
-          createdAt: new Date().toISOString(),
-          leaseMs: idempotencyLeaseMs(),
+          body: req.body,
         });
         // ADR 0556 P1 — same ledger counter as POST /v1/runs, same helper, so
         // the two participating endpoints cannot classify an outcome differently.
         recordIdempotencyClaim(AGENTS_ENDPOINT, idempotencyOutcomeOf(claim));
-        if (claim.outcome === 'claimed') heldClaimToken = claim.claimToken;
+        if (claim.outcome === 'claimed') {
+          heldClaimToken = claim.claimToken;
+          heldNamespace = claim.claimedAs; // ADR 1194 I1 — complete/release address THIS row
+        }
         if (claim.outcome === 'mismatch') {
           throw new OpenwopError(
             'idempotency_key_mismatch',
@@ -173,6 +174,15 @@ export function registerUserAgentRoutes(app: Express, deps: Deps): void {
           { agentId },
         );
       }
+      // RI-13 review — the id may be a deleted agent's (it is derived from the
+      // persona). Finish that agent's deleted cascade first, so the new agent
+      // inherits no approval, deployment or policy; refuse if it cannot finish.
+      try {
+        await prepareUserAgentIdForCreate(tenantId, agentId);
+      } catch (err) {
+        log.warn('user_agent_create_cascade_failed', { agentId, error: err instanceof Error ? err.message : String(err) });
+        throw new OpenwopError('service_unavailable', 'This agent name was used by a deleted agent whose cleanup has not finished. Try again in a few seconds.', 503, { agentId, reason: 'agent_deletion_pending' });
+      }
       const record: UserAgentRecord = {
         agentId,
         tenantId,
@@ -212,7 +222,7 @@ export function registerUserAgentRoutes(app: Express, deps: Deps): void {
       };
       // Persist the cached response under the idempotency key so a
       // same-key retry post-restart still returns the identical body.
-      if (idempotencyKey && heldClaimToken) {
+      if (idempotencyKey && heldClaimToken && heldNamespace) {
         // Guarded rather than asserted (`heldClaimToken!`): reaching here with
         // a key but no token would mean the claim returned something other
         // than `claimed`, and every such outcome above either returns or
@@ -220,7 +230,7 @@ export function registerUserAgentRoutes(app: Express, deps: Deps): void {
         // matches how `routes/runs.ts` writes the same block.
         await storage.completeIdempotentResponse({
           tenantId,
-          endpoint: AGENTS_ENDPOINT,
+          endpoint: heldNamespace,
           key: idempotencyKey,
           responseStatus: 201,
           responseBody: JSON.stringify(responseBody),
@@ -233,12 +243,12 @@ export function registerUserAgentRoutes(app: Express, deps: Deps): void {
     } catch (err) {
       next(err);
     } finally {
-      if (heldKey && heldClaimToken && heldTenantId) {
+      if (heldKey && heldClaimToken && heldTenantId && heldNamespace) {
         const key = heldKey;
         await storage
           .releaseIdempotentResponse({
             tenantId: heldTenantId,
-            endpoint: AGENTS_ENDPOINT,
+            endpoint: heldNamespace,
             key,
             claimToken: heldClaimToken,
           })
@@ -376,6 +386,8 @@ export function registerUserAgentRoutes(app: Express, deps: Deps): void {
       // partial-load), so calling it on a missing entry is safe.
       getAgentRegistry().remove(agentId, tenantId);
       // ADR 1014 P5 — its revisions (tenant IP) and its deployments go with it.
+      // A failure is recorded for retry by the default-window sweep, and the
+      // create route finishes it before reusing the id (RI-13 review).
       await onUserAgentDeleted(tenantId, agentId).catch((err: unknown) => {
         log.warn('user_agent_revision_purge_failed', { agentId, error: err instanceof Error ? err.message : String(err) });
       });

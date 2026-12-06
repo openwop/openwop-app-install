@@ -11,6 +11,14 @@
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { bootPlanningApp, makeClient, enableToggle, uniqEmail, type Client } from './planningHarness.js';
+import type { buildPortfolio } from '../src/features/priority-matrix/priorityMatrixService.js';
+import type { PriorityList } from '../src/features/priority-matrix/types.js';
+import type { KanbanCard } from '../src/host/kanbanService.js';
+import type { User } from '../src/features/users/usersService.js';
+import type { Organization } from '../src/host/accessControlService.js';
+
+/** `GET /priority-matrix/portfolio` — the service's own return shape. */
+type PortfolioRes = Awaited<ReturnType<typeof buildPortfolio>>;
 
 let BASE = '';
 let closeApp: () => Promise<void>;
@@ -26,7 +34,7 @@ const client = (): Client => makeClient(() => BASE);
 interface PortfolioItem { title: string; listName: string; inListRank: number; scoringModel: string; computedPriority: number }
 interface Portfolio { items: PortfolioItem[]; lists: Array<{ name: string }> }
 async function signup(c: Client, opts: { tenantId?: string } = {}): Promise<{ userId: string }> {
-  const r = await c.post('/host/openwop-app/test/login', { email: uniqEmail('pf'), ...(opts.tenantId ? { tenantId: opts.tenantId } : {}) });
+  const r = await c.post<{ user: User }>('/host/openwop-app/test/login', { email: uniqEmail('pf'), ...(opts.tenantId ? { tenantId: opts.tenantId } : {}) });
   expect(r.status, JSON.stringify(r.body)).toBe(201);
   return r.body.user;
 }
@@ -37,8 +45,8 @@ const HIGH = { 'strategic-alignment': 10, roi: 10, urgency: 10, 'compliance-risk
 const LOW = { 'strategic-alignment': 1, roi: 1, urgency: 1, 'compliance-risk': 1, cost: 10 };
 
 async function listWithScoredIdea(c: Client, orgId: string, listName: string, title: string, scores: Record<string, number>): Promise<void> {
-  const list = (await c.post(L, { orgId, name: listName, presetId: 'weighted' })).body;
-  const idea = (await c.post(`${L}/${encodeURIComponent(list.id)}/ideas`, { title })).body;
+  const list = (await c.post<PriorityList>(L, { orgId, name: listName, presetId: 'weighted' })).body;
+  const idea = (await c.post<KanbanCard>(`${L}/${encodeURIComponent(list.id)}/ideas`, { title })).body;
   await c.put(`${L}/${encodeURIComponent(list.id)}/ideas/${encodeURIComponent(idea.id)}/scores`, { scores });
 }
 
@@ -46,12 +54,12 @@ describe('priority-matrix portfolio (ADR 0060)', () => {
   it('merges ideas across the workspace’s lists, ranked by priority, with source + in-list rank', async () => {
     const owner = client();
     await signup(owner);
-    const orgId = (await owner.post('/host/openwop-app/orgs', { name: 'Acme' })).body.orgId;
+    const orgId = (await owner.post<Organization>('/host/openwop-app/orgs', { name: 'Acme' })).body.orgId;
     // LOW first: ranking has to beat insertion order to put List A's idea on top.
     await listWithScoredIdea(owner, orgId, 'List B', 'Bottom across all', LOW);
     await listWithScoredIdea(owner, orgId, 'List A', 'Top across all', HIGH);
 
-    const res = await owner.get(P);
+    const res = await owner.get<PortfolioRes>(P);
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     const pf = res.body as Portfolio;
     expect(pf.lists).toHaveLength(2);
@@ -69,10 +77,10 @@ describe('priority-matrix portfolio (ADR 0060)', () => {
   it('respects topN', async () => {
     const owner = client();
     await signup(owner);
-    const orgId = (await owner.post('/host/openwop-app/orgs', { name: 'Acme' })).body.orgId;
+    const orgId = (await owner.post<Organization>('/host/openwop-app/orgs', { name: 'Acme' })).body.orgId;
     await listWithScoredIdea(owner, orgId, 'L2', 'i2', LOW);
     await listWithScoredIdea(owner, orgId, 'L1', 'i1', HIGH);
-    const pf = (await owner.get(`${P}?topN=1`)).body as Portfolio;
+    const pf = (await owner.get<PortfolioRes>(`${P}?topN=1`)).body as Portfolio;
     expect(pf.items).toHaveLength(1);
     expect(pf.items[0].title, 'topN keeps the TOP item, not the first inserted').toBe('i1');
     expect(pf.lists).toHaveLength(2); // the rollup still reports both contributing lists
@@ -84,13 +92,13 @@ describe('priority-matrix portfolio (ADR 0060)', () => {
     await signup(owner, { tenantId });
     const member = client();
     const memberUser = await signup(member, { tenantId });
-    const orgA = (await owner.post('/host/openwop-app/orgs', { name: 'Alpha' })).body.orgId;
-    const orgB = (await owner.post('/host/openwop-app/orgs', { name: 'Bravo' })).body.orgId;
+    const orgA = (await owner.post<Organization>('/host/openwop-app/orgs', { name: 'Alpha' })).body.orgId;
+    const orgB = (await owner.post<Organization>('/host/openwop-app/orgs', { name: 'Bravo' })).body.orgId;
     await owner.post(`/host/openwop-app/test/orgs/${encodeURIComponent(orgA)}/members`, { displayName: 'M', subject: memberUser.userId, roles: ['editor'] });
     await listWithScoredIdea(owner, orgA, 'A-list', 'visible', HIGH);
     await listWithScoredIdea(owner, orgB, 'B-list', 'hidden', HIGH);
 
-    const pf = (await member.get(P)).body as Portfolio; // member reads only org A
+    const pf = (await member.get<PortfolioRes>(P)).body as Portfolio; // member reads only org A
     expect(pf.lists.map((l) => l.name)).toEqual(['A-list']);
     expect(pf.items.map((i) => i.title)).toEqual(['visible']);
   });

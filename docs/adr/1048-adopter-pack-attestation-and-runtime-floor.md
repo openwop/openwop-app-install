@@ -2,6 +2,15 @@
 
 Status: Accepted (David, steward, 2026-11-03)
 
+> **Accepted design correction, 2026-11-19 — ADR 1151.** D5's known-type exclusion
+> below must not suppress an actual selected dispatchable module's explicit
+> side-effect role. Only accepted registration may publish its runtime decision;
+> a host-shadowed candidate or refused owner is not that module. Existing hard
+> floors remain additive, and current refusal/revocation precedes replay
+> serving. The original D5 rationale/tests are retained as history and corrected
+> explicitly in the staged1151 implementation. No native acceptance or change
+> to trust, isolation or ADR0826 authority is claimed here.
+
 Designed by the `/architect` review of 2026-11-03 (adopter packs: trust and the
 replay floor, written for ADR 1031 P3 and future adopters). It amends **ADR 0555**
 (a new trust tier and the reach of "attestation by repo") and **ADR 0572** (a

@@ -23,7 +23,7 @@ import { randomUUID } from 'node:crypto';
 import type { Express } from 'express';
 import { createApp } from '../src/index.js';
 import type { Storage } from '../src/storage/storage.js';
-import { canonicalRequestDigest, idempotencyLeaseMs, RUNS_IDEMPOTENT_ENDPOINT } from '../src/host/idempotentResponse.js';
+import { claimIdempotentLedger, RUNS_IDEMPOTENT_ENDPOINT } from '../src/host/idempotentResponse.js';
 import { projectBoundId } from '../src/host/boundIdProjection.js';
 
 let app: Express;
@@ -66,14 +66,12 @@ describe('ADR 0812 P4 slice 4 — a replay re-mints its run links', () => {
   it('a row written BEFORE slice 2b (stored major-1 links, bare id) replays links that address the run', async () => {
     const key = `p44-legacy-${randomUUID()}`;
     const bare = randomUUID();
-    const claim = await storage.claimIdempotentResponse({
-      tenantId: TENANT, endpoint: RUNS_IDEMPOTENT_ENDPOINT, key,
-      requestDigest: canonicalRequestDigest(BODY, RUNS_IDEMPOTENT_ENDPOINT),
-      createdAt: new Date().toISOString(), leaseMs: idempotencyLeaseMs(),
-    });
+    // ADR 1194 I1 — planted through the one ledger helper, so the row lands
+    // where a real pre-slice-2b create left it (the persisted `/v1` namespace).
+    const claim = await claimIdempotentLedger(storage, { tenantId: TENANT, endpoint: RUNS_IDEMPOTENT_ENDPOINT, key, body: BODY });
     if (claim.outcome !== 'claimed') throw new Error(`plant: expected a fresh claim, got ${claim.outcome}`);
     const committed = await storage.completeIdempotentResponse({
-      tenantId: TENANT, endpoint: RUNS_IDEMPOTENT_ENDPOINT, key, claimToken: claim.claimToken,
+      tenantId: TENANT, endpoint: claim.claimedAs, key, claimToken: claim.claimToken,
       responseStatus: 201, runId: bare, updatedAt: new Date().toISOString(),
       // The measured pre-2b body; its major-1 links are the reason this test exists.
       responseBody: JSON.stringify({ runId: bare, status: 'pending', statusUrl: `${BASE}/v1/runs/${bare}`, eventsUrl: `${BASE}/v1/runs/${bare}/events` }),

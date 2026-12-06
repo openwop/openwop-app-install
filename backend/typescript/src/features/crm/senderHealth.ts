@@ -18,8 +18,10 @@
  * - Transactional mail is never paused: the breaker protects marketing reputation, and receipts
  *   and invitations must keep flowing.
  */
+import { declareCollection } from '../../host/dataCatalog.js';
 import { createHash } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { tombstoneSubjectFields } from '../../host/subjectFieldTombstone.js';
 import { registerKvAgeOut } from '../../host/kvAgeOut.js';
 import { listMembers } from '../../host/accessControlService.js';
 import { getNotificationEmitter } from '../../notifications/emitter.js';
@@ -42,7 +44,13 @@ export interface SenderState {
 }
 
 const days = new DurableCollection<DayCounts>('crm:sender-health-day', (d) => d.key, undefined, (d) => d.tenantId);
+declareCollection('crm:sender-health-day', { // ADR 1169 P2
+  owner: 'crm', description: 'Daily counts of sends, hard bounces and complaints for one sender org', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'no code prunes the daily counters' },
+});
 const seen = new DurableCollection<Seen>('crm:sender-health-seen', (s) => s.key, undefined, (s) => s.tenantId);
+declareCollection('crm:sender-health-seen', { // ADR 1169 P2
+  owner: 'crm', description: 'A dedup row so a redelivered bounce or complaint counts once, keyed by a hash of the address', tenantKey: 'indexed', pii: ['key'], erasure: 'eraser', retention: { kind: 'operational', days: 2 },
+});
 /**
  * CHAN-F19 (ADR 0464 §9) — the dedup row exists only to count a redelivered bounce once on
  * the same UTC day, so it is bounded: rows age out after SEEN_TTL_DAYS (a day of dedup plus
@@ -54,6 +62,14 @@ const seen = new DurableCollection<Seen>('crm:sender-health-seen', (s) => s.key,
 export const SEEN_TTL_DAYS = 2;
 registerKvAgeOut({ id: 'crm:sender-health-seen', prefix: 'hostext:crm:sender-health-seen:', ttlDays: SEEN_TTL_DAYS, timestampField: 'at', acceptIndexed: true });
 const states = new DurableCollection<SenderState>('crm:sender-state', (s) => s.key, undefined, (s) => s.tenantId);
+declareCollection('crm:sender-state', { // ADR 1169 P2
+  owner: 'crm', description: 'The send breaker state of one sender org: paused, why, the rates that tripped it and who resumed it', tenantKey: 'indexed', pii: ['resumedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per sender org; kept until changed' },
+});
+/** Census wave E (ADR 0464 §9) — the member who resumed a paused sender is erased:
+ *  `resumedBy` becomes the erased marker; the pause state is kept. */
+export async function eraseSenderStateResumers(tenantId: string, forms: ReadonlySet<string>): Promise<number> {
+  return tombstoneSubjectFields(states, (s) => s.key, tenantId, forms, ['resumedBy']);
+}
 
 const dayOf = (at: Date): string => at.toISOString().slice(0, 10);
 const dayKey = (tenantId: string, orgId: string, day: string): string => `${tenantId}::${orgId}::${day}`;
@@ -226,6 +242,9 @@ export async function resumeSender(tenantId: string, orgId: string, resumedBy: s
 
 interface Warmup { key: string; tenantId: string; orgId: string; firstSendDay: string }
 const warmups = new DurableCollection<Warmup>('crm:sender-warmup', (w) => w.key, undefined, (w) => w.tenantId);
+declareCollection('crm:sender-warmup', { // ADR 1169 P2
+  owner: 'crm', description: 'The first sending day of one sender org, for the warm-up ramp', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per sender org; written once' },
+});
 
 export function warmupRamp(): number[] {
   const raw = process.env.OPENWOP_EMAIL_WARMUP_RAMP;
@@ -253,4 +272,24 @@ export async function warmupRemaining(tenantId: string, orgId: string, now: Date
   const sentToday = (await days.get(dayKey(tenantId, orgId, today)))?.sent ?? 0;
   const tomorrow = new Date(Date.parse(`${today}T00:00:00Z`) + 86_400_000).toISOString();
   return { remaining: Math.max(0, cap - sentToday), day, cap, resumeAt: tomorrow };
+}
+
+/** ADR 1170 P2 — the read half of `scrubSenderStateResumer`: each paused sender
+ *  this person resumed (which org, when). Read only. */
+export async function senderResumesBy(tenantId: string, matches: (id: string) => boolean): Promise<Array<{ orgId: string; resumedBy: string; resumedAt?: string }>> {
+  return (await states.listForTenantIndexed(tenantId))
+    .filter((row) => row.tenantId === tenantId && typeof row.resumedBy === 'string' && matches(row.resumedBy))
+    .sort((a, b) => a.key.localeCompare(b.key))
+    .map((row) => ({ orgId: row.orgId, resumedBy: row.resumedBy ?? '', ...(row.resumedAt ? { resumedAt: row.resumedAt } : {}) }));
+}
+
+/** Data A+ assessment RI-2 — redact an erased member's id in `resumedBy`; the row
+ *  stays (the org's record). Called by the CRM member eraser. Returns rows changed. */
+export async function scrubSenderStateResumer(tenantId: string, matches: (id: string) => boolean, marker: string): Promise<number> {
+  let n = 0;
+  for (const row of await states.listForTenantIndexed(tenantId)) {
+    const v = row.resumedBy;
+    if (typeof v === 'string' && v !== marker && matches(v)) { await states.put({ ...row, resumedBy: marker }); n += 1; }
+  }
+  return n;
 }

@@ -22,6 +22,8 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { bootPlanningApp, makeClient, enableToggle, uniqEmail, type Client } from './planningHarness.js';
 import { getApproval } from '../src/host/approvalService.js';
+import type { Page } from '../src/features/cms/cmsService.js';
+import type { HostErrorEnvelope } from '../src/types.js';
 import { isCmsPublishSweepRunning } from '../src/features/cms/publishSweep.js';
 
 let BASE = '';
@@ -39,10 +41,13 @@ const client = (): Client => makeClient(() => BASE);
 const APPROVALS = '/host/openwop-app/approvals';
 const u = (orgId: string, s = ''): string => `/host/openwop-app/cms/orgs/${encodeURIComponent(orgId)}${s}`;
 
+/** `GET …/pages/:pageId/review` (cms/routes.ts): `review` is null when the page has none. */
+interface ReviewBody { review: { approvalId: string; status: string; awaitingAnotherApprover?: true } | null }
+
 async function signup(c: Client, tenantId: string): Promise<string> {
-  const r = await c.post('/host/openwop-app/test/login', { email: uniqEmail('cmsrv'), tenantId });
+  const r = await c.post<{ user: { userId: string } }>('/host/openwop-app/test/login', { email: uniqEmail('cmsrv'), tenantId });
   expect(r.status, JSON.stringify(r.body)).toBe(201);
-  return r.body.user.userId as string;
+  return r.body.user.userId;
 }
 const addMember = async (owner: Client, orgId: string, subject: string, roles: string[]): Promise<void> => {
   const r = await owner.post(`/host/openwop-app/test/orgs/${encodeURIComponent(orgId)}/members`, { displayName: 'M', subject, roles });
@@ -53,9 +58,9 @@ const addMember = async (owner: Client, orgId: string, subject: string, roles: s
 async function team(): Promise<{ tenantId: string; orgId: string; owner: Client; ownerId: string; admin: Client; adminId: string; editor: Client; editorId: string; viewer: Client }> {
   const tenantId = `org:cmsrv-${Date.now()}-${n++}`;
   const owner = client(); const ownerId = await signup(owner, tenantId);
-  const org = await owner.post('/host/openwop-app/orgs', { name: 'Acme' });
+  const org = await owner.post<{ orgId: string }>('/host/openwop-app/orgs', { name: 'Acme' });
   expect(org.status, JSON.stringify(org.body)).toBe(201);
-  const orgId = org.body.orgId as string;
+  const orgId = org.body.orgId;
   const admin = client(); const adminId = await signup(admin, tenantId); await addMember(owner, orgId, adminId, ['admin']);
   const editor = client(); const editorId = await signup(editor, tenantId); await addMember(owner, orgId, editorId, ['editor']);
   const viewer = client(); const viewerId = await signup(viewer, tenantId); await addMember(owner, orgId, viewerId, ['viewer']);
@@ -63,21 +68,21 @@ async function team(): Promise<{ tenantId: string; orgId: string; owner: Client;
 }
 
 async function submitted(c: Client, orgId: string, title: string, sections: unknown[] = [{ type: 'hero', data: { heading: title } }]): Promise<{ pageId: string; approvalId: string }> {
-  const created = await c.post(u(orgId, '/pages'), { title, sections });
+  const created = await c.post<Page>(u(orgId, '/pages'), { title, sections });
   expect(created.status, JSON.stringify(created.body)).toBe(201);
-  const pageId = created.body.pageId as string;
+  const pageId = created.body.pageId;
   const sub = await c.post(u(orgId, `/pages/${pageId}/submit`));
   expect(sub.status, JSON.stringify(sub.body)).toBe(200);
-  const review = await c.get(u(orgId, `/pages/${pageId}/review`));
+  const review = await c.get<ReviewBody>(u(orgId, `/pages/${pageId}/review`));
   expect(review.body.review?.status).toBe('pending');
-  return { pageId, approvalId: review.body.review.approvalId as string };
+  return { pageId, approvalId: review.body.review!.approvalId };
 }
 
 interface Notice { type: string; title: string; metadata?: { approvalId?: string; pageId?: string } }
 const noticesOf = async (c: Client, type: string): Promise<Notice[]> => {
-  const r = await c.get('/host/openwop-app/notifications');
+  const r = await c.get<{ notifications: Notice[] }>('/host/openwop-app/notifications');
   expect(r.status).toBe(200);
-  return (r.body.notifications as Notice[]).filter((x) => x.type === type);
+  return r.body.notifications.filter((x) => x.type === type);
 };
 
 describe('D3 — the reviewer is told, the author is told', () => {
@@ -135,26 +140,26 @@ describe('D4 — separation of duties under the gate', () => {
     const t = await team();
     const { pageId, approvalId } = await submitted(t.owner, t.orgId, 'Self review');
 
-    const header = await t.owner.post(u(t.orgId, `/pages/${pageId}/approve`));
+    const header = await t.owner.post<HostErrorEnvelope>(u(t.orgId, `/pages/${pageId}/approve`));
     expect(header.status, JSON.stringify(header.body)).toBe(403);
     expect(header.body?.details?.reason).toBe('separation-of-duties');
-    const claim = await t.owner.post(`${APPROVALS}/${approvalId}/claim`);
+    const claim = await t.owner.post<HostErrorEnvelope>(`${APPROVALS}/${approvalId}/claim`);
     expect(claim.status, JSON.stringify(claim.body)).toBe(403);
     expect(claim.body?.details?.reason).toBe('separation-of-duties');
     const review = await t.owner.post(`/host/openwop-app/reviews/${encodeURIComponent(`approval:${approvalId}`)}/actions/approve`, {});
     expect(review.status, JSON.stringify(review.body)).toBe(403);
     expect(JSON.stringify(review.body)).toContain('separation-of-duties');
-    expect((await t.owner.get(u(t.orgId, `/pages/${pageId}`))).body.status).toBe('in_review');
+    expect((await t.owner.get<Page>(u(t.orgId, `/pages/${pageId}`))).body.status).toBe('in_review');
     expect((await getApproval(approvalId))?.status, 'a refusal consumed the row').toBe('pending');
 
     // The editor is told up front, so it can show "waiting for another approver".
-    expect((await t.owner.get(u(t.orgId, `/pages/${pageId}/review`))).body.review.awaitingAnotherApprover).toBe(true);
-    expect((await t.admin.get(u(t.orgId, `/pages/${pageId}/review`))).body.review.awaitingAnotherApprover).toBeUndefined();
+    expect((await t.owner.get<ReviewBody>(u(t.orgId, `/pages/${pageId}/review`))).body.review!.awaitingAnotherApprover).toBe(true);
+    expect((await t.admin.get<ReviewBody>(u(t.orgId, `/pages/${pageId}/review`))).body.review!.awaitingAnotherApprover).toBeUndefined();
 
     // Positive control.
     const other = await t.admin.post(`${APPROVALS}/${approvalId}/claim`);
     expect(other.status, JSON.stringify(other.body)).toBe(200);
-    expect((await t.owner.get(u(t.orgId, `/pages/${pageId}`))).body.status).toBe('published');
+    expect((await t.owner.get<Page>(u(t.orgId, `/pages/${pageId}`))).body.status).toBe('published');
   });
 
   it('a second person\'s resubmit does not erase the first submitter (review H2)', async () => {
@@ -162,7 +167,7 @@ describe('D4 — separation of duties under the gate', () => {
     const t = await team();
     const { pageId, approvalId } = await submitted(t.owner, t.orgId, 'Two submitters');
     expect((await t.editor.post(u(t.orgId, `/pages/${pageId}/submit`))).status).toBe(200);
-    const self = await t.owner.post(`${APPROVALS}/${approvalId}/claim`);
+    const self = await t.owner.post<HostErrorEnvelope>(`${APPROVALS}/${approvalId}/claim`);
     expect(self.status, `the editor's resubmit laundered the owner's self-approval: ${JSON.stringify(self.body)}`).toBe(403);
     expect(self.body?.details?.reason).toBe('separation-of-duties');
   });
@@ -177,7 +182,7 @@ describe('D4 — separation of duties under the gate', () => {
     expect((await t.admin.post(u(t.orgId, `/pages/${pageId}/submit`))).status).toBe(200);
     const claim = await t.owner.post(`${APPROVALS}/${approvalId}/claim`);
     expect(claim.status, JSON.stringify(claim.body)).toBe(200);
-    expect((await t.owner.get(u(t.orgId, `/pages/${pageId}`))).body.status).toBe('published');
+    expect((await t.owner.get<Page>(u(t.orgId, `/pages/${pageId}`))).body.status).toBe('published');
   });
 
   it('self-REJECT is a withdrawal and stays allowed', async () => {
@@ -185,7 +190,7 @@ describe('D4 — separation of duties under the gate', () => {
     const t = await team();
     const { pageId, approvalId } = await submitted(t.owner, t.orgId, 'Withdraw');
     expect((await t.owner.post(`${APPROVALS}/${approvalId}/reject`, { note: 'Not ready' })).status).toBe(200);
-    expect((await t.owner.get(u(t.orgId, `/pages/${pageId}`))).body.status).toBe('draft');
+    expect((await t.owner.get<Page>(u(t.orgId, `/pages/${pageId}`))).body.status).toBe('draft');
   });
 
   it('with the gate OFF the submitter may approve (a direct publish is allowed anyway)', async () => {
@@ -194,17 +199,17 @@ describe('D4 — separation of duties under the gate', () => {
     const { pageId, approvalId } = await submitted(t.owner, t.orgId, 'Gate off');
     const self = await t.owner.post(`${APPROVALS}/${approvalId}/claim`);
     expect(self.status, JSON.stringify(self.body)).toBe(200);
-    expect((await t.owner.get(u(t.orgId, `/pages/${pageId}`))).body.status).toBe('published');
+    expect((await t.owner.get<Page>(u(t.orgId, `/pages/${pageId}`))).body.status).toBe('published');
   });
 
   it('a sole approver is never locked out', async () => {
     await enableToggle('cms-approval-gate', 'on');
     const tenantId = `org:cmsrv-solo-${Date.now()}-${n++}`;
     const owner = client(); await signup(owner, tenantId);
-    const org = await owner.post('/host/openwop-app/orgs', { name: 'Solo' });
+    const org = await owner.post<{ orgId: string }>('/host/openwop-app/orgs', { name: 'Solo' });
     const { pageId, approvalId } = await submitted(owner, org.body.orgId, 'Solo page');
     expect((await owner.post(`${APPROVALS}/${approvalId}/claim`)).status).toBe(200);
-    expect((await owner.get(u(org.body.orgId, `/pages/${pageId}`))).body.status).toBe('published');
+    expect((await owner.get<Page>(u(org.body.orgId, `/pages/${pageId}`))).body.status).toBe('published');
   });
 });
 
@@ -217,7 +222,7 @@ describe('D5 — the card discloses sections that resolve live (ADR 0594 D1)', (
     const row = await getApproval(approvalId);
     expect(row?.liveReferenceSections?.map((s) => s.type)).toEqual(['entityList']);
 
-    const page = (await t.owner.get(u(t.orgId, `/pages/${pageId}`))).body;
+    const page = (await t.owner.get<Page>(u(t.orgId, `/pages/${pageId}`))).body;
     const patched = await t.owner.patch(u(t.orgId, `/pages/${pageId}`), { sections: [{ type: 'hero', data: { heading: 'Hi' } }], expectedVersion: page.version });
     expect(patched.status, JSON.stringify(patched.body)).toBe(200);
     expect((await t.owner.post(u(t.orgId, `/pages/${pageId}/submit`))).status).toBe(200);
@@ -235,11 +240,11 @@ describe('D7 — the witnesses that would let a fail-open edit ship green', () =
     expect(JSON.stringify(forEditor.body)).not.toContain(approvalId);
     const forAdmin = await t.admin.get('/host/openwop-app/reviews');
     expect(JSON.stringify(forAdmin.body), 'positive control: the manager sees it').toContain(approvalId);
-    const act = await t.editor.post(`/host/openwop-app/reviews/${encodeURIComponent(`approval:${approvalId}`)}/actions/approve`, {});
+    const act = await t.editor.post<HostErrorEnvelope>(`/host/openwop-app/reviews/${encodeURIComponent(`approval:${approvalId}`)}/actions/approve`, {});
     // Existence-hiding: a row the caller may not see is a uniform 404, not a 403.
     expect(act.status, JSON.stringify(act.body)).toBe(404);
     expect(act.body?.error).toBe('not_found');
-    expect((await t.admin.get(u(t.orgId, `/pages/${pageId}`))).body.status).toBe('in_review');
+    expect((await t.admin.get<Page>(u(t.orgId, `/pages/${pageId}`))).body.status).toBe('in_review');
   });
 
   it('boot starts the scheduled-publish sweep', () => {

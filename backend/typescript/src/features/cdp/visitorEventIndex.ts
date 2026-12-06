@@ -3,6 +3,7 @@
  * CAS deletion fences absent primaries/forward rows too. No expiry is authority. */
 import { createHash, randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { canonicalize } from '../../host/auditChainService.js';
 import { OpenwopError } from '../../types.js';
 import { createLogger } from '../../observability/logger.js';
@@ -32,8 +33,17 @@ const digestOf = (eventType: string, payload: Record<string, unknown>): string =
 const refused = (): OpenwopError => new OpenwopError('conflict', 'Collected event is closed or changed; use a new event identity.', 409, { reason: 'collected_event_closed' });
 const log = createLogger('features.cdp.eventOwner');
 const index = new DurableCollection<ForwardRow>('cdp:visitor-event', (r) => r.key, undefined, (r) => r.tenantId);
+declareCollection('cdp:visitor-event', { // ADR 1169 P2
+  owner: 'cdp', description: 'The forward index from a hashed visitor to one collected event (legacy rows hold the plaintext visitor), or a deleted marker', tenantKey: 'indexed', pii: ['visitor', 'visitorHash'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'follows its collected event; a delete leaves a deleted marker row' },
+});
 const reverse = new DurableCollection<Receipt>('cdp:visitor-event-of', (r) => r.reservationId ?? r.eventId, undefined, (r) => r.tenantId);
+declareCollection('cdp:visitor-event-of', { // ADR 1169 P2
+  owner: 'cdp', description: 'The admission and deletion receipt of one collected event: state, payload digest, subject hashes, forward key and PII field names', tenantKey: 'indexed', pii: ['subjectHashes'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'a receipt never expires; a delete leaves it in state deleted as a fence' },
+});
 const backfilled = new DurableCollection<{ tenantId: string; at: string; format?: 'receipt-hash-v1' }>('cdp:visitor-index-built', (r) => r.tenantId, undefined, (r) => r.tenantId);
+declareCollection('cdp:visitor-index-built', { // ADR 1169 P2
+  owner: 'cdp', description: 'A per-tenant marker that the visitor event index backfill ran, with its format', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one marker row per tenant' },
+});
 export const collectedEvents = new DurableCollection<CollectedEvent | DeletedEvent>(
   'cdp:collected-event', (e) => e.eventId, undefined, (e) => e.tenantId, undefined,
   async (eventId) => {
@@ -42,6 +52,9 @@ export const collectedEvents = new DurableCollection<CollectedEvent | DeletedEve
     for (const row of await reverse.list()) if (row.eventId === eventId) await deleteCollectedEvent(row.tenantId, eventId);
   },
 );
+declareCollection('cdp:collected-event', { // ADR 1169 P2
+  owner: 'cdp', description: 'One raw CDP collected event of a tenant: event type, payload, PII field names and schema version, or a deleted tombstone', tenantKey: 'indexed', pii: ['payload'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges events older than it, and a delete leaves a tombstone row' },
+});
 // CHAN-F19 follow-up C (ADR 0464 §9) — the collected event payload holds the identity; eraseCdpCollectedEvents tombstones it.
 declarePiiFields('cdp:collected-event', ['payload'], { maskGloballyByFieldName: false });
 export function isLiveCollectedEvent(row: CollectedEvent | DeletedEvent): row is CollectedEvent { return !('deleted' in row); }
@@ -251,6 +264,34 @@ export async function eraseCollectedEventsForIdentity(tenantId: string, subjectK
     if (cleanup.state !== 'deleted') await finishProjectionCleanup(cleanup);
   }
   return ids.size;
+}
+/** ADR 1170 P2 — the read half of `eraseCollectedEventsForIdentity`, matched the
+ * SAME way (receipt subject hashes, then the primary scan for legacy ids): the
+ * live collected events of this identity in this tenant. A receipt whose primary
+ * no longer matches its digest is skipped (the eraser refuses it). The legacy
+ * forward-only projections the eraser also clears are reported as event type
+ * and time only: the event they point at may now be someone else's. Read only. */
+export async function collectedEventsForIdentity(tenantId: string, subjectKey: string): Promise<{ events: CollectedEvent[]; legacyProjections: { eventType?: string; at?: string }[] }> {
+  const subjects = new Set(collectedIdentityForms(subjectKey));
+  const hashes = new Set([...subjects].map((subject) => tombstoneId(tenantId, subject))); const ids = new Set<string>();
+  for (const receipt of await reverse.listByPrefix(`${tenantId}::`)) {
+    if (receipt.tenantId !== tenantId || receipt.projectionOnly || !receipt.subjectHashes?.some((hash) => hashes.has(hash))) continue;
+    const current = await collectedEvents.get(receipt.eventId);
+    if (current && isLiveCollectedEvent(current) && current.tenantId === tenantId && receipt.digest === digestOf(current.eventType, current.payload)) ids.add(receipt.eventId);
+  }
+  const events: CollectedEvent[] = [];
+  for (const row of await collectedEvents.list()) {
+    if (row.tenantId !== tenantId || !isLiveCollectedEvent(row)) continue;
+    if (ids.has(row.eventId) || collectedIdentityValues(row).flatMap(collectedIdentityForms).some((value) => subjects.has(value))) events.push(row);
+  }
+  events.sort((a, b) => a.at.localeCompare(b.at) || a.eventId.localeCompare(b.eventId));
+  const legacyProjections: { eventType?: string; at?: string }[] = [];
+  for (const row of await index.listByPrefix(`${tenantId}::`)) {
+    if (row.tenantId !== tenantId || row.visitorHash !== undefined || row.deleted || typeof row.visitor !== 'string' || !collectedIdentityForms(row.visitor).some((value) => subjects.has(value))) continue;
+    if (events.some((e) => e.eventId === row.eventId)) continue;
+    legacyProjections.push({ ...(row.eventType !== undefined ? { eventType: row.eventType } : {}), ...(row.at !== undefined ? { at: row.at } : {}) });
+  }
+  return { events, legacyProjections };
 }
 async function ensureBackfilled(tenantId: string): Promise<void> {
   if ((await backfilled.get(tenantId))?.format === 'receipt-hash-v1') return;

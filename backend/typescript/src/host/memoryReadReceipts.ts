@@ -26,6 +26,7 @@
  */
 import { createHash } from 'node:crypto';
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { getMemoryEntry } from './inMemorySurfaces.js';
 import { hasLegacyAutoExtractedPrefix } from './memoryTrust.js';
 import { MEMORY_UNTRUSTED_TAG, type AgentKnowledgeRetrieve, type AgentMemoryPort } from './agentDispatch.js';
@@ -57,6 +58,9 @@ export interface MemoryReadReceipt {
 
 const COLLECTION = 'agent-memory:read-receipt';
 const receipts = new DurableCollection<MemoryReadReceipt>(COLLECTION, (r) => r.key, undefined, (r) => r.tenantId);
+declareCollection('agent-memory:read-receipt', { // ADR 1169 P2
+  owner: 'host', description: 'One memory recall by a run node: the org, scope, recalled memory entry and knowledge-base chunk ids, their content hashes and when', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 90 }, references: [{ field: 'runId', target: 'run', onDelete: 'keep' }],
+});
 // Client off-boarding uses the tenant index; the existing age-out seam deletes
 // through this collection, including its markers (covered by the sweep test).
 registerKvAgeOut({ id: COLLECTION, prefix: `hostext:${COLLECTION}:`, ttlDays: RECEIPT_TTL_DAYS, timestampField: 'at', acceptIndexed: true });

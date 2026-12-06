@@ -421,10 +421,10 @@ FAKE
   cat > "$TMP/tbin/npx" <<'FAKE'
 #!/usr/bin/env bash
 case "$*" in
-  "-y hyvemind@0.2.0 gate")
+  "-y hyvemind@0.5.0 gate")
     npm run ci || exit $?
     git rev-parse 'HEAD^{tree}' > "$FAKE_DIR/evidence-tree" ;;
-  "-y hyvemind@0.2.0 evidence")
+  "-y hyvemind@0.5.0 evidence")
     [ "$(cat "$FAKE_DIR/evidence-tree")" = "$(git rev-parse 'HEAD^{tree}')" ] ;;
   "-y npm@10.9.8 ci") shift 2; exec npm "$@" ;;
   *) echo "unexpected npx invocation: $*" >&2; exit 2 ;;

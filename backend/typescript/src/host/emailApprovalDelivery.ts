@@ -18,12 +18,14 @@
  * payload bodies in the mail — title + message + links.
  */
 
+import { declareCollection } from './dataCatalog.js';
 import { DurableCollection } from './hostExtPersistence.js';
 import { createLogger } from '../observability/logger.js';
 import { makeEmailAdapter, resolveEmailProvider } from './emailAdapter.js';
 import type { Storage } from '../storage/storage.js';
 import { OpenwopError } from '../types.js';
 import { registerSubjectEraser } from './subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 import { subjectKeyForms } from './subjectErasureRedaction.js';
 import { signVoterBinding } from './interruptVoterBinding.js';
 import { listTenantMembers } from './accessControlService.js';
@@ -51,6 +53,10 @@ const prefs = new DurableCollection<EmailApprovalPref>(
   undefined,
   (p) => p.tenantId,
 );
+declareCollection('notify:email-approval-pref', { // ADR 1169 P2
+  owner: 'host', description: 'Whether one person gets approval requests by email, and the address to use', tenantKey: 'indexed', pii: ['userId', 'email'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'a setting; kept until changed or the person is erased' },
+});
+
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -85,6 +91,15 @@ export async function eraseSubjectEmailPrefs(tenantId: string, subjectKey: strin
 }
 export function registerEmailPrefErasure(): void {
   registerSubjectEraser(eraseSubjectEmailPrefs);
+  registerSubjectExporter(exportSubjectEmailPrefs, { mirrors: ['eraseSubjectEmailPrefs'] });
+}
+
+/** ADR 1170 — the subject's approval-email preferences: the rows the eraser deletes. */
+export async function exportSubjectEmailPrefs(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const rows = (await prefs.listByPrefix(`${tenantId}:`)).filter((r) => forms.has(r.userId));
+  return rows.length ? { approvalEmailPreferences: rows } : {};
 }
 
 /* ── delivery ───────────────────────────────────────────────────────────── */

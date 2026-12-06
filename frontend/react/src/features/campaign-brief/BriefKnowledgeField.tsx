@@ -5,6 +5,7 @@ import { SelectField } from '../../ui/Field.js';
 import { Button } from '../../ui/Button.js';
 import { Notice } from '../../ui/Notice.js';
 import { listCollections, type KbCollection } from '../kb/kbClient.js';
+import { useEffectiveAccess, isAdminCaller } from '../../client/useEffectiveAccess.js';
 
 type Collections = { kind: 'loading' } | { kind: 'failed' } | { kind: 'ready'; rows: KbCollection[] };
 
@@ -14,6 +15,9 @@ export function BriefKnowledgeField({ orgId, value, onChange }: { orgId: string;
   const { t } = useTranslation('campaign-brief');
   const [collections, setCollections] = useState<Collections>({ kind: 'loading' });
   const [attempt, setAttempt] = useState(0);
+  // ADR 1154 P4 — `/kb` is an admin-tier page. Offering it to someone who
+  // cannot open it is a dead end, so only an admin sees the link.
+  const isAdmin = isAdminCaller(useEffectiveAccess());
   useEffect(() => {
     let live = true;
     setCollections({ kind: 'loading' });
@@ -41,7 +45,7 @@ export function BriefKnowledgeField({ orgId, value, onChange }: { orgId: string;
       {collections.kind === 'ready' && unavailable ? <p className="muted u-fs-13">{t('knowledgeCollectionMissing')}</p> : null}
       {collections.kind === 'ready' && rows.length === 0 ? <p className="muted u-fs-13">{t('knowledgeCollectionsEmpty')}</p> : null}
       <div className="u-flex u-gap-2 u-items-center u-wrap">
-        <Link to={`/kb?org=${encodeURIComponent(orgId)}${value ? `&collection=${encodeURIComponent(value)}` : ''}`}>{t('knowledgeCollectionsManage')}</Link>
+        {isAdmin ? <Link to={`/kb?org=${encodeURIComponent(orgId)}${value ? `&collection=${encodeURIComponent(value)}` : ''}`}>{t('knowledgeCollectionsManage')}</Link> : null}
         {value ? <Button variant="link" onClick={() => onChange('')}>{t('knowledgeCollectionClear')}</Button> : null}
       </div>
     </div>

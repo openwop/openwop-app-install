@@ -33,7 +33,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { mkdtempSync } from 'node:fs';
 import { Ajv2020 } from 'ajv/dist/2020.js';
-import { corpusSchema } from './support/corpusSchema.js';
+import { corpusSchema, corpusSchemaId, registerCorpusSchemas } from './support/corpusSchema.js';
 import { openStorage } from '../src/storage/index.js';
 import type { Storage } from '../src/storage/storage.js';
 import { executeRun } from '../src/executor/executor.js';
@@ -44,6 +44,8 @@ import { configureSecretResolver } from '../src/byok/secretResolver.js';
 import { getNodeRegistry } from '../src/executor/nodeRegistry.js';
 import { initInMemorySurfaces } from '../src/host/inMemorySurfaces.js';
 import { detectAndRecordReplayDivergence } from '../src/executor/replayDivergence.js';
+import { projectV2Payload } from '../src/storage/v2PayloadProjection.js';
+import { projectV2RunIds } from '../src/host/v2Ids.js';
 import type { EventRecord, RunRecord } from '../src/types.js';
 import type { WorkflowDefinition } from '../src/executor/types.js';
 
@@ -85,16 +87,11 @@ const camel = (eventType: string): string =>
 // Register the WHOLE document so a `$defs` entry's internal `$ref`s (e.g.
 // `_errorObject`) still resolve — compiling a spread-out fragment loses that
 // context and throws at compile time rather than reporting a violation.
-const ajv = new Ajv2020({ strict: false, allErrors: true });
-// RFC 0165 §B — `runStarted.owner.subject` is `$ref: subject.schema.json`
-// (resolved against the payloads schema's `$id`); register it so the
-// `run.started` owner echo validates for real rather than failing to compile.
-ajv.addSchema(corpusSchema('subject.schema.json') as object);
-// loop row 3, P2 — interrupt.md §Events — `interrupt.requested` now reaches this run, and its def is a
-// `$ref` to the InterruptPayload schema; registered so it validates for real.
-ajv.addSchema(corpusSchema('credential-reference.schema.json') as object, 'credential-reference.schema.json');
-ajv.addSchema(corpusSchema('suspend-request.schema.json') as object);
-ajv.addSchema(SCHEMA, 'runEventPayloads');
+// Every v2 sibling is registered (RFC 0165 §B `subject.schema.json`, the
+// `interrupt.requested` InterruptPayload, and `ids.schema.json`, which nearly
+// every v2 def `$ref`s), so each def validates for real rather than failing to compile.
+const ajv = registerCorpusSchemas(new Ajv2020({ strict: false, allErrors: true }));
+
 
 /** Validate one event, treating envelope-carried fields as satisfied. */
 function violationsFor(event: { type: string; nodeId?: string; payload: unknown }): string[] {
@@ -108,7 +105,7 @@ function violationsFor(event: { type: string; nodeId?: string; payload: unknown 
   // is caught, not just an absent one. Required-field errors are reported via
   // `missing` above (which applies the envelope exemption), so they are dropped
   // here to avoid double-reporting the exempted ones.
-  const validate = ajv.getSchema(`runEventPayloads#/$defs/${key}`);
+  const validate = ajv.getSchema(corpusSchemaId('run-event-payloads.schema.json', `/$defs/${key}`));
   const typeErrors: string[] = [];
   if (validate) {
     validate(payload);
@@ -158,15 +155,27 @@ async function eventsFrom(workflowId: string, typeId: string): Promise<readonly 
   const run = await newRun(workflowId);
   const definition: WorkflowDefinition = { workflowId, nodes: [{ nodeId: 'n1', typeId }] };
   await executeRun(storage, run, definition);
-  return storage.listEvents(run.runId);
+  return v2Wire(await storage.listEvents(run.runId, { contract: 2 }));
 }
+
+/**
+ * RFC 0266 §D — what a major-2 reader actually receives: the contract-2 read
+ * (the era adapter's payload projection) with run-scoped ids bound to the
+ * tenant (`projectV2RunIds`, as `protocolVersion.ts` does on the way out).
+ * The flat v1 `$defs` this file used to read validated the STORED shape, i.e.
+ * the v1 wire, which answers 410 now (ADR 0812).
+ */
+function v2Wire<E extends { payload: unknown }>(events: readonly E[]): E[] {
+  return events.map((e) => ({ ...e, payload: projectV2RunIds(e.payload, TENANT) }));
+}
+const TENANT = 'demo';
 
 async function newRun(workflowId: string): Promise<RunRecord> {
   const now = new Date().toISOString();
   const run: RunRecord = {
     runId: `run-${Math.random().toString(36).slice(2, 10)}`,
     workflowId,
-    tenantId: 'demo',
+    tenantId: TENANT,
     status: 'pending',
     inputs: {},
     metadata: {},
@@ -220,21 +229,25 @@ describe('run-event payloads conform to run-event-payloads.schema.json', () => {
     // payload shipped unvalidated. It omitted BOTH required fields, and
     // `sourceRunId` has no envelope carrier: the envelope's `runId` is the
     // REPLAY run, so the event announced a divergence without saying from what.
+    // Ids long enough for the v2 id grammar (`ids.schema.json`: 16+ chars), which
+    // the v2 `replayDiverged` def `$ref`s; the v1 def took any string.
+    const SRC = 'run-src-0000000000000001';
+    const REP = 'run-rep-0000000000000001';
     const src: EventRecord[] = [
-      { eventId: 'a1', runId: 'src-1', sequence: 0, type: 'run.started', payload: {}, timestamp: '2026-01-01T00:00:00.000Z' },
-      { eventId: 'a2', runId: 'src-1', sequence: 1, type: 'node.started', nodeId: 'n1', payload: {}, timestamp: '2026-01-01T00:00:01.000Z' },
+      { eventId: 'evt-src-000000000001', runId: SRC, sequence: 0, type: 'run.started', payload: {}, timestamp: '2026-01-01T00:00:00.000Z' },
+      { eventId: 'evt-src-000000000002', runId: SRC, sequence: 1, type: 'node.started', nodeId: 'n1', payload: {}, timestamp: '2026-01-01T00:00:01.000Z' },
     ];
     const rep: EventRecord[] = [
-      { eventId: 'b1', runId: 'rep-1', sequence: 0, type: 'run.started', payload: {}, timestamp: '2026-01-01T00:00:00.000Z' },
-      { eventId: 'b2', runId: 'rep-1', sequence: 1, type: 'node.failed', nodeId: 'n1', payload: {}, timestamp: '2026-01-01T00:00:01.000Z' },
+      { eventId: 'evt-rep-000000000001', runId: REP, sequence: 0, type: 'run.started', payload: {}, timestamp: '2026-01-01T00:00:00.000Z' },
+      { eventId: 'evt-rep-000000000002', runId: REP, sequence: 1, type: 'node.failed', nodeId: 'n1', payload: {}, timestamp: '2026-01-01T00:00:01.000Z' },
     ];
     const appended: { type: string; payload: unknown }[] = [];
 
     const result = await detectAndRecordReplayDivergence(
-      { listEvents: async (runId) => (runId === 'src-1' ? src : rep) },
+      { listEvents: async (runId) => (runId === SRC ? src : rep) },
       { append: async (e) => { appended.push(e); } },
-      'src-1',
-      'rep-1',
+      SRC,
+      REP,
       0,
     );
 
@@ -242,9 +255,11 @@ describe('run-event payloads conform to run-event-payloads.schema.json', () => {
     const diverged = appended.find((e) => e.type === 'replay.diverged');
     expect(diverged, 'no replay.diverged event was appended').toBeDefined();
 
-    expect(violationsFor({ type: 'replay.diverged', payload: diverged!.payload })).toEqual([]);
+    // Validated as the v2 wire carries it (see `v2Wire`); the field checks below read the stored payload.
+    const wire = projectV2RunIds(projectV2Payload('replay.diverged', diverged!.payload, { runId: REP }, TENANT), TENANT);
+    expect(violationsFor({ type: 'replay.diverged', payload: wire })).toEqual([]);
     const p = diverged!.payload as Record<string, unknown>;
-    expect(p['sourceRunId']).toBe('src-1');
+    expect(p['sourceRunId']).toBe(SRC);
     expect(p['atSequence']).toBe(1);
     // Canonically `divergencePoint` is a RunEventType STRING (RFC 0027 §F); this
     // host emitted a numeric index under that name. Dropped rather than retained

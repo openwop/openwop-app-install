@@ -63,6 +63,14 @@ import { createForm } from '../src/features/forms/formsService.js';
 import { listFunnels } from '../src/features/funnels/funnelsService.js';
 import { listPages, getPage } from '../src/features/cms/cmsService.js';
 import { toWireRunId } from '../src/host/v2Ids.js';
+import type { GenerateFunnelResult } from '../src/features/funnels/generateService.js';
+
+/** `POST /host/openwop-app/workflows/from-chain` (routes/workflows.ts). */
+interface FromChainBody { workflowId: string; warnings?: string[] }
+/** `GET /runs/:runId`: the fields this file reads. */
+interface RunBody { status: string; error?: unknown }
+/** `GET …/funnels/orgs/:orgId/blueprints`: each blueprint carries its chain's JSON-Schema `parameters`. */
+interface BlueprintsBody { blueprints: Array<{ chainId: string; parameters: { required: string[] } }> }
 
 let BASE = '';
 let close: () => Promise<void>;
@@ -80,9 +88,9 @@ afterAll(async () => { await close(); });
 async function team() {
   const tenantId = `org:p2-${Date.now()}-${n++}`;
   const owner = makeClient(() => BASE);
-  const ownerId = (await owner.post(`${H}/test/login`, { email: uniqEmail('p2-o'), tenantId })).body.user.userId as string;
-  const orgA = (await owner.post(`${H}/orgs`, { name: 'Client A' })).body.orgId as string;
-  const orgB = (await owner.post(`${H}/orgs`, { name: 'Client B' })).body.orgId as string;
+  const ownerId = (await owner.post<{ user: { userId: string } }>(`${H}/test/login`, { email: uniqEmail('p2-o'), tenantId })).body.user.userId;
+  const orgA = (await owner.post<{ orgId: string }>(`${H}/orgs`, { name: 'Client A' })).body.orgId;
+  const orgB = (await owner.post<{ orgId: string }>(`${H}/orgs`, { name: 'Client B' })).body.orgId;
   const brief = await createBrief(tenantId, orgA, ownerId, { name: 'Watercolor guide', productName: 'Starter guide' } as never);
   await updateBrief(tenantId, brief.id, { status: 'confirmed' } as never);
   const fields = [{ key: 'email', label: 'Email', type: 'email', required: true }];
@@ -90,47 +98,47 @@ async function team() {
   const formB = await createForm({ tenantId, orgId: orgB, title: 'Other client form', fields, createdBy: ownerId });
   return { tenantId, owner, ownerId, orgA, orgB, briefId: brief.id, formA: formA.formId, formB: formB.formId };
 }
-const gen = (c: Client, orgId: string, body: Record<string, unknown>) => c.post(`${H}/funnels/orgs/${encodeURIComponent(orgId)}/generate`, body);
+const gen = (c: Client, orgId: string, body: Record<string, unknown>) => c.post<GenerateFunnelResult>(`${H}/funnels/orgs/${encodeURIComponent(orgId)}/generate`, body);
 
 /** A step sub-chain's failure reaches the parent as `subworkflow_child_failed`; the
  *  typed refusal is on the child run, which the parent's error names. */
 async function childError(c: Client, tenantId: string, parentError: unknown): Promise<string> {
   const child = /child run (\S+) terminated/.exec(JSON.stringify(parentError))?.[1];
   expect(child, JSON.stringify(parentError)).toBeTruthy();
-  return JSON.stringify((await c.get(`/runs/${toWireRunId(child!, tenantId)}`)).body?.error);
+  return JSON.stringify((await c.get<RunBody | undefined>(`/runs/${toWireRunId(child!, tenantId)}`)).body?.error);
 }
 
 async function settle(c: Client, tenantId: string, runId: string): Promise<{ status: string; error?: unknown }> {
   const wire = toWireRunId(runId, tenantId);
   // A run has no settle hook to await: poll its status until terminal.
-  await vi.waitFor(async () => { expect(['completed', 'failed', 'cancelled']).toContain((await c.get(`/runs/${wire}`)).body?.status); }, { timeout: 20_000, interval: 100 });
-  return (await c.get(`/runs/${wire}`)).body as { status: string; error?: unknown };
+  await vi.waitFor(async () => { expect(['completed', 'failed', 'cancelled']).toContain((await c.get<RunBody | undefined>(`/runs/${wire}`)).body?.status); }, { timeout: 20_000, interval: 100 });
+  return (await c.get<RunBody>(`/runs/${wire}`)).body;
 }
 
 describe('ADR 0948 P2 — the lead-magnet blueprint', () => {
   it('is listed with its own parameters (sub-chains are not) and instantiates through from-chain', async () => {
     const t = await team();
-    const list = await t.owner.get(`${H}/funnels/orgs/${encodeURIComponent(t.orgA)}/blueprints`);
+    const list = await t.owner.get<BlueprintsBody>(`${H}/funnels/orgs/${encodeURIComponent(t.orgA)}/blueprints`);
     expect(list.status).toBe(200);
-    const ids = (list.body.blueprints as Array<{ chainId: string }>).map((b) => b.chainId);
+    const ids = list.body.blueprints.map((b) => b.chainId);
     expect(ids).toContain(BLUEPRINT);
     expect(ids.filter((id) => id.startsWith('funnels.step.'))).toEqual([]);
-    const bp = (list.body.blueprints as Array<{ chainId: string; parameters: { required: string[] } }>).find((b) => b.chainId === BLUEPRINT)!;
+    const bp = list.body.blueprints.find((b) => b.chainId === BLUEPRINT)!;
     expect(bp.parameters.required).toEqual(expect.arrayContaining(['orgId', 'briefId', 'formId', 'name']));
 
-    const inst = await t.owner.post(`${H}/workflows/from-chain`, { chainId: BLUEPRINT, params: { orgId: t.orgA, briefId: t.briefId, formId: t.formA, name: 'Gallery copy' } });
+    const inst = await t.owner.post<FromChainBody>(`${H}/workflows/from-chain`, { chainId: BLUEPRINT, params: { orgId: t.orgA, briefId: t.briefId, formId: t.formA, name: 'Gallery copy' } });
     expect(inst.status, JSON.stringify(inst.body)).toBe(201);
     expect(inst.body.warnings ?? [], 'every typeId in the blueprint and its sub-chains must resolve on this host').toEqual([]);
     const owned = await t.owner.get(`${H}/workflows`);
-    expect(JSON.stringify(owned.body)).toContain(inst.body.workflowId as string);
+    expect(JSON.stringify(owned.body)).toContain(inst.body.workflowId);
 
     // ADR 1023 D2 — the gallery copy runs end to end, in the org it was made for.
     ai.mode = 'good';
-    const run = await t.owner.post('/runs', { workflowId: inst.body.workflowId, inputs: {} });
+    const run = await t.owner.post<{ runId: string }>('/runs', { workflowId: inst.body.workflowId, inputs: {} });
     expect(run.status, JSON.stringify(run.body)).toBe(201);
-    const wire = run.body.runId as string;
+    const wire = run.body.runId;
     const fin = await vi.waitFor(async () => {
-      const st = (await t.owner.get(`/runs/${wire}`)).body as { status: string; error?: unknown };
+      const st = (await t.owner.get<RunBody>(`/runs/${wire}`)).body;
       expect(['completed', 'failed', 'cancelled']).toContain(st.status);
       return st;
     }, { timeout: 20_000, interval: 100 });
@@ -146,7 +154,7 @@ describe('ADR 0948 P2 — the lead-magnet blueprint', () => {
     ai.mode = 'good';
     const r = await gen(t.owner, t.orgA, { blueprintId: BLUEPRINT, briefId: t.briefId, params: { formId: t.formA, name: 'Spring guide' } });
     expect(r.status, JSON.stringify(r.body)).toBe(201);
-    const final = await settle(t.owner, t.tenantId, r.body.runId as string);
+    const final = await settle(t.owner, t.tenantId, r.body.runId);
     expect(final.status, JSON.stringify(final.error)).toBe('completed');
 
     const funnels = await listFunnels(t.tenantId, t.orgA);
@@ -177,7 +185,7 @@ describe('ADR 0948 P2 — the lead-magnet blueprint', () => {
     ai.mode = 'good';
     const r = await gen(t.owner, t.orgA, { blueprintId: BLUEPRINT, briefId: t.briefId, params: { formId: t.formB, name: 'Wrong form' } });
     expect(r.status, JSON.stringify(r.body)).toBe(201);
-    const final = await settle(t.owner, t.tenantId, r.body.runId as string);
+    const final = await settle(t.owner, t.tenantId, r.body.runId);
     expect(final.status).toBe('failed');
     expect(await childError(t.owner, t.tenantId, final.error)).toContain('form_not_found');
     expect(await listFunnels(t.tenantId, t.orgA)).toEqual([]);
@@ -190,7 +198,7 @@ describe('ADR 0948 P2 — the lead-magnet blueprint', () => {
     const before = ai.calls.length;
     const r = await gen(t.owner, t.orgA, { blueprintId: BLUEPRINT, briefId: t.briefId, params: { formId: t.formA, name: 'Bad copy' } });
     expect(r.status, JSON.stringify(r.body)).toBe(201);
-    const final = await settle(t.owner, t.tenantId, r.body.runId as string);
+    const final = await settle(t.owner, t.tenantId, r.body.runId);
     ai.mode = 'good';
     expect(final.status).toBe('failed');
     expect(await childError(t.owner, t.tenantId, final.error)).toContain('structured_output_invalid');
@@ -205,18 +213,18 @@ describe('ADR 0948 P2 — the lead-magnet blueprint', () => {
     ai.mode = 'good';
     const r = await gen(t.owner, t.orgA, { blueprintId: BLUEPRINT, briefId: t.briefId, params: { formId: t.formA, name: 'Replay me' } });
     expect(r.status, JSON.stringify(r.body)).toBe(201);
-    expect((await settle(t.owner, t.tenantId, r.body.runId as string)).status).toBe('completed');
+    expect((await settle(t.owner, t.tenantId, r.body.runId)).status).toBe('completed');
     const pages = (await listPages(t.tenantId, t.orgA)).map((p) => p.pageId).sort();
     const funnels = (await listFunnels(t.tenantId, t.orgA)).map((f) => f.funnelId);
     expect(pages).toHaveLength(2);
     expect(funnels).toHaveLength(1);
 
-    const wire = toWireRunId(r.body.runId as string, t.tenantId);
-    const fork = await t.owner.post(`/runs/${wire}:fork`, { mode: 'replay' });
+    const wire = toWireRunId(r.body.runId, t.tenantId);
+    const fork = await t.owner.post<{ runId: string }>(`/runs/${wire}:fork`, { mode: 'replay' });
     expect(fork.status, JSON.stringify(fork.body)).toBe(201);
-    const forked = (fork.body as { runId: string }).runId;
+    const forked = fork.body.runId;
     const fin = await vi.waitFor(async () => {
-      const s = (await t.owner.get(`/runs/${forked}`)).body as { status: string; error?: unknown };
+      const s = (await t.owner.get<RunBody>(`/runs/${forked}`)).body;
       expect(['completed', 'failed', 'cancelled']).toContain(s.status);
       return s;
     }, { timeout: 20_000, interval: 100 });

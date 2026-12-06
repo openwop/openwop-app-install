@@ -26,6 +26,7 @@ import { deleteApprovalsForRoster } from './approvalService.js';
 import { deleteChart, getChart, putChart } from './orgChartService.js';
 import { unpinAgentsForTenant } from '../features/profiles/profilesService.js';
 import { deleteAgentProfile } from './agentProfileService.js';
+import { clearAgentToolAllowlistOverride } from './agentToolAllowlistService.js';
 import { clearMemoryScope } from './inMemorySurfaces.js';
 import { agentMemoryScope } from './agentMemoryAdapter.js';
 import { purgeNamespaceVectors } from './vector/vectorTenantPurge.js';
@@ -171,6 +172,14 @@ export async function deleteRosterMemberCascade(
       await broadcastAgentEviction(tenantId, chatAgentId);
     }
   }
+
+  // RI-11 — the ADR 0104 tool-allowlist overrides keyed by this member go with
+  // it: the rosterId's always, the chat agent's only when this cascade RETIRED
+  // it (a shared or pack agent still exists, and its override is live config).
+  // Left behind, a new agent minted under the same persona (same ids) inherited
+  // the deleted agent's tool grants. Host-internal, so a direct call.
+  await clearAgentToolAllowlistOverride(tenantId, rosterId);
+  if (chatAgentRetired && chatAgentId) await clearAgentToolAllowlistOverride(tenantId, chatAgentId);
 
   // ADR 0288 — fire the roster-lifecycle seam LAST so feature-owned refs the
   // host cascade cannot reach (scheduled chats, public widgets, advisory

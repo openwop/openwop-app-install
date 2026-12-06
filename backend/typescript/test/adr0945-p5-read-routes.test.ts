@@ -44,7 +44,7 @@ let call: ReturnType<typeof client>;
 
 async function asset(org: string, extra: { grounding?: unknown } = {}) {
   const b64 = Buffer.concat([Buffer.from(PNG, 'base64'), Buffer.from(`#${++n}`)]).toString('base64');
-  const s = await mediaStorage.put(TENANT, { contentBase64: b64, contentType: 'image/png' });
+  const s = await mediaStorage.put(TENANT, { owner: { orgId: TENANT }, contentBase64: b64, contentType: 'image/png' });
   const sha = createHash('sha256').update(Buffer.from(b64, 'base64')).digest('hex');
   return { a: await createAsset({ tenantId: TENANT, orgId: org, name: `a${n}.png`, contentType: 'image/png', sizeBytes: s.sizeBytes, storageRef: s.storageRef, serveToken: s.serveToken, uploadedBy: 'u', contentHash: sha, ...(extra.grounding ? { lineage: { generatedBy: 'ai', prompt: 'SECRET PROMPT TEXT' }, grounding: extra.grounding } : {}) }), sha };
 }

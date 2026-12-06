@@ -157,9 +157,9 @@
       "digest": "2d7826db1630a13a566dfbffd81542dc6fe0caab95d579ac8edc784902871d3f"
     },
     "core.openwop.ai": {
-      "version": "1.5.2",
+      "version": "1.6.1",
       "files": 49,
-      "digest": "6eb66562807bfb9b46000ef5ce84edff100908a5d993a9090376cfdcce1e669b"
+      "digest": "a30f91a3f89e1194d616368a17a350805cce674e4d0adad9d8c76f23e292628f"
     },
     "core.openwop.artifact-types": {
       "version": "1.0.0",
@@ -317,9 +317,9 @@
       "digest": "de337885ef410e4593b5518cac7014eb2b57946f306ecbacd5567947c7a0e749"
     },
     "feature.campaign-autopilot.nodes": {
-      "version": "1.2.0",
+      "version": "1.3.0",
       "files": 2,
-      "digest": "5e47bbfe96511d4e30d77e28c451e228d67d828d7ef886e53e43f24e6ebdcca9"
+      "digest": "2013714ce09a43833303690616fd50538ae5376b0cf2acbcae3dfd8798ae7f98"
     },
     "feature.campaign-brief.artifact-types": {
       "version": "1.0.0",
@@ -332,9 +332,9 @@
       "digest": "71afa972e9c8e58543c7ebf785420d180965272397a74904dbc9385e606c8ea4"
     },
     "feature.campaign-channels.nodes": {
-      "version": "1.20.0",
+      "version": "1.21.1",
       "files": 4,
-      "digest": "dc5732a0ff30233144d68791ce2a9e3c51234f2ea6b1bccc83460aa758ba94ff"
+      "digest": "a4f934e24f8f48a7953c058bf94ea21ce6e95946b3e322e364a4110088062d45"
     },
     "feature.campaign-connectors.nodes": {
       "version": "1.7.0",
@@ -877,9 +877,9 @@
       "digest": "a104b0d0ddd9d76dad2efa02ca267b42ca62a68094dc7c3436ed9d595676b8c7"
     },
     "vendor.openwop-app.campaign-studio.agents": {
-      "version": "1.2.0",
+      "version": "1.2.1",
       "files": 18,
-      "digest": "8b4aa2f978f2e18a376e4b14d98e1e7cbfd8fb7bc7280cc1ada2d3892c4f9414"
+      "digest": "31c91e3648a291d7cc7c736d7d9ab18562a094114b5d821d0e6beeaecfb543f1"
     },
     "vendor.openwop-app.career-agent.agents": {
       "version": "1.0.2",

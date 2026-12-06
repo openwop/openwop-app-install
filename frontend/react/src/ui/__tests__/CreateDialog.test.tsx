@@ -9,7 +9,7 @@ afterEach(cleanup);
  * busy / error / close cycle every page used to hand-roll: success closes it, a
  * failure keeps it open with the message inside, and submit is a real form submit.
  */
-function setup(onSubmit: () => Promise<void>, canSubmit = true) {
+function setup(onSubmit: () => Promise<void | false>, canSubmit = true) {
   const onClose = vi.fn();
   render(
     <CreateDialog title="New project" submitLabel="Create project" canSubmit={canSubmit} onSubmit={onSubmit} onClose={onClose} errorFallback="Could not create it.">
@@ -41,6 +41,16 @@ describe('CreateDialog', () => {
     await waitFor(() => expect(dialog.textContent).toContain('That name is taken.'));
     expect(onClose).not.toHaveBeenCalled();
     expect((submit as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('stays open with no dialog-level message when the page put the error on a field', async () => {
+    const onSubmit = vi.fn(async () => false as const);
+    const { onClose, submit, dialog } = setup(onSubmit);
+    fireEvent.click(submit);
+    await waitFor(() => expect((submit as HTMLButtonElement).disabled).toBe(false));
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(dialog.textContent).not.toContain('Could not create it.');
   });
 
   it('falls back to its own message when the failure carries none', async () => {

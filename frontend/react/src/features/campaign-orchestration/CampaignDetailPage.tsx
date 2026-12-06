@@ -34,13 +34,19 @@ import {
   FeatureDisabledError, CAMPAIGN_STATUSES, CAMPAIGN_STRATEGIST_AGENT,
   type MarketingCampaign, type CampaignStatus, type AdDispatch, type CampaignLinks, type CampaignProductRef, type LinkSection,
 } from './campaignStudioClient.js';
+import { BriefStepLinks, CreateBoard, PreflightChecklist } from './CampaignStepPanels.js';
 import { CAMPAIGN_STEPS, campaignStepPath, getCampaignProgress, isCampaignStep, type CampaignProgress, type CampaignStep } from './progressClient.js';
 
 const CommandSection = lazy(() => import('./CommandSection.js').then((m) => ({ default: m.CommandSection })));
 const CampaignVariantsSection = lazy(() => import('./CampaignVariantsSection.js').then((m) => ({ default: m.CampaignVariantsSection })));
 const AutopilotSection = lazy(() => import('../campaign-autopilot/AutopilotSection.js').then((m) => ({ default: m.AutopilotSection })));
+// ADR 1154 D8 — "Go live": the launch run's plan and button, on the Launch step.
+const GoLiveSection = lazy(() => import('../campaign-autopilot/GoLiveSection.js').then((m) => ({ default: m.GoLiveSection })));
 const AutonomyPolicyPanel = lazy(() => import('./autonomy/AutonomyPolicyPanel.js'));
 const VetoWindowsSection = lazy(() => import('./autonomy/VetoWindowsSection.js'));
+// ADR 1154 P5 — step depth. Each is lazy: a step's panel loads with its step.
+const CampaignReviewsSection = lazy(() => import('./CampaignReviewsSection.js').then((m) => ({ default: m.CampaignReviewsSection })));
+const ReallocationPlansPanel = lazy(() => import('../campaign-intel/ReallocationPlansPanel.js').then((m) => ({ default: m.ReallocationPlansPanel })));
 
 type TFn = ReturnType<typeof useTranslation>['t'];
 
@@ -151,6 +157,17 @@ function CampaignDetail({ campaignId, step }: { campaignId: string; step?: Campa
       </p>
       </> : null}
 
+      {guided && step === 'brief' && progress ? <BriefStepLinks briefId={campaign.briefId} step={progress.steps.find((s) => s.step === 'brief')} next={progress.next} /> : null}
+      {/* ADR 1154 correction (2026-12-04) — "Approve the message" led here and
+          the step had no approve control: the kernel's approval lived only in
+          the inbox and the chat. While the step needs a decision, the same
+          review cards the Review step draws are shown here too. */}
+      {guided && step === 'brief' && progress?.steps.find((s) => s.step === 'brief')?.state === 'needs-you' ? (
+        <Suspense fallback={<InlineState kind="loading" message={tc('loading')} />}>
+          <CampaignReviewsSection campaignId={campaign.id} onDecided={() => void loadProgress()} />
+        </Suspense>
+      ) : null}
+
       {!on('brief') ? null : campaign.kernel ? (
         <section className="surface-card u-mb-4">
           <div className="u-flex u-items-center u-gap-2 u-mb-2"><SparklesIcon size={16} aria-hidden /> <h2 className="u-m-0 u-fs-16">{t('kernelTitle')}</h2></div>
@@ -163,7 +180,9 @@ function CampaignDetail({ campaignId, step }: { campaignId: string; step?: Campa
         <Notice variant="info">{t('noKernel')} <Button variant="link" onClick={run}>{t('runWithStrategist')}</Button></Notice>
       )}
 
-      {on('create') ? (
+      {guided && step === 'create' && progress ? (
+        <CreateBoard progress={progress} reviewPath={campaignStepPath(campaign.id, 'review')} />
+      ) : on('create') ? (
       <section className="surface-card u-mb-4">
         <h2 className="u-mt-0 u-fs-16">{t('channelsTitle')}</h2>
         {campaign.channels.length === 0 ? <p className="muted">{t('noChannels')}</p> : (
@@ -179,17 +198,23 @@ function CampaignDetail({ campaignId, step }: { campaignId: string; step?: Campa
 
       {on('review') ? (
       <Suspense fallback={<InlineState kind="loading" message={tc('loading')} />}>
+        {guided && step === 'review' ? <CampaignReviewsSection campaignId={campaign.id} onDecided={() => void loadProgress()} /> : null}
         <VetoWindowsSection campaignId={campaign.id} />
         <AutonomyPolicyPanel scope={{ kind: 'campaign', campaignId: campaign.id }} />
       </Suspense>
       ) : null}
 
+      {guided && step === 'launch' && progress && !featureVisible('campaign-autopilot') ? <PreflightChecklist progress={progress} /> : null}
       {on('launch') && featureVisible('campaign-autopilot') ? <Suspense fallback={null}><AutopilotSection key={campaign.id} campaignId={campaign.id} /></Suspense> : null}
+      {on('launch') && featureVisible('campaign-autopilot') ? <Suspense fallback={null}><GoLiveSection key={campaign.id} campaignId={campaign.id} onStarted={() => void loadProgress()} /></Suspense> : null}
       {on('create') ? <Suspense fallback={null}><CommandSection key={campaign.id} campaignId={campaign.id} /></Suspense> : null}
       {on('create') && featureVisible('campaign-orchestration.variant-factory') ? <Suspense fallback={null}><CampaignVariantsSection key={campaign.id} campaignId={campaign.id} /></Suspense> : null}
+      {guided && step === 'measure' && featureVisible('campaign-intel') ? (
+        <Suspense fallback={null}><ReallocationPlansPanel orgId={campaign.orgId} campaignId={campaign.id} /></Suspense>
+      ) : null}
       {on('measure') ? <CampaignLedgerSection campaignId={campaign.id} /> : null}
 
-      {on('launch') ? <LaunchState t={t} campaign={campaign} /> : null}
+      {on('launch') ? <LaunchState t={t} campaign={campaign} creativeBriefsOn={featureVisible('creative-briefs')} /> : null}
 
       {on('plan') ? <LinkedWork t={t} links={links} linksFailed={linksFailed} onRetry={() => void loadLinks(campaign.id)} /> : null}
     </div>
@@ -453,7 +478,7 @@ function LinkedWork({ t, links, linksFailed, onRetry }: { t: TFn; links: Campaig
 /** Launch state (campaign gap plan §5B B5): where each enabled channel's output
  *  lands (drafts in the owning surface — this posture is deliberate, a human
  *  publishes there) + the REAL ads dispatch ledger (PAUSED platform campaigns). */
-function LaunchState({ t, campaign }: { t: TFn; campaign: MarketingCampaign }): JSX.Element {
+function LaunchState({ t, campaign, creativeBriefsOn }: { t: TFn; campaign: MarketingCampaign; creativeBriefsOn: boolean }): JSX.Element {
   const [dispatches, setDispatches] = useState<AdDispatch[] | null>(null);
   // R2 CO-SP-1 (Blocker) — a failed ledger read used to render "No live ad
   // dispatches yet", making real paused platform campaigns WITH BUDGETS
@@ -471,7 +496,10 @@ function LaunchState({ t, campaign }: { t: TFn; campaign: MarketingCampaign }): 
   const TARGETS: Record<string, { to: string; label: string } | undefined> = {
     landing_page: { to: '/cms', label: t('openCms') },
     email_sequence: { to: '/email', label: t('openEmail') },
-    creative_briefs: { to: '/documents', label: t('openDocuments') },
+    // ADR 1154 P4 — an approved creative_briefs draft becomes managed briefs on the
+    // Creative Briefs page (ADR 1020 D14), not a document. With that feature off
+    // there is no page to open, so the row carries no link.
+    creative_briefs: creativeBriefsOn ? { to: '/creative-briefs', label: t('openCreativeBriefs') } : undefined,
     social_posts: { to: '/documents', label: t('openDocuments') },
   };
 

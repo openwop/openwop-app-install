@@ -15,7 +15,8 @@ import { registerEvalsRoutes } from './routes.js';
 import { registerAgentEvalTools } from '../../host/evals/agentTools.js';
 import { buildAgentEvalsSurface } from '../../host/evals/surface.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
-import { eraseArenaRaterSubject } from './arena.js';
+import { registerSubjectExporter } from '../../host/subjectExport.js';
+import { eraseArenaRaterSubject, exportArenaRaterSubject } from './arena.js';
 
 export const evalsFeature: BackendFeature = {
   id: 'evals',
@@ -25,6 +26,7 @@ export const evalsFeature: BackendFeature = {
     registerAgentEvalTools();
     // ADR 0986 D6 — a verdict's rater is its only personal field (tombstoned).
     registerSubjectEraser(eraseArenaRaterSubject);
+    registerSubjectExporter(exportArenaRaterSubject, { mirrors: ['eraseArenaRaterSubject'] }); // ADR 1170 P2
   },
   // ADR 0889 WF-EV-11 — `ctx.features.evals` for `feature.evals.nodes.run-suite`.
   // The id is the `evals` toggle id, so the seam gates the toggle too.

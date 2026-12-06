@@ -43,8 +43,10 @@
  * would drift the first time someone edited one.
  */
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { registerSubjectEraser } from '../../../host/subjectErasure.js';
 import { subjectKeyForms } from '../../../host/subjectErasureRedaction.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../../host/subjectExport.js';
 
 /** Which submission tiers autopilot may use. `C` is never grantable (ADR 0541). */
 export type PolicyTier = 'A' | 'B';
@@ -99,6 +101,9 @@ const steering = new DurableCollection<AgentSteering>(
   undefined,
   (s) => s.tenantId,
 );
+declareCollection('job-search:steering', { // ADR 1169 P2
+  owner: 'job-search', description: 'One person\'s auto-apply steering: their goals in free text and their policy (roles, locations, score floor, caps, tiers), with the last editor', tenantKey: 'indexed', pii: ['subjectId', 'goals', 'updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per person, overwritten in place; deleted when the person is erased' },
+});
 
 export async function getSteering(tenantId: string, subjectId: string): Promise<AgentSteering> {
   const row = subjectId ? await steering.get(`${tenantId}:${subjectId}`) : null;
@@ -204,3 +209,31 @@ export async function eraseSubjectSteering(tenantId: string, subjectKey: string)
 }
 
 registerSubjectEraser(eraseSubjectSteering);
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectSteering`, read the SAME
+ * way (a point read of `${tenantId}:${form}` for each of `subjectKeyForms`).
+ *  - `jobSearchSteering`: the person's own steering row: goals, policy, times.
+ *    A legacy tenant-keyed row is included only when the person is its last
+ *    author (the one person `getSteering` would hand it to); the eraser deletes
+ *    it on anyone's erasure, but it is not anyone else's data to show.
+ * Reads the store directly, never `getSteering` (which adopts a legacy row, a
+ * write). Read only.
+ */
+export async function exportSubjectSteering(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const out: unknown[] = [];
+  const view = (r: AgentSteering, legacy: boolean): Record<string, unknown> => ({
+    ...(r.subjectId ? { subjectId: r.subjectId } : {}), ...(legacy ? { legacyTenantRow: true } : {}),
+    goals: r.goals, policy: r.policy, updatedBy: r.updatedBy, updatedAt: r.updatedAt,
+  });
+  for (const form of forms) {
+    const r = await steering.get(`${tenantId}:${form}`);
+    if (r && r.tenantId === tenantId && r.subjectId === form) out.push(view(r, false));
+  }
+  const legacy = await steering.get(tenantId);
+  if (legacy && legacy.tenantId === tenantId && !legacy.subjectId && forms.has(legacy.updatedBy)) out.push(view(legacy, true));
+  return out.length ? { jobSearchSteering: out } : {};
+}
+registerSubjectExporter(exportSubjectSteering, { mirrors: ['eraseSubjectSteering'] });

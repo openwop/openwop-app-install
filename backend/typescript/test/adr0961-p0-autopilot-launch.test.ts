@@ -147,7 +147,8 @@ beforeAll(async () => {
   storage = app.locals.storage;
   hostSuite = app.locals.hostSuite as HostAdapterSuite;
   await new Promise<void>((res) => { server = app.listen(0, '127.0.0.1', () => { BASE = `http://127.0.0.1:${(server.address() as AddressInfo).port}`; res(); }); });
-  for (const id of ['campaign-orchestration', 'campaign-autopilot']) await setToggle(id, true);
+  // ISS-060: the email channel's fixture needs Email on (default off), or the checklist blocks it.
+  for (const id of ['campaign-orchestration', 'campaign-autopilot', 'email']) await setToggle(id, true);
   const ws = await createWorkspace({ name: 'Northwind Agency', ownerSubject: 'oidc:ap-owner' });
   TENANT = ws.tenantId;
   const admin = await upsertFromPrincipal({ tenantId: TENANT, principalId: 'oidc:ap-admin', source: 'oidc' });
@@ -212,7 +213,7 @@ describe('ADR 0961 P0 — the preflight checklist', () => {
     const r = await call<{ preflight: { ready: boolean; items: Array<{ id: string; status: string; blocking: boolean; missing?: string[] }> } }>(adminCookie, 'GET', ap(ready.id, 'preflight'));
     expect(r.status).toBe(200);
     expect(r.body.preflight.ready).toBe(true);
-    expect(r.body.preflight.items.map((i) => i.id)).toEqual(['brief', 'brief-complete', 'brief-setup', 'goal']);
+    expect(r.body.preflight.items.map((i) => i.id)).toEqual(['brief', 'brief-complete', 'brief-setup', 'channel-features', 'goal']);
     expect(r.body.preflight.items.find((i) => i.id === 'brief-setup')).toMatchObject({ status: 'warn', blocking: false, missing: ['brand', 'kb'] });
     expect(r.body.preflight.items.find((i) => i.id === 'goal')).toMatchObject({ status: 'warn', blocking: false });
 

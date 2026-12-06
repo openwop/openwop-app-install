@@ -49,6 +49,7 @@ const toastError = vi.fn();
 
 vi.mock('../consentClient.js', async (orig) => ({
   ...(await orig<Record<string, unknown>>()),
+  listDsarRequests: vi.fn(async () => []),
   listOrgs: vi.fn(async () => [{ orgId: 'org-1', name: 'Acme' }]),
   getPolicy: vi.fn(async () => ({ policy: { tenantId: 't', regulatedRegions: [], defaultMode: 'opt-in' }, legalHold: null })),
   getAccess: vi.fn(async () => ({ canManage: true })), // ADR 0849 D1 — an admin by default
@@ -68,8 +69,8 @@ import { ConsentPage } from '../ConsentPage.js';
 async function mount(): Promise<HTMLInputElement> {
   render(<ConsentPage />);
   await act(async () => {});
-  await waitFor(() => expect(screen.getByLabelText(/subject key/i)).toBeTruthy());
-  return screen.getByLabelText(/subject key/i) as HTMLInputElement;
+  await waitFor(() => expect(screen.getAllByLabelText(/subject key/i)[0]!).toBeTruthy());
+  return screen.getAllByLabelText(/subject key/i)[0]! as HTMLInputElement;
 }
 const type = (el: HTMLElement, v: string): void => { fireEvent.change(el, { target: { value: v } }); };
 const click = (name: RegExp): void => { fireEvent.click(screen.getByRole('button', { name })); };

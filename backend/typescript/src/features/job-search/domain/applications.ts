@@ -19,8 +19,10 @@ import { computePriority } from '../../../host/weightedScoring.js';
 import { listBoardAdapters } from '../boards/adapters.js';
 import { createHash } from 'node:crypto';
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { collectPerOrg } from '../../../host/featureDataExport.js';
 import { registerSubjectEraser } from '../../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../../host/subjectExport.js';
 import { subjectKeyForms } from '../../../host/subjectErasureRedaction.js';
 
 /** The pipeline every application lands on. `non-revenue` by construction — a
@@ -130,6 +132,9 @@ const pipelineBindings = new DurableCollection<PipelineBinding>(
   undefined,
   (b) => b.tenantId,
 );
+declareCollection('job-search:pipeline-binding', { // ADR 1169 P2
+  owner: 'job-search', description: 'Which CRM pipeline is the job-search application pipeline for one org', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per org, rebound when its pipeline is gone' },
+});
 
 /** The bound application pipeline, or null. Resolves the ID binding first;
  *  falls back to the name for legacy tenants and self-heals the binding. */
@@ -396,3 +401,40 @@ export async function eraseSubjectApplications(tenantId: string, subjectKey: str
 }
 
 registerSubjectEraser(eraseSubjectApplications);
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectApplications`, matched
+ * the SAME way (each org's application pipeline through the read-only lookup,
+ * deals whose `createdBy` is in `subjectKeyForms`). Never provisions a pipeline.
+ *  - `jobApplications`: each application the person created: deal id, org, title,
+ *    stage, status, amount and currency, the job custom fields (posting URL,
+ *    board, match score and reason, applied time, résumé variant), times, the
+ *    owner masked as `other-participant` when someone else holds it, and the
+ *    parsed posting digest.
+ * Left out: the linked CRM company and contact ids (the CRM exporter's rows).
+ * Read only.
+ */
+export async function exportSubjectApplications(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const rows = await collectPerOrg(tenantId, async (orgId) => {
+    const pipeline = await findApplicationPipelineReadOnly(tenantId, orgId);
+    if (!pipeline) return [];
+    const out: unknown[] = [];
+    for (const d of await listDeals(tenantId, orgId, { pipelineId: pipeline.pipelineId })) {
+      if (d.tenantId !== tenantId || !forms.has(d.createdBy)) continue;
+      const digest = (await jobDigests.get(`${tenantId}:${d.dealId}:1`)) ?? null;
+      out.push({
+        dealId: d.dealId, orgId, title: d.title, stageId: d.stageId, status: d.status ?? 'open',
+        ...(d.amount !== undefined ? { amount: d.amount } : {}), ...(d.currency ? { currency: d.currency } : {}),
+        customFields: d.customFields, createdBy: d.createdBy,
+        ...(d.owner !== undefined ? { owner: forms.has(d.owner) ? d.owner : 'other-participant' } : {}),
+        createdAt: d.createdAt, updatedAt: d.updatedAt,
+        ...(digest ? { digest } : {}),
+      });
+    }
+    return out;
+  });
+  return rows.length ? { jobApplications: rows } : {};
+}
+registerSubjectExporter(exportSubjectApplications, { mirrors: ['eraseSubjectApplications'] });

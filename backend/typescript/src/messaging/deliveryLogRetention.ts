@@ -25,6 +25,7 @@ import { hostExtStorage } from '../host/hostExtPersistence.js';
 import { listHeldTenantsFrom } from '../host/retentionHold.js';
 import { registerDefaultWindowSweep, type PurgeOutcome } from '../host/retentionPurger.js';
 import { registerSubjectEraser, type SubjectEraseReport } from '../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../host/subjectExport.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 export const DELIVERY_LOG_RETENTION_DEFAULT_DAYS = 7;
@@ -48,8 +49,33 @@ export async function eraseRelayDeliveryLogSubject(tenantId: string, subjectKey:
   return { rowsTouched: await hostExtStorage().deleteDeliveryLogForConversation(tenantId, subjectKey) };
 }
 
+/** `listDeliveryLog` clamps at 1000 rows, newest first. */
+const EXPORT_LOG_LIMIT = 1000;
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseRelayDeliveryLogSubject`,
+ * matched the SAME way (this tenant's rows whose `conversation_id` is exactly the
+ * key: an external person by their chat id).
+ *  - `relayDeliveryLogAsContact`: channel, direction, status, when, and the
+ *    device. The free-text `detail` is left out. Read newest first up to 1000
+ *    rows across the tenant (the log ages out after 7 days);
+ *    `relayDeliveryLogAsContactCapped` says when that cap was reached.
+ * Read only.
+ */
+export async function exportRelayDeliveryLogSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const log = await hostExtStorage().listDeliveryLog({ tenantId, limit: EXPORT_LOG_LIMIT });
+  const out = log.filter((r) => r.tenantId === tenantId && r.conversationId === subjectKey)
+    .map((r) => ({ logId: r.logId, ...(r.relayId ? { relayId: r.relayId } : {}), channel: r.channel, direction: r.direction, conversationId: r.conversationId, status: r.status, at: r.at }));
+  return {
+    ...(out.length ? { relayDeliveryLogAsContact: out } : {}),
+    ...(log.length >= EXPORT_LOG_LIMIT ? { relayDeliveryLogAsContactCapped: [{ limit: EXPORT_LOG_LIMIT }] } : {}),
+  };
+}
+
 /** Called from `host/hostSubjectErasers.ts` (rows are written with the feature off too). */
 export function registerRelayDeliveryLogLifecycle(): void {
   registerSubjectEraser(eraseRelayDeliveryLogSubject);
+  registerSubjectExporter(exportRelayDeliveryLogSubject, { mirrors: ['eraseRelayDeliveryLogSubject'] });
   registerDefaultWindowSweep({ feature: 'messaging-delivery-log', sweep: (nowMs) => sweepExpiredRelayDeliveryLog(nowMs) });
 }

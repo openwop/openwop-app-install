@@ -21,6 +21,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { openSqliteStorage } from '../src/storage/sqlite/index.js';
 import type { Storage } from '../src/storage/storage.js';
+import { RUN_CHILD_TENANT_TABLES, PARENT_TENANT_TABLES } from '../src/storage/auditTenant.js';
 
 /** Same exemption as the GEN-5 guard: a key-only cache with no run linkage. */
 const EXEMPT = new Set(['idempotency']);
@@ -43,7 +44,11 @@ function setup(): { storage: Storage; db: Database.Database; childTables: string
   const tables = (db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'`).all() as Array<{ name: string }>).map((r) => r.name);
   const childTables = tables.filter((t) => {
     const cols = colsOf(t).map((c) => c.name);
-    return t !== 'runs' && cols.includes('run_id') && !cols.includes('tenant_id') && !EXEMPT.has(t);
+    // ADR 1165: the run's own child tables gained a DESCRIPTIVE `tenant_id`; they are
+    // still destroyed with their run, so they stay in the witness.
+    // ADR 1185 ISO-9: so did `effect_escape_ledger` (a parent-tenant table).
+    const runChild = (RUN_CHILD_TENANT_TABLES as readonly string[]).includes(t) || (PARENT_TENANT_TABLES as readonly string[]).includes(t);
+    return t !== 'runs' && cols.includes('run_id') && (runChild || !cols.includes('tenant_id')) && !EXEMPT.has(t);
   });
 
   // A NOT NULL column gets a type-shaped filler; nullable columns are left out.

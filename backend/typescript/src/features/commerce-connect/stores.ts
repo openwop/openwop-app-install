@@ -8,6 +8,7 @@
  * module (acyclic by construction); `connectService.ts` is the stable public
  * facade — external import sites are unchanged.
  */
+import { declareCollection } from '../../host/dataCatalog.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { resolveSecret } from '../../byok/secretResolver.js';
 import { OpenwopError } from '../../types.js';
@@ -61,6 +62,9 @@ const isSeller = (p: unknown): SellerAccount | null => {
 
 
 export const sellers = new DurableCollection<SellerAccount>('commerce-connect:seller', (s) => s.tenantId, isSeller, (s) => s.tenantId);
+declareCollection('commerce-connect:seller', { // ADR 1169 P2
+  owner: 'commerce-connect', description: 'The Stripe Connect seller account of a workspace: account id, onboarding state, charge and payout flags, region and mode', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'a Stripe Connect binding kept as a money record; erasure.ts exempts it as tenant-keyed financial data, so only tenant teardown reclaims it' },
+});
 
 /**
  * ADR 0948 P0b (David, 2026-10-19, #5038) — each CLIENT org of an agency workspace
@@ -72,6 +76,9 @@ export const sellers = new DurableCollection<SellerAccount>('commerce-connect:se
 export const clientSellers = new DurableCollection<SellerAccount>(
   'commerce-connect:client-seller', (s) => `${s.tenantId}::${s.orgId ?? ''}`, isSeller, (s) => s.tenantId,
 );
+declareCollection('commerce-connect:client-seller', { // ADR 1169 P2
+  owner: 'commerce-connect', description: 'The Stripe Connect seller account of one client org of an agency workspace, keyed by tenant and org', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'a Stripe Connect binding for a client org; removed only by the seller remove path or tenant teardown' },
+});
 
 /** Which seller: the tenant's own (`orgId` absent) or a client org's. */
 export interface SellerRef { tenantId: string; orgId?: string }
@@ -112,6 +119,9 @@ export function sellerRows(ref: SellerRef): {
 export const accountIndex = new DurableCollection<SellerAccountIndex>(
   'commerce-connect:seller-by-account', (r) => r.stripeAccountId, undefined, (r) => r.tenantId,
 );
+declareCollection('commerce-connect:seller-by-account', { // ADR 1169 P2
+  owner: 'commerce-connect', description: 'The reverse index from a Stripe Connect account id to the seller tenant and org that own it, read by the webhook path', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'the immutable account binding of ADR 0576; changes only by explicit dissolution' },
+});
 
 // DELIBERATELY NOT retention-purged and NOT tenant-indexed (the ADR 0380
 // billing:webhook-event posture, adopted verbatim): this is a money-critical
@@ -119,6 +129,9 @@ export const accountIndex = new DurableCollection<SellerAccountIndex>(
 // rows are tiny, and the claim happens BEFORE tenant resolution so no tenantId
 // exists to index by. Grade-data pass 2026-07-17 records this as accepted.
 export const seenEvents = new DurableCollection<SeenConnectEvent>('commerce-connect:webhook-event', (e) => e.key);
+declareCollection('commerce-connect:webhook-event', { // ADR 1169 P2
+  owner: 'commerce-connect', description: 'A processed Stripe Connect webhook event id, the dedup claim against redelivery', tenantKey: 'host-global', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'a money-critical dedup ledger deliberately never purged, since purging a claim reopens the Stripe redelivery window' },
+});
 
 
 // ── GEN-CC-1 — the `anon:` fold guard, ONE predicate for all four lanes ──────
@@ -196,6 +209,9 @@ export interface SellerPayout {
 
 
 export const payouts = new DurableCollection<SellerPayout>('commerce-connect:payout', (p) => p.payoutId, undefined, (p) => p.tenantId);
+declareCollection('commerce-connect:payout', { // ADR 1169 P2
+  owner: 'commerce-connect', description: 'A Stripe Connect payout to a seller workspace or client org: amount, currency, status and arrival date', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'a settlement record kept for accounting; erasure.ts exempts it as money truth' },
+});
 
 
 // ══ Phase 2 — paid listings · fee config · destination-charge purchase ════════
@@ -317,6 +333,9 @@ export interface FeeConfig { key: string; applicationFeePct: number; updatedAt: 
 
 
 export const paidListings = new DurableCollection<PaidListing>('commerce-connect:paid-listing', (l) => l.packName, undefined, (l) => l.sellerTenantId);
+declareCollection('commerce-connect:paid-listing', { // ADR 1169 P2
+  owner: 'commerce-connect', description: 'The pricing extension of a marketplace listing: lane, price, payment url, approval state and note, and lifecycle state with the operator who set it', tenantKey: 'indexed', pii: ['stateMeta.by'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the live listing; deleted when the seller releases it and kept when dissolved; erasure anonymizes the operator id in stateMeta' },
+});
 // MPL-7 — TENANT-INDEXED, and this one was reachable by NOTHING. It had no
 // `tenantOf`, and its row type has no field literally named `tenantId`, so
 // `purgeTenantRows`'s `jsonTenantId` fallback skipped it too: no eraser, no
@@ -324,6 +343,9 @@ export const paidListings = new DurableCollection<PaidListing>('commerce-connect
 // `by` and operator free text in `reason`. Every dissolution added a row that no
 // mechanism in the app could ever remove.
 export const listingTombstones = new DurableCollection<ListingTombstone>('commerce-connect:listing-tombstone', (t) => t.packName, undefined, (t) => t.sellerTenantId);
+declareCollection('commerce-connect:listing-tombstone', { // ADR 1169 P2
+  owner: 'commerce-connect', description: 'The audit row of an operator dissolution of a listing: pack name, seller, operator, time and reason; it carries the 90-day re-claim cooldown', tenantKey: 'indexed', pii: ['by'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per pack name, overwritten by the next dissolution and never deleted; erasure anonymizes the operator id' },
+});
 
 /** ADR 0574 P3 — the ONE lifecycle read. Absent ⇒ active. */
 export const listingState = (l: PaidListing): ListingState => l.state ?? 'active';
@@ -349,12 +371,18 @@ export async function bindSellerAccount(tenantId: string, stripeAccountId: strin
 }
 
 export const orders = new DurableCollection<ConnectOrder>('commerce-connect:order', (o) => o.orderId, undefined, (o) => o.buyerTenantId);
+declareCollection('commerce-connect:order', { // ADR 1169 P2
+  owner: 'commerce-connect', description: 'A marketplace pack purchase: buyer and seller workspaces, pack, amount, platform fee, Stripe ids, status, refunds and any money anomaly', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'a receipt kept for tax and chargeback evidence; erasure.ts exempts it as money truth' },
+});
 
 /** Seller-side order index (orders are buyer-tenant-indexed; a seller's sales
  *  view must not be a full-collection scan — the host_ext_kv lesson). */
 export const orderSellerIndex = new DurableCollection<{ orderId: string; sellerTenantId: string }>(
   'commerce-connect:order-by-seller', (r) => r.orderId, undefined, (r) => r.sellerTenantId,
 );
+declareCollection('commerce-connect:order-by-seller', { // ADR 1169 P2
+  owner: 'commerce-connect', description: 'The seller-side index of a marketplace order, mapping the order id to the seller workspace', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'follows the order, which is kept as a money record; no delete path' },
+});
 
 // Grade-data DATA-CC-1: tenant-indexed so a PER-TENANT fee override is purged by
 // tenant teardown (ADR 0284 registry). The '__global__' row registers under a
@@ -365,6 +393,9 @@ export const orderSellerIndex = new DurableCollection<{ orderId: string; sellerT
 export const STOREFRONT_FEE_PREFIX = 'storefront:';
 export const feeConfigs = new DurableCollection<FeeConfig>('commerce-connect:fee-config', (f) => f.key, undefined,
   (f) => (f.key.startsWith(STOREFRONT_FEE_PREFIX) ? f.key.slice(STOREFRONT_FEE_PREFIX.length) : f.key));
+declareCollection('commerce-connect:fee-config', { // ADR 1169 P2
+  owner: 'commerce-connect', description: 'An operator application fee percentage for the marketplace or storefront lane, global or for one tenant', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'operator configuration with no delete path outside tenant teardown' },
+});
 
 
 /** ADR 0385 bounds; default = the midpoint (final % is ADR open question 2). */
@@ -424,12 +455,18 @@ export interface ConnectDispute {
 
 
 export const disputes = new DurableCollection<ConnectDispute>('commerce-connect:dispute', (d) => d.disputeId, undefined, (d) => d.sellerTenantId);
+declareCollection('commerce-connect:dispute', { // ADR 1169 P2
+  owner: 'commerce-connect', description: 'A Stripe dispute on a marketplace order: seller, amount, Stripe reason code, status and platform loss', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'chargeback evidence kept for accounting; erasure.ts exempts it as money truth' },
+});
 
 /** payment-intent → order index (Dispute objects carry no metadata; this is the
  *  only way to attribute one). Written at fulfilment. */
 export const orderIntentIndex = new DurableCollection<{ paymentIntentId: string; orderId: string; tenantId: string }>(
   'commerce-connect:order-by-intent', (r) => r.paymentIntentId, undefined, (r) => r.tenantId,
 );
+declareCollection('commerce-connect:order-by-intent', { // ADR 1169 P2
+  owner: 'commerce-connect', description: 'The index from a Stripe payment intent id to its marketplace order, used to attribute disputes', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'written at fulfilment and kept with the order as a money record; no delete path' },
+});
 
 
 /** Test-only: reset the commerce-connect stores. */

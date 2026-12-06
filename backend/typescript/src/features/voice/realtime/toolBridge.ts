@@ -24,7 +24,7 @@ import { sanitizeToolName } from '../../../providers/dispatchProviderTools.js';
 import { buildLaneFirewall } from '../../../host/laneFirewall.js';
 import { resolveConversationToolGate } from '../../../host/conversationToolScope.js';
 import { toolAuthorityHolds } from '../../../host/conversationVisibility.js';
-import { listToolApprovals, recordToolApprovalRequested, makeApprovalGrant, deleteSpentCallApprovals, scopeFoldRows, type ApprovalGrant } from '../../conversation-tools/approvalLedger.js';
+import { listToolApprovals, dropApprovalsWithoutAuthority, recordToolApprovalRequested, makeApprovalGrant, deleteSpentCallApprovals, scopeFoldRows, type ApprovalGrant } from '../../conversation-tools/approvalLedger.js';
 import type { RealtimeToolDecl } from './types.js';
 import { createLogger } from '../../../observability/logger.js';
 import { ASK_USER_TOOL } from '../../../host/clarificationLift.js';
@@ -193,7 +193,8 @@ export async function executeRealtimeToolCall(input: {
       foldApprovalsOnlyFor: input.actingUserId ?? '',
     });
     if (toolAuthorityHolds(input.actingUserId, gate.ownerUserId)) {
-      ledgerGrant = makeApprovalGrant(approvals, { singleUse: false, requireDigest: false });
+      // ADR 1169 RI-12 — only approvals whose approver still owns the conversation.
+      ledgerGrant = makeApprovalGrant(await dropApprovalsWithoutAuthority(approvals, gate.ownerUserId), { singleUse: false, requireDigest: false });
     }
     if (gate.scope && !gate.scope.enabled.includes(name)) {
       return { status: 'denied', reason: `Tool "${name}" is not enabled for this conversation.` };

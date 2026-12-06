@@ -20,6 +20,7 @@ import { randomUUID, createPublicKey, verify as cryptoVerify, timingSafeEqual } 
 import { registerRetentionPurger, purgeRowsByAge } from '../../host/retentionPurger.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { setSecret, resolveSecret, removeSecret } from '../../byok/secretResolver.js';
 import { registerCredentialRefConsumer } from '../../host/credentialRefRegistry.js';
 import { createLogger } from '../../observability/logger.js';
@@ -75,6 +76,9 @@ export interface EmailWebhookConfig {
 }
 
 const store = new DurableCollection<EmailWebhookConfig>('email:webhook-config', (c) => c.webhookId, undefined, (c) => c.tenantId);
+declareCollection('email:webhook-config', { // ADR 1169 P2
+  owner: 'email', description: 'A bounce webhook registration of an org: provider and whether it is enabled; the signing secret lives in the secret store', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept until a user deletes the webhook' },
+});
 const secretRef = (webhookId: string): string => `${OWNED_REF_PREFIXES.emailWebhook}${webhookId}`;
 
 // ── Soft-bounce escalation (ADR 0249) ────────────────────────────────────────
@@ -89,6 +93,9 @@ const secretRef = (webhookId: string): string => `${OWNED_REF_PREFIXES.emailWebh
 // heuristic), never a false positive on a healthy one.
 interface SoftBounceCount { key: string; tenantId: string; email: string; consecutive: number; updatedAt: string }
 const softCounts = new DurableCollection<SoftBounceCount>('email:soft-bounce-count', (c) => c.key, undefined, (c) => c.tenantId);
+declareCollection('email:soft-bounce-count', { // ADR 1169 P2
+  owner: 'email', description: 'The consecutive soft-bounce streak for one recipient address, keyed by tenant and address', tenantKey: 'indexed', pii: ['key', 'email'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it; any success signal or hard suppression resets the streak' },
+});
 declarePiiFields('email.soft-bounce-count', ['email'], { maskGloballyByFieldName: false }); // ADR 0655 D9 (EM-18)
 // ADR 0655 D9 (EM-17) — a soft-bounce streak is only meaningful while recent; age it out.
 registerRetentionPurger({
@@ -519,4 +526,11 @@ export async function __seedSoftBounceForTest(tenantId: string, email: string, c
 export async function __readSoftBounceForTest(tenantId: string, email: string): Promise<number | null> {
   const row = await softCounts.get(softKey(tenantId, email.toLowerCase()));
   return row ? row.consecutive : null;
+}
+
+/** ADR 1170 P2 — the soft-bounce counter kept for an address, for the access export. */
+export async function exportSubjectBounceCount(tenantId: string, address: string): Promise<SoftBounceCount[]> {
+  if (!tenantId || !address.includes('@')) return [];
+  const row = await softCounts.get(softKey(tenantId, address.toLowerCase())).catch(() => null);
+  return row ? [row] : [];
 }

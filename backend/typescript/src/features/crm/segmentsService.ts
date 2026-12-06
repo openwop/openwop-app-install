@@ -10,6 +10,7 @@
  *
  * @see docs/adr/0211-crm-engagement-and-segments.md §2
  */
+import { declareCollection } from '../../host/dataCatalog.js';
 import { randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { OpenwopError } from '../../types.js';
@@ -65,6 +66,9 @@ export interface Segment {
 // CRMGAP-5: tenantOf arms the tenant secondary index — a bounded per-tenant
 // scan instead of `list()`'s full-collection scan + in-memory filter.
 const segments = new DurableCollection<Segment>('crm:segment', (s) => s.segmentId, undefined, (s) => s.tenantId);
+declareCollection('crm:segment', { // ADR 1169 P2
+  owner: 'crm', description: 'A saved contact segment: name, filters, watch flag and its creator', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'workspace configuration; kept until deleted' },
+});
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -356,4 +360,25 @@ export async function segmentOverlap(tenantId: string, aId: string, bId: string)
 // ── Test-only reset ─────────────────────────────────────────────────────────
 export async function __resetCrmSegments(): Promise<void> {
   await segments.__clear();
+}
+
+/** ADR 1170 P2 — the read half of `scrubSegmentCreator`: each segment this person
+ *  created, by name (the filters are the org's configuration and are left out).
+ *  Read only. */
+export async function segmentsCreatedBy(tenantId: string, matches: (id: string) => boolean): Promise<Array<Pick<Segment, 'segmentId' | 'name' | 'createdBy' | 'createdAt' | 'updatedAt'>>> {
+  return (await segments.listForTenantIndexed(tenantId))
+    .filter((row) => row.tenantId === tenantId && typeof row.createdBy === 'string' && matches(row.createdBy))
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.segmentId.localeCompare(b.segmentId))
+    .map((row) => ({ segmentId: row.segmentId, name: row.name, createdBy: row.createdBy, createdAt: row.createdAt, updatedAt: row.updatedAt }));
+}
+
+/** Data A+ assessment RI-2 — redact an erased member's id in `createdBy`; the row
+ *  stays (the org's record). Called by the CRM member eraser. Returns rows changed. */
+export async function scrubSegmentCreator(tenantId: string, matches: (id: string) => boolean, marker: string): Promise<number> {
+  let n = 0;
+  for (const row of await segments.listForTenantIndexed(tenantId)) {
+    const v = row.createdBy;
+    if (typeof v === 'string' && v !== marker && matches(v)) { await segments.put({ ...row, createdBy: marker }); n += 1; }
+  }
+  return n;
 }

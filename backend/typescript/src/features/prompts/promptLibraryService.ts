@@ -18,12 +18,15 @@ import { randomUUID } from 'node:crypto';
 import { createLogger } from '../../observability/logger.js';
 import { userIdFor } from '../users/usersService.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { resolveTenantTemplate } from '../../host/tenantPromptTemplates.js';
 import { semverCompare, type PromptKind, type PromptTemplate } from '../../host/promptStore.js';
 import { getPromptsHostConfig } from '../../host/promptHostConfig.js';
-import { subjectKeyForms, ERASED } from '../../host/subjectErasureRedaction.js';
+import { subjectKeyForms, ERASED, mentionsSubject, freeTextMentionForms } from '../../host/subjectErasureRedaction.js';
+import { rewriteRowsWithCas } from '../../host/subjectActorReattribution.js';
 import type { SubjectEraseReport } from '../../host/subjectErasure.js';
+import type { SubjectExportSections } from '../../host/subjectExport.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 
 export type PromptVisibility = 'private' | 'org' | 'shared';
@@ -74,12 +77,20 @@ export interface PromptEntryView extends PromptLibraryEntry {
 
 const entryKey = (tenantId: string, orgId: string, entryId: string): string => `${tenantId}:${orgId}:${entryId}`;
 const entries = new DurableCollection<PromptLibraryEntry>('prompts:entry', (e) => entryKey(e.tenantId, e.orgId, e.entryId), undefined, (e) => e.tenantId);
+declareCollection('prompts:entry', { // ADR 1169 P2
+  owner: 'prompts', description: 'A prompt library entry of an org: name, description, tags, a template binding or published body version, visibility, revision and the creating and last editing users', tenantKey: 'indexed', pii: ['createdBy', 'updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until its owner deletes it; a private entry is deleted with its creator by the subject eraser' },
+  references: [{ field: 'promptRef', target: 'proposal-installed-prompts', onDelete: 'keep' }],
+});
 const bodies = new DurableCollection<EntryBodyVersion>(
   'prompts:entry-version',
   (b) => `${entryKey(b.tenantId, b.orgId, b.entryId)}:${b.version}`,
   undefined,
   (b) => b.tenantId,
 );
+declareCollection('prompts:entry-version', { // ADR 1169 P2
+  owner: 'prompts', description: 'One published body version of a prompt library entry: kind, text and variables', tenantKey: 'indexed', pii: ['text', 'variables'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept while its entry exists; deleted with the entry' },
+  references: [{ field: 'entryId', target: 'prompts:entry', onDelete: 'cascade' }],
+});
 // CHAN-F19 follow-up C (ADR 0464 §9) — a private prompt body; deleted with the subject's private entry by eraseSubjectPromptEntries.
 declarePiiFields('prompts:entry-version', ['text', 'variables'], { maskGloballyByFieldName: false });
 
@@ -507,7 +518,75 @@ export async function eraseSubjectPromptEntries(tenantId: string, subjectKey: st
       log.warn('prompt_erasure_cas_lost', { tenantId, entryId: listed.entryId });
     }
   }
+  // CAT-11 (ADR 1169/1170) — an ORG entry's published body is kept as org
+  // content, but a body whose text MENTIONS a form of the subject (an email or a
+  // tagged id, case-insensitive) is blanked to `[erased]`. The version and its
+  // variables stay, so a pinned reader sees an erased body rather than a missing
+  // one. A body that names nobody is never touched.
+  const mention = freeTextMentionForms(forms);
+  if (mention.length > 0) {
+    const named = (await bodies.listForTenantIndexed(tenantId)).filter((b) => b.tenantId === tenantId && b.text !== ERASED && mentionsSubject(b.text, mention));
+    rowsTouched += await rewriteRowsWithCas(bodies, (b) => `${entryKey(b.tenantId, b.orgId, b.entryId)}:${b.version}`, named,
+      (b) => (b.text !== ERASED && mentionsSubject(b.text, mention) ? { ...b, text: ERASED } : null), 'prompts:entry-version');
+  }
   return { rowsTouched };
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectPromptEntries`, matched
+ * the SAME way (this tenant's entries, `subjectKeyForms` against `createdBy` and
+ * `updatedBy`):
+ *  - `promptEntriesPrivate`: each PRIVATE entry the person created (the eraser
+ *    deletes these): name, description, tags, binding or every published body
+ *    version's kind, text and variables, times;
+ *  - `promptEntriesAttributed`: every other entry they created or last edited
+ *    (the eraser re-attributes these): id, org, name, visibility, their role,
+ *    times, and the other author masked as `other-participant`. The text of an
+ *    org entry is the org's content and is left out;
+ *  - `promptShareLinks`: the share links on those private entries (the eraser
+ *    deletes them with the entry): resource, label, creator, times, view count
+ *    and revocation, without the token hash, recipient or verification state.
+ * Read only.
+ */
+export async function exportSubjectPromptEntries(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const forms = subjectKeyForms(subjectKey).forms;
+  const priv: unknown[] = [];
+  const attributed: unknown[] = [];
+  const who = (s: string): string => (forms.has(s) ? s : 'other-participant');
+  for (const e of await entries.listForTenant(tenantId)) {
+    if (e.tenantId !== tenantId) continue;
+    if (e.visibility === 'private' && forms.has(e.createdBy)) {
+      const versions = (await bodiesOf(e)).map((b) => ({ version: b.version, kind: b.kind, text: b.text, ...(b.variables ? { variables: b.variables } : {}), createdAt: b.createdAt }));
+      priv.push({
+        entryId: e.entryId, orgId: e.orgId, name: e.name, ...(e.description ? { description: e.description } : {}), tags: [...e.tags],
+        ...(e.promptRef ? { promptRef: e.promptRef } : {}), ...(e.bodyVersion ? { bodyVersion: e.bodyVersion } : {}),
+        createdBy: e.createdBy, updatedBy: who(e.updatedBy), createdAt: e.createdAt, updatedAt: e.updatedAt, versions,
+      });
+    } else if (forms.has(e.createdBy) || forms.has(e.updatedBy)) {
+      attributed.push({
+        entryId: e.entryId, orgId: e.orgId, name: e.name, visibility: e.visibility,
+        createdBy: who(e.createdBy), updatedBy: who(e.updatedBy), createdAt: e.createdAt, updatedAt: e.updatedAt,
+      });
+    }
+  }
+  // The share links the eraser deletes with each private entry (cascadeDelete).
+  const privIds = new Set(priv.map((p) => (p as { entryId: string }).entryId));
+  const { shareLinksForResourcesExport } = await import('../sharing/sharingService.js'); // sharing imports THIS module; a static edge would cycle
+  const shareLinks = (await shareLinksForResourcesExport(tenantId, 'prompt', privIds))
+    .map((l) => ({ ...l, createdBy: typeof l.createdBy === 'string' && forms.has(l.createdBy) ? l.createdBy : 'other-participant' }));
+  // CAT-11 — org bodies (not the person's private ones, exported above) whose text
+  // mentions them: the bodies the eraser blanks.
+  const mention = freeTextMentionForms(forms);
+  const bodyMentions = mention.length === 0 ? [] : (await bodies.listForTenantIndexed(tenantId))
+    .filter((b) => b.tenantId === tenantId && !privIds.has(b.entryId) && b.text !== ERASED && mentionsSubject(b.text, mention))
+    .map((b) => ({ entryId: b.entryId, orgId: b.orgId, version: b.version, kind: b.kind, text: b.text, createdAt: b.createdAt }));
+  return {
+    ...(priv.length ? { promptEntriesPrivate: priv } : {}),
+    ...(attributed.length ? { promptEntriesAttributed: attributed } : {}),
+    ...(shareLinks.length ? { promptShareLinks: shareLinks } : {}),
+    ...(bodyMentions.length ? { promptBodyMentions: bodyMentions } : {}),
+  };
 }
 
 /** For the export (ADR 0993 D7): a published body's pinned text, or null. */

@@ -145,6 +145,8 @@ import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { getCard, updateCardFields } from '../../host/kanbanService.js';
 import { createLogger } from '../../observability/logger.js';
+import { freeTextMentionForms, mentionsSubject as mentionsSubjectText, subjectKeyForms } from '../../host/subjectErasureRedaction.js';
+import type { SubjectExportSections } from '../../host/subjectExport.js';
 import { casUpdateCommitment, casUpdatePendingAction, isCommitmentRow } from './assistantService.js';
 import type {
   Commitment,
@@ -235,7 +237,8 @@ const fold = (v: string): string => v.trim().toLowerCase();
  * so a DSAR from someone named in an ingested event title erased nothing — while
  * `eraseSubject` reported success. Success over a no-op, on the erasure lane.
  *
- * Matching is deliberately EMAIL-ONLY and exact-substring on the folded text. An email
+ * Matching is deliberately EMAIL-ONLY, on a token boundary, case-folded (the shared
+ * `mentionsSubject` of `host/subjectErasureRedaction.ts`, grade-code DSR-1). An email
  * address is a deterministic identifier; a person's NAME is not, and matching names inside
  * free text would erase other people's rows on a common surname. **Stated residual: a
  * subject who appears in an event title by name only is still not reached by this leg.**
@@ -245,8 +248,11 @@ const fold = (v: string): string => v.trim().toLowerCase();
 function mentionsSubject(c: { description?: string; source?: { url?: string } }, subjectKey: string): boolean {
   const needle = fold(subjectKey);
   if (!needle.includes('@')) return false; // names are not deterministic enough to match on
-  const haystack = `${fold(c.description ?? '')} ${fold(c.source?.url ?? '')}`;
-  return haystack.includes(needle);
+  // grade-code DSR-1 — the shared token-boundary matcher, never a plain substring:
+  // `bob@x.com` is inside `jimbob@x.com`, so `includes` exported Jimbob's
+  // commitment to Bob and erased it on Bob's request. Email-shaped forms only.
+  const forms = freeTextMentionForms(subjectKeyForms(needle).forms).filter((f) => f.includes('@'));
+  return mentionsSubjectText(c.description ?? '', forms) || mentionsSubjectText(c.source?.url ?? '', forms);
 }
 
 function personMatches(person: PersonRef | undefined, subjectKey: string): boolean {
@@ -449,4 +455,78 @@ export async function eraseAssistantSubject(tenantId: string, subjectKey: string
   }
 
   if (touched > 0) log.info('assistant_subject_erased', { tenantId, rows: touched });
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseAssistantSubject`, matched the
+ * SAME way (`personMatches` on the incoming key, `mentionsSubject` for an address,
+ * the action recipient and decider fields, and commitment links):
+ *  - `assistantStakeholder`: the profile kept about the person (importance,
+ *    cadence, last contact, notes), the row erasure deletes;
+ *  - `assistantCommitments`: commitments they own or that name their address
+ *    (description, status, due date, times). An owner who is someone else is
+ *    the `other-participant` marker;
+ *  - `assistantDecisions`: decisions recorded as theirs (statement, rationale);
+ *  - `assistantMeetings`: meetings they attended (title, times). Only their own
+ *    attendee entry; the rest are counted, never named;
+ *  - `assistantActions`: drafted actions addressed to them or decided or edited
+ *    by them: kind, status, times and which role is theirs.
+ * Left out: provider source refs (message, file and calendar ids, urls), kanban
+ * back-refs, an action's draft body, payload and other recipients, and the
+ * other approver or editor ids. Read only.
+ */
+export async function exportAssistantSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const tenantCommitments = (await commitments.listForTenantIndexed(tenantId)).filter((c) => c.tenantId === tenantId);
+  const mine = tenantCommitments.filter((c) => personMatches(c.owner, subjectKey) || mentionsSubject(c, subjectKey));
+  const mineIds = new Set(mine.map((c) => c.commitmentId));
+  const commitmentRows = mine.map((c) => ({
+    commitmentId: c.commitmentId, owner: personMatches(c.owner, subjectKey) ? c.owner : 'other-participant',
+    description: c.description, status: c.status, ...(c.dueAt !== undefined ? { dueAt: c.dueAt } : {}),
+    ...(c.projectId !== undefined ? { projectId: c.projectId } : {}), createdAt: c.createdAt, updatedAt: c.updatedAt,
+  }));
+  const actionRows: unknown[] = [];
+  for (const a of await pendingActions.listForTenantIndexed(tenantId)) {
+    if (a.tenantId !== tenantId) continue;
+    const roles: string[] = [];
+    if (actionAddresses(a).includes(fold(subjectKey))) roles.push('recipient');
+    if (a.approvedByUserId === subjectKey) roles.push('approver');
+    if (a.editedByUserId === subjectKey) roles.push('editor');
+    if (a.sourceCommitmentId !== undefined && mineIds.has(a.sourceCommitmentId)) roles.push('commitment-owner');
+    if (!roles.length) continue;
+    actionRows.push({
+      actionId: a.actionId, kind: a.kind, status: a.status, roles,
+      ...(a.sourceCommitmentId !== undefined && mineIds.has(a.sourceCommitmentId) ? { sourceCommitmentId: a.sourceCommitmentId } : {}),
+      ...(a.editedAt !== undefined && a.editedByUserId === subjectKey ? { editedAt: a.editedAt } : {}),
+      createdAt: a.createdAt, updatedAt: a.updatedAt,
+    });
+  }
+  const decisionRows = (await decisions.listForTenantIndexed(tenantId))
+    .filter((d) => d.tenantId === tenantId && personMatches(d.decidedBy, subjectKey))
+    .map((d) => ({ decisionId: d.decisionId, statement: d.statement, ...(d.rationale !== undefined ? { rationale: d.rationale } : {}), decidedBy: d.decidedBy, decidedAt: d.decidedAt, ...(d.projectId !== undefined ? { projectId: d.projectId } : {}) }));
+  const meetingRows: unknown[] = [];
+  for (const m of await meetings.listForTenantIndexed(tenantId)) {
+    if (m.tenantId !== tenantId) continue;
+    const own = (m.attendees ?? []).filter((p) => personMatches(p, subjectKey));
+    if (!own.length) continue;
+    meetingRows.push({
+      meetingId: m.meetingId, title: m.title, startAt: m.startAt, ...(m.endAt !== undefined ? { endAt: m.endAt } : {}),
+      attendee: own[0], otherAttendees: (m.attendees ?? []).length - own.length, createdAt: m.createdAt,
+    });
+  }
+  const stakeholderRows = (await stakeholders.listForTenantIndexed(tenantId))
+    .filter((s) => s.tenantId === tenantId && personMatches(s.person, subjectKey))
+    .map((s) => ({
+      person: s.person, importance: s.importance,
+      ...(s.intendedCadenceDays !== undefined ? { intendedCadenceDays: s.intendedCadenceDays } : {}),
+      ...(s.lastMeaningfulContactAt !== undefined ? { lastMeaningfulContactAt: s.lastMeaningfulContactAt } : {}),
+      ...(s.notes !== undefined ? { notes: s.notes } : {}), createdAt: s.createdAt, updatedAt: s.updatedAt,
+    }));
+  return {
+    ...(stakeholderRows.length ? { assistantStakeholder: stakeholderRows } : {}),
+    ...(commitmentRows.length ? { assistantCommitments: commitmentRows } : {}),
+    ...(decisionRows.length ? { assistantDecisions: decisionRows } : {}),
+    ...(meetingRows.length ? { assistantMeetings: meetingRows } : {}),
+    ...(actionRows.length ? { assistantActions: actionRows } : {}),
+  };
 }

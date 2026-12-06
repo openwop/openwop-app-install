@@ -99,11 +99,13 @@ import { matchFunnelView } from './features/funnels/viewer/viewRoute.js';
 import { matchBookSlug, matchBookManage } from './features/crm/bookRoute.js';
 import { matchSignToken } from './features/crm/signRoute.js';
 import { matchPublicPageSlug } from './features/site/publicPageRoute.js';
+import { PublicPageLoading } from './features/site/PublicPageLoading.js';
 import { matchBlogRoute } from './features/site/blogRoute.js';
 import { matchPricingRoute } from './features/site/pricingRoute.js';
 import { matchPrivacyRoute, privacyRedirect } from './features/site/privacyRoute.js';
 import { PRIVACY_HREF } from './brand/privacyHref.js';
 import { FRONTEND_FEATURES, lastKnownEntitlementFeatureIds } from './features/registry.js';
+import { resolvePublicChrome } from './chrome/publicChrome.js';
 import { config } from './client/config.js';
 import { canonicalDocsPath, matchDocsIndex, matchDocsSlug } from './features/docs/docsRoute.js';
 import { matchStoreOrgId } from './features/commerce/storeRoute.js';
@@ -152,6 +154,9 @@ import { shouldShowFrontPage, hasLegacyChatParams, rootSplashPending } from './c
 import { reportRouteView } from './platform/telemetry.js';
 import { useAuth } from './auth/useAuth.js';
 import { resolveFrontPage, type FrontPagePointer } from './features/site/siteConfigClient.js';
+
+/** Issue 6288 — every feature's `publicChrome` declarations, in registry order (first match wins). */
+const PUBLIC_CHROME = FRONTEND_FEATURES.flatMap((f) => f.publicChrome ?? []);
 
 /** Route chunks load inside the app's already-mounted main landmark. The
  * fallback is named and status-bearing without introducing a nested main. */
@@ -326,6 +331,9 @@ export function App() {
   const verifyToken = matchVerifyToken(location.pathname);
   // ADR 0630 — feature-declared public pages (`FrontendFeature.publicRoutes`) in the same bare-PublicShell posture; App.tsx imports only the registry, so a distribution that excludes a feature excludes its public page.
   const featurePublic = FRONTEND_FEATURES.flatMap((f) => f.publicRoutes ?? []).find((r) => r.match(location.pathname));
+  // Issue 6288 — a feature-declared public chrome for this path, resolved here for the same
+  // reason: PublicShell never imports a feature. Re-read on every location change.
+  const publicChrome = resolvePublicChrome(PUBLIC_CHROME, location.pathname);
   const showPublic = featurePublic !== undefined || verifyToken !== null || showFrontPage || publicPageSlug !== null || sharedToken !== null || storeOrgId !== null || presentRemoteToken !== null || fillFormId !== null || funnelView !== null || bookManage !== null || bookSlug !== null || signToken !== null || inviteAccept || blogRoute !== null || pricingRoute || privacyRoute || podcastView !== null || docsSlug !== null || docsIndex;
 
   // ── ADR 0641 — the `site` tier ────────────────────────────────────────────
@@ -445,7 +453,8 @@ export function App() {
     const body = (
       <ErrorBoundary resetKey={location.pathname} label="site" fallback={() => <SiteShellFailure />}>
         <Suspense fallback={<main id="site-main" className="public-shell-main" tabIndex={-1}><RouteLoading /></main>}>
-          <SiteShell>
+          {/* ADR 1213 D4 — `chrome: 'chat'` on a site route fills the viewport. */}
+          <SiteShell fill={siteRoute.chrome === 'chat'}>
             <Suspense fallback={<RouteLoading />}>
               <Routes>
                 <Route path={siteRoute.path} element={siteRoute.element} />
@@ -480,13 +489,13 @@ export function App() {
   if (showPublic) {
     return (
       <Suspense fallback={<RouteLoading />}>
-      <PublicShell>
+      <PublicShell chrome={publicChrome}>
         {verifyToken
           ? <Suspense fallback={<div className="u-p-4"><Skeleton /></div>}><AttestationVerifyPage token={verifyToken} /></Suspense>
           : podcastView
           ? <Suspense fallback={<div className="u-p-4"><Skeleton /></div>}><PublicPodcastPage view={podcastView} /></Suspense>
           : pricingRoute
-          ? <Suspense fallback={<div className="u-p-4"><Skeleton /></div>}><PricingPage /></Suspense>
+          ? <Suspense fallback={<PublicPageLoading />}><PricingPage /></Suspense>
           : privacyTarget
           ? <Navigate replace to={privacyTarget} />
           : privacyRoute
@@ -495,7 +504,7 @@ export function App() {
           ? <Suspense fallback={<div className="u-p-4"><Skeleton /></div>}>{featurePublic.render()}</Suspense>
           : blogRoute
           ? (blogRoute.kind === 'post'
-              ? <Suspense fallback={<div className="u-p-4"><Skeleton /></div>}><BlogPostPage orgId={config.siteOrgId} slug={blogRoute.slug} /></Suspense>
+              ? <Suspense fallback={<PublicPageLoading />}><BlogPostPage orgId={config.siteOrgId} slug={blogRoute.slug} /></Suspense>
               : <Suspense fallback={<div className="u-p-4"><Skeleton /></div>}><BlogPage orgId={config.siteOrgId} route={blogRoute} /></Suspense>)
           : storeOrgId
           ? <Suspense fallback={<div className="u-p-4"><Skeleton /></div>}><StorefrontPage orgId={storeOrgId} /></Suspense>
@@ -520,10 +529,10 @@ export function App() {
           : docsSlug !== null || docsIndex
           ? <Suspense fallback={<div className="u-p-4"><Skeleton /></div>}><DocsPublicPage orgId={SYSTEM_SITE_ORG} slug={docsSlug} /></Suspense>
           : publicPageSlug
-          ? <Suspense fallback={<div className="u-p-4"><Skeleton /></div>}><FrontPage orgId={SYSTEM_SITE_ORG} slug={publicPageSlug} surface="slug" /></Suspense>
+          ? <Suspense fallback={<PublicPageLoading />}><FrontPage orgId={SYSTEM_SITE_ORG} slug={publicPageSlug} surface="slug" /></Suspense>
           : rootSplashPending({ authLoading: loading, frontPageLoading: fpLoading, frontPageEnabled: pointer?.enabled ?? false })
-            ? <div className="u-p-4"><Skeleton /></div>
-            : <Suspense fallback={<div className="u-p-4"><Skeleton /></div>}><FrontPage orgId={pointer?.orgId ?? ''} slug={pointer?.slug ?? 'home'} surface="root" /></Suspense>}
+            ? <PublicPageLoading />
+            : <Suspense fallback={<PublicPageLoading />}><FrontPage orgId={pointer?.orgId ?? ''} slug={pointer?.slug ?? 'home'} surface="root" /></Suspense>}
       </PublicShell>
       </Suspense>
     );

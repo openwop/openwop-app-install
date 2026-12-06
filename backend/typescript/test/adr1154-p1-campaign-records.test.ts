@@ -16,7 +16,8 @@
  *       and then count only that campaign's records.
  *   D4. A channel run records what it reached on its OWN campaign: the campaign
  *       and the run id come from the stored run, never from an argument; the
- *       write is idempotent by run and channel; it never moves `status`.
+ *       write is idempotent by run and channel; it never moves `status`. The
+ *       channel pack's `record-outcome` node is what a chain calls to make it.
  */
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -40,6 +41,7 @@ import type { InterruptRecord, RunRecord } from '../src/types.js';
 import { persistRecords } from '../src/features/campaign-connectors/performanceService.js';
 import { computeDerived } from '../src/features/campaign-connectors/csvImport.js';
 import { createCampaignSpendApproval } from '../src/host/approvalService.js';
+import { nodes as channelNodes } from '../../../packs/feature.campaign-channels.nodes/index.mjs';
 
 let BASE: string;
 let server: http.Server;
@@ -182,7 +184,7 @@ describe('ADR 1154 D6 — the launch checklist is a read on the campaign', () =>
     const own = await get<{ preflight: { campaignId: string; ready: boolean; items: Array<{ id: string; status: string; blocking: boolean }> } }>(path(c.id));
     expect(own.status, JSON.stringify(own.body)).toBe(200);
     expect(own.body.preflight.campaignId).toBe(c.id);
-    expect(own.body.preflight.items.map((i) => i.id)).toEqual(['brief', 'brief-complete', 'brief-setup', 'goal']);
+    expect(own.body.preflight.items.map((i) => i.id)).toEqual(['brief', 'brief-complete', 'brief-setup', 'channel-features', 'goal']);
     expect(own.body.preflight.items.find((i) => i.id === 'brief')).toMatchObject({ status: 'ok', blocking: true });
     // No goal yet: a warning, never a blocker.
     expect(own.body.preflight.items.find((i) => i.id === 'goal')).toMatchObject({ status: 'warn', blocking: false });
@@ -321,6 +323,52 @@ describe('ADR 1154 D4 — a channel run records its outcome on its own campaign'
     expect(await record(tagged, { channel: 'billboard', state: 'approved' })).toMatchObject({ recorded: false, error: { code: 'unknown_channel' } });
     expect(await record(tagged, { channel: 'email_sequence', state: 'live' })).toMatchObject({ recorded: false, error: { code: 'unknown_state' } });
     expect((await getCampaign(TENANT, c.id))?.channelState).toBeUndefined();
+  });
+});
+
+describe('ADR 1154 D4 — the channel pack node that makes the note', () => {
+  const NODE = 'feature.campaign-channels.nodes.record-outcome';
+  const note = (features: Record<string, unknown> | undefined, config: Record<string, unknown>) =>
+    channelNodes[NODE]!({ config, inputs: {}, ...(features ? { features } : {}) });
+  const surfaceFor = (runId: string) => ({ 'campaign-orchestration': buildCampaignStudioSurface({ tenantId: TENANT, runId }) });
+
+  it('writes config.channel and config.state through the real surface, under the run\'s own id', async () => {
+    const c = await campaignIn(orgA);
+    const runId = await taggedRun(c);
+    const out = await note(surfaceFor(runId), { channel: 'email_sequence', state: 'awaiting-review' });
+    expect(out).toEqual({ status: 'success', outputs: { recorded: true, changed: true, channel: 'email_sequence', state: 'awaiting-review' } });
+    expect((await getCampaign(TENANT, c.id))?.channelState?.email_sequence).toMatchObject({ runId, state: 'awaiting-review' });
+    // The same run moving on replaces the state; a repeat changes nothing.
+    await note(surfaceFor(runId), { channel: 'email_sequence', state: 'approved' });
+    expect((await note(surfaceFor(runId), { channel: 'email_sequence', state: 'approved' })).outputs).toMatchObject({ recorded: true, changed: false });
+    expect((await getCampaign(TENANT, c.id))?.channelState?.email_sequence).toMatchObject({ runId, state: 'approved' });
+  });
+
+  it('a channel run that is not a campaign run still succeeds, and says nothing was recorded', async () => {
+    const untagged = await runWith({ actingUserId: adminUser });
+    expect(await note(surfaceFor(untagged), { channel: 'email_sequence', state: 'approved' }))
+      .toEqual({ status: 'success', outputs: { recorded: false, reason: 'not_a_campaign_run', channel: 'email_sequence', state: 'approved' } });
+  });
+
+  it('with Campaign orchestration off (no surface, or a disabled one) it succeeds and records nothing', async () => {
+    const off = { status: 'success', outputs: { recorded: false, reason: 'orchestration_off', channel: 'email_sequence', state: 'approved' } };
+    expect(await note(undefined, { channel: 'email_sequence', state: 'approved' })).toEqual(off);
+    const disabled = { 'campaign-orchestration': { recordChannelOutcome: async () => { throw Object.assign(new Error('off'), { code: 'host_capability_disabled' }); } } };
+    expect(await note(disabled, { channel: 'email_sequence', state: 'approved' })).toEqual(off);
+  });
+
+  it('fails typed on a channel or state outside the closed sets, and writes nothing', async () => {
+    const c = await campaignIn(orgA);
+    const runId = await taggedRun(c);
+    expect(await note(surfaceFor(runId), { channel: 'billboard', state: 'approved' })).toMatchObject({ status: 'failed', error: { code: 'unknown_channel' } });
+    expect(await note(surfaceFor(runId), { channel: 'email_sequence', state: 'live' })).toMatchObject({ status: 'failed', error: { code: 'unknown_state' } });
+    expect(await note(surfaceFor(runId), {})).toMatchObject({ status: 'failed', error: { code: 'unknown_channel' } });
+    expect((await getCampaign(TENANT, c.id))?.channelState).toBeUndefined();
+  });
+
+  it('any other throw from the surface is not swallowed', async () => {
+    const broken = { 'campaign-orchestration': { recordChannelOutcome: async () => { throw new Error('storage down'); } } };
+    await expect(note(broken, { channel: 'email_sequence', state: 'approved' })).rejects.toThrow('storage down');
   });
 });
 

@@ -16,6 +16,7 @@ import type { ErrorRequestHandler, Request, Response } from 'express';
 import type { HostErrorEnvelope } from '../types.js';
 import { OpenwopError } from '../types.js';
 import { createLogger } from '../observability/logger.js';
+import { HostExtValueTooLargeError } from '../host/hostExtPersistence.js';
 import { sanitizeForErrorMessage, sanitizeDetails } from './sanitize.js';
 import { applyErrorCacheControl } from './errorCacheControl.js';
 import {
@@ -164,6 +165,18 @@ export function errorEnvelopeMiddleware(): ErrorRequestHandler {
         res.setHeader('Retry-After', String(Math.ceil(retryAfter)));
       }
       emitEnvelope(req, res, err.httpStatus, scrubbed);
+      return;
+    }
+    // ADR 1180 DOC-10 — a host-ext write over the per-value cap (enforce mode)
+    // is the caller's payload being too large to store, not a server fault: 413
+    // in the canonical envelope. The namespace stays in the log, not the body.
+    if (err instanceof HostExtValueTooLargeError) {
+      log.warn('hostext_value_over_cap_refused', { path: req.path, method: req.method, namespace: err.namespace, bytes: err.bytes, cap: err.cap });
+      emitEnvelope(req, res, 413, {
+        error: err.code,
+        message: 'The value is too large to store.',
+        details: { bytes: err.bytes, cap: err.cap },
+      });
       return;
     }
     log.error('unhandled error', {

@@ -36,9 +36,11 @@ import { createLogger } from '../../observability/logger.js';
 import { listContacts } from '../crm/contactsService.js';
 import { getSegment, resolveSegmentMembers } from '../crm/segmentsService.js';
 import {
-  emailApprovalGateOn, getCampaign, getEmailSettings, getTemplate, getTemplateVersion, liveApprovalPin, returnToDraft,
-  samePin, updateCampaignRow, type Campaign, type CampaignApprovalPin,
+  assertSendAllowed, emailApprovalGateOn, getCampaign, getEmailSettings, getTemplate, getTemplateVersion, liveApprovalPin, returnToDraft,
+  samePin, sendCampaign, updateCampaignRow, type Campaign, type CampaignApprovalPin,
 } from './emailService.js';
+import { makeBrokeredCampaignProvider } from './brokeredProvider.js';
+import { hostExtStorage } from '../../host/hostExtPersistence.js';
 
 const log = createLogger('email.sendApproval');
 const ADMIN_SCOPE = 'host:members:manage';
@@ -48,6 +50,8 @@ export function emailSendReviewHash(review: NonNullable<PendingApproval['emailSe
   return createHash('sha256').update(JSON.stringify([
     review.campaignId, review.templateId, review.templateVersion, review.contentHash,
     review.senderAddress, review.audienceHash, review.subject, review.body, review.format ?? 'text',
+    // ADR 1154 D8 — appended only when set, so every earlier row's digest is unchanged.
+    ...(review.sendOnApproval === true ? ['send-on-approval'] : []),
   ])).digest('hex');
 }
 
@@ -78,6 +82,7 @@ async function audienceLabel(tenantId: string, campaign: Campaign): Promise<stri
 export async function submitForReview(
   tenantId: string, orgId: string, campaignId: string, submittedBy: string | undefined,
   causedBy?: string,
+  opts: { sendOnApproval?: boolean } = {},
 ): Promise<{ campaign: Campaign; approval: PendingApproval }> {
   const campaign = await getCampaign(tenantId, orgId, campaignId);
   if (!campaign) throw new OpenwopError('not_found', 'Campaign not found.', 404, { campaignId });
@@ -97,11 +102,12 @@ export async function submitForReview(
     campaignId, templateId: tpl.templateId, templateVersion: pin.templateVersion, contentHash: pin.contentHash,
     senderAddress: pin.senderAddress, audienceHash: pin.audienceHash, audienceLabel: await audienceLabel(tenantId, campaign),
     templateName: tpl.name, subject: version.subject, body: version.body, ...(version.format ? { format: version.format } : {}),
+    ...(opts.sendOnApproval === true ? { sendOnApproval: true as const } : {}),
   };
   const estimated = await estimateRecipients(tenantId, campaign);
   emailSend.reviewHash = emailSendReviewHash(emailSend);
   if (estimated !== undefined) emailSend.estimatedRecipients = estimated;
-  const proposal = `Send email campaign "${tpl.name}" (${emailSend.audienceLabel}) from ${pin.senderAddress}`;
+  const proposal = `Send email campaign "${tpl.name}" (${emailSend.audienceLabel}) from ${pin.senderAddress}${opts.sendOnApproval === true ? ' (approving sends it)' : ''}`;
   const refs = {
     ...(settings?.approverRoleRefs ? { approverRoleRefs: settings.approverRoleRefs } : {}),
     ...(settings?.approverGroupRefs ? { approverGroupRefs: settings.approverGroupRefs } : {}),
@@ -295,7 +301,36 @@ async function decideEmailSend(
     if (canReopen(moved?.after ?? null)) await reopenApproval(approvalId, lock.approval);
     throw new OpenwopError('conflict', 'The campaign changed while this decision was being recorded. Reload and decide again.', 409, { reason: 'review_closed', campaignId });
   }
+  if (outcome === 'approved' && approval.emailSend.sendOnApproval === true) await sendApprovedCampaign(tenantId, orgId, campaignId, decidedBy, approvalId);
   return { approval: lock.approval, changed: true };
+}
+
+/**
+ * ADR 1154 D8 — a review submitted with `sendOnApproval` sends once approved, the
+ * way approving a CMS page publishes it. The send is the SAME path as the Send
+ * button (`assertSendAllowed`, the approver's brokered connection, `sendCampaign`),
+ * never a second egress. A send that cannot happen (no connection, warm-up cap,
+ * paused sender) leaves the campaign `approved` for a person to send from Email:
+ * the decision stands, and the failure is logged rather than undoing it.
+ */
+async function sendApprovedCampaign(tenantId: string, orgId: string, campaignId: string, decidedBy: string, approvalId: string): Promise<void> {
+  try {
+    const approved = await getCampaign(tenantId, orgId, campaignId);
+    if (!approved || approved.status !== 'approved') return;
+    await assertSendAllowed(tenantId, orgId, approved, false);
+    const settings = await getEmailSettings(tenantId, orgId);
+    const provider = settings?.senderAddress
+      ? await makeBrokeredCampaignProvider({ storage: hostExtStorage(), tenantId, orgId, actingUserId: decidedBy, purpose: 'marketing' })
+      : undefined;
+    await sendCampaign(tenantId, orgId, campaignId, provider ? { provider } : {});
+    log.info('email_review_sent_on_approval', { tenantId, campaignId, approvalId });
+  } catch (err) {
+    log.warn('email_review_send_on_approval_failed', {
+      tenantId, campaignId, approvalId,
+      code: err instanceof OpenwopError ? err.code : 'internal_error',
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
 }
 
 /** Tell the row's audience a review is waiting (addressed only — ADR 0672 D1). */

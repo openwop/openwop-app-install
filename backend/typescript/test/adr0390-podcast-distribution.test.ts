@@ -132,7 +132,7 @@ async function ownerWithOrg(who: string): Promise<{ c: Client; orgId: string; te
  *  bypassing the generation run). Returns the tracking record. */
 async function seedEpisodeWithAudio(tenantId: string, orgId: string, title: string, size: number, contentType = 'audio/mpeg'): Promise<PodcastEpisode> {
   const contentBase64 = Buffer.alloc(size, 7).toString('base64');
-  const asset = await storeMediaAsset(tenantId, { contentBase64, contentType });
+  const asset = await storeMediaAsset(tenantId, { owner: { orgId: tenantId }, contentBase64, contentType });
   const ep = await createEpisode(tenantId, orgId, { notebookId: 'nb-1', episodeProfileId: 'ep-profile-1', title });
   await recordEpisodeResult(tenantId, ep.id, { audioMediaRef: asset.url });
   return ep;
@@ -490,7 +490,7 @@ describe('R2 PR2-1 — duration measured at publish reaches the feed and the pub
     wav.write('fmt ', 12, 'latin1'); wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
     wav.writeUInt32LE(16_000, 24); wav.writeUInt32LE(32_000, 28); wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34);
     wav.write('data', 36, 'latin1'); wav.writeUInt32LE(dataSize, 40);
-    const asset = await storeMediaAsset(tenantId, { contentBase64: wav.toString('base64'), contentType: 'audio/wav' });
+    const asset = await storeMediaAsset(tenantId, { owner: { orgId: tenantId }, contentBase64: wav.toString('base64'), contentType: 'audio/wav' });
     const ep = await createEpisode(tenantId, orgId, { notebookId: 'nb-1', episodeProfileId: 'ep-profile-1', title: 'Timed One' });
     await recordEpisodeResult(tenantId, ep.id, { audioMediaRef: asset.url });
     const pub = await c.post<EpisodeBody>(`${P}/episodes/${ep.id}/publish`, { showId });

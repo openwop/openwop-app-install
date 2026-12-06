@@ -38,7 +38,7 @@ export function registerManagedTierAdminRoutes(deps: RouteDeps): void {
   app.put(BASE, async (req, res, next) => {
     try {
       requireSuperadmin(req);
-      const saved = await saveConfig(validateConfig(req.body), req.tenantId ?? 'admin');
+      const saved = await saveConfig(validateConfig(req.body), req.userId ?? 'admin'); // census wave G: the acting user's id, not the caller's tenant id
       log.info('managed_tier_saved', { provider: saved.provider, model: saved.model, dailyTokenCap: saved.dailyTokenCap });
       res.json(await getView());
     } catch (err) {

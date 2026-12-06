@@ -29,9 +29,12 @@
  */
 
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { createLogger } from '../../observability/logger.js';
 import type { AdsAdapter, DispatchLedgerRow, AdPlatform as DispatchPlatform, AccountMetricsRow } from '../../host/adsAdapter.js';
 import { OpenwopError } from '../../types.js';
+import { declarePiiFields } from '../../host/dataClassification.js';
+import { tombstoneSubjectFields } from '../../host/subjectFieldTombstone.js';
 import { adsReaderEnabled } from '../../host/adsWire.js';
 import { computeDerived, type ParsedRow } from './csvImport.js';
 import { persistRecords, deleteLegacyDispatchedRows } from './performanceService.js';
@@ -65,6 +68,9 @@ const syncState = new DurableCollection<SyncStateRow>(
   'campaign-connectors:sync-state',
   (r) => r.key,
 );
+declareCollection('campaign-connectors:sync-state', { // ADR 1169 P2
+  owner: 'campaign-connectors', description: 'The ad platform sync cooldown of one org and platform: last claimed sync, last success and the last attempt outcome', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per tenant, org and platform, advanced in place and never deleted' },
+});
 const stateKey = (tenantId: string, orgId: string, platform: string): string => `${tenantId}::${orgId}::${platform}`;
 
 /** R2 CC-SP-13 — `lastSyncAt` was persisted for the cooldown and never exposed:
@@ -212,6 +218,19 @@ export interface ConnectorSettings {
 const connectorSettings = new DurableCollection<ConnectorSettings>(
   'campaign-connectors:connector-settings', (r) => r.key, undefined, (r) => r.tenantId,
 );
+declareCollection('campaign-connectors:connector-settings', { // ADR 1169 P2
+  owner: 'campaign-connectors', description: 'The ad platform sync settings of one org and platform: sync scope, ad account ids, conversion action types and the last editor', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per tenant, org and platform, overwritten in place and never deleted' },
+});
+// Census wave F — `updatedBy` is the saving member's id.
+declarePiiFields('campaign-connectors:connector-settings', ['updatedBy'], { maskGloballyByFieldName: false });
+
+/** Census wave F (user decision 2026-11-27) — subject erasure keeps a client's
+ *  sync settings (they drive every later sync) and tombstones the member who last
+ *  saved them. Tenant-scoped; a fresh-read compare-and-swap, retried, and a row
+ *  that keeps losing throws rather than keeping the id. */
+export async function tombstoneConnectorSettingsActors(tenantId: string, forms: ReadonlySet<string>): Promise<number> {
+  return tombstoneSubjectFields(connectorSettings, (r) => r.key, tenantId, forms, ['updatedBy']);
+}
 
 export async function getConnectorSettings(tenantId: string, orgId: string, platform: LiveSyncPlatform, opts: { throwOnReadError?: boolean } = {}): Promise<ConnectorSettings> {
   const key = stateKey(tenantId, orgId, platform);
@@ -471,6 +490,9 @@ interface BackfillState {
 const backfills = new DurableCollection<BackfillState>(
   'campaign-connectors:backfill', (r) => r.key, undefined, (r) => r.tenantId,
 );
+declareCollection('campaign-connectors:backfill', { // ADR 1169 P2
+  owner: 'campaign-connectors', description: 'The resumable ad platform backfill of one org and platform: target day, next window, status, lease, windows done and rows imported', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per tenant, org and platform, kept after the backfill is done' },
+});
 const BACKFILL_LEASE_MS = 10 * 60 * 1000;
 
 export type BackfillOutcome =
@@ -552,4 +574,12 @@ export async function runMetricsBackfill(
     remainingDays: finished ? 0 : daysBetween(saved.targetSince, saved.nextUntil) + 1,
     windowsDone: saved.windowsDone, imported: saved.imported, failures, truncated,
   };
+}
+
+/** ADR 1170 P2 — read half of `tombstoneConnectorSettingsActors`: connector settings
+ *  this person last saved (platform, scope, ad-account ids). Read only. */
+export async function connectorSettingsEditedBy(tenantId: string, forms: ReadonlySet<string>): Promise<Array<{ orgId: string; platform: string; syncScope: string; adAccountIds: string[]; updatedAt: string }>> {
+  return (await connectorSettings.listForTenantIndexed(tenantId))
+    .filter((r) => r.tenantId === tenantId && r.updatedBy !== undefined && forms.has(r.updatedBy))
+    .map((r) => ({ orgId: r.orgId, platform: r.platform, syncScope: r.syncScope, adAccountIds: [...r.adAccountIds], updatedAt: r.updatedAt }));
 }

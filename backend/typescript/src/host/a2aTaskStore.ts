@@ -26,10 +26,15 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type { RunStatus } from '../types.js';
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
+import { ERASED } from './subjectErasureRedaction.js';
+import { rewriteRowsWithCas } from './subjectActorReattribution.js';
 import { assertEgressUrlAllowed, EgressUrlRejectedError } from './webhookEgressGuard.js';
 import { openPushAuthorization, pushCredentialAad, sealPushAuthorization } from './a2aPushCredential.js';
 import { createLogger } from '../observability/logger.js';
 import { taskStatusUpdateEvent10 } from './a2aCodec10.js';
+import { registerDefaultWindowSweep, type PurgeOutcome } from './retentionPurger.js';
+import { getRetentionHold } from './retentionHold.js';
 
 const log = createLogger('host.a2aTaskStore');
 
@@ -161,6 +166,26 @@ export interface A2aTaskRecord {
 }
 
 /**
+ * ADR 1169/1170 CAT-10 — DSAR erasure: the task is run state and is KEPT; a
+ * `principalId` naming the subject becomes `[erased]`. It is attribution only
+ * (never projected onto the wire, never read for authorization — §E re-checks
+ * the TENANT binding). Compare-and-swap so a concurrent state write is kept.
+ */
+export async function eraseA2aTaskSubject(tenantId: string, forms: ReadonlySet<string>): Promise<number> {
+  const rewrite = (t: A2aTaskRecord): A2aTaskRecord | null =>
+    (t.tenantId === tenantId && t.principalId !== undefined && forms.has(t.principalId) ? { ...t, principalId: ERASED } : null);
+  return rewriteRowsWithCas(tasks, (t) => t.taskId, (await listA2aTasksForTenant(tenantId)).filter((t) => rewrite(t) !== null), rewrite, 'a2a task erasure');
+}
+
+/** ADR 1170 — the read twin of `eraseA2aTaskSubject`: the task, its run and
+ *  state, never the push config. Read only. */
+export async function listA2aTasksForSubjectExport(tenantId: string, forms: ReadonlySet<string>): Promise<unknown[]> {
+  return (await listA2aTasksForTenant(tenantId))
+    .filter((t) => t.tenantId === tenantId && t.principalId !== undefined && forms.has(t.principalId))
+    .map((t) => ({ taskId: t.taskId, runId: t.runId, state: t.state, principalId: t.principalId, ...(t.protocolVersion ? { protocolVersion: t.protocolVersion } : {}) }));
+}
+
+/**
  * §E — may `tenantId` read this record?
  *
  * `strict` is the 1.0 rule: the record MUST carry a tenant binding and it MUST
@@ -287,6 +312,9 @@ const tasks = new DurableCollection<A2aTaskRecord>(
   undefined,
   (t) => t.tenantId ?? UNBOUND_TENANT_SLICE,
 );
+declareCollection('a2a:task', { // ADR 1169 P2
+  owner: 'host', description: 'One durable A2A task bound 1:1 to its backing run: projected task state, status message, optional push config (sealed credential), tenant of record and the authenticated remote principal that opened it', tenantKey: 'indexed', pii: ['principalId'], erasure: 'eraser', retention: { kind: 'operational', days: 90 }, references: [{ field: 'runId', target: 'run', onDelete: 'keep' }],
+});
 
 /** Read the persisted durable Task, or null when none exists (RFC 0100 §3 —
  *  `tasks/get` returns live state after disconnect; not-found when no record). */
@@ -350,6 +378,9 @@ interface A2aMessageClaim {
   tenantId: string;
 }
 const messageClaims = new DurableCollection<A2aMessageClaim>('a2a:msgclaim', (c) => c.claimKey);
+declareCollection('a2a:msgclaim', { // ADR 1169 P2
+  owner: 'host', description: 'The idempotency claim for one (peer principal, messageId) SendMessage, keyed by a SHA-256 of that triple, pointing at the task it created', tenantKey: 'field', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 14 }, references: [{ field: 'taskId', target: 'a2a:task', onDelete: 'keep' }],
+});
 
 /**
  * The claim's storage key: a SHA-256 of the NUL-joined triple, never the raw
@@ -624,6 +655,57 @@ export async function deleteA2aTaskPushConfig(taskId: string, configId?: string)
   }
   return false;
 }
+
+// ── RI-11 — retention ────────────────────────────────────────────────────────
+/** A FINISHED task is kept this long after its last update (a peer may still
+ *  `GetTask` it to read the outcome); an in-flight task is never aged out. */
+export const A2A_TERMINAL_TASK_RETENTION_DAYS = 90;
+/** A `messageId` claim is kept this long (the retry window it guards), and
+ *  only once its task is finished or gone: a claim on a live task still stops
+ *  a retried `SendMessage` from opening a second run. */
+export const A2A_MESSAGE_CLAIM_RETENTION_DAYS = 14;
+/** Per-store per-tick delete cap; the next tick takes the next slice. */
+const A2A_SWEEP_MAX_DELETES = 1000;
+
+/**
+ * RI-11 — the default-window sweep (ADR 0951 D3) for `a2a:task` and
+ * `a2a:msgclaim`, which had no retention at all. Idempotent, per row, skips a
+ * tenant under legal hold (an unbound pre-P2 task has no tenant to hold and is
+ * aged out on its state and age alone). Bounded per tick.
+ */
+export async function sweepAgedA2aRows(nowMs: number = Date.now()): Promise<PurgeOutcome> {
+  const taskCutoff = nowMs - A2A_TERMINAL_TASK_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+  const claimCutoff = nowMs - A2A_MESSAGE_CLAIM_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+  const held = new Map<string, boolean>();
+  const isHeld = async (tenantId: string | undefined): Promise<boolean> => {
+    if (!tenantId) return false;
+    if (!held.has(tenantId)) held.set(tenantId, (await getRetentionHold(tenantId)) !== null);
+    return held.get(tenantId) === true;
+  };
+  const olderThan = (iso: string, cutoff: number): boolean => {
+    const t = Date.parse(iso);
+    return Number.isFinite(t) && t < cutoff;
+  };
+  let deleted = 0; let failed = 0;
+  let taskDeletes = 0;
+  for (const t of await tasks.list()) {
+    if (taskDeletes >= A2A_SWEEP_MAX_DELETES) break;
+    if (!isTerminalTaskState(t.state) || !olderThan(t.updatedAt, taskCutoff)) continue;
+    if (await isHeld(t.tenantId)) continue;
+    try { if (await tasks.compareAndDelete(t)) { deleted += 1; taskDeletes += 1; } } catch { failed += 1; }
+  }
+  let claimDeletes = 0;
+  for (const c of await messageClaims.list()) {
+    if (claimDeletes >= A2A_SWEEP_MAX_DELETES) break;
+    if (!olderThan(c.updatedAt, claimCutoff)) continue;
+    if (await isHeld(c.tenantId)) continue;
+    const rec = await tasks.get(c.taskId);
+    if (rec && !isTerminalTaskState(rec.state)) continue;
+    try { if (await messageClaims.compareAndDelete(c)) { deleted += 1; claimDeletes += 1; } } catch { failed += 1; }
+  }
+  return { deleted, ...(failed ? { failed } : {}) };
+}
+registerDefaultWindowSweep({ feature: 'a2a-tasks', sweep: (nowMs) => sweepAgedA2aRows(nowMs) });
 
 /** Test-only: drop every persisted durable Task. */
 export async function __resetA2aTaskStore(): Promise<void> {

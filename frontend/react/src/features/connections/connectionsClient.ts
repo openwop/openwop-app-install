@@ -40,6 +40,11 @@ export interface Connection {
   orgId?: string;
   /** ADR 0783 D1 — set when workflows may call this connection as a data source. */
   dataSource?: { baseUrl: string; updatedAt: string };
+  /** When the access token ends (oauth2), if the provider says. */
+  expiresAt?: string;
+  /** ADR 1204 P2 — set when the connection cannot refresh and ends within a week:
+   *  the moment to reconnect by. */
+  reconnectBy?: string;
 }
 
 const base = `${config.baseUrl}/host/openwop-app`;
@@ -131,6 +136,8 @@ export async function setDataSource(connectionId: string, baseUrl: string | null
 export interface OAuthClientConfig {
   provider: string;
   clientId: string;
+  /** ADR 1204 — Facebook Login for Business configuration ids (not secret). */
+  loginConfig?: { read?: string; write?: string };
   configured: boolean;
   updatedAt: string;
   updatedBy?: string;
@@ -148,21 +155,39 @@ export async function listOAuthClients(): Promise<OAuthClientConfig[]> {
 
 /** The configured clients plus the redirect URI the SERVER sends for each
  *  provider (its own `redirectUri()`), which is what an operator must register.
- *  An older server without `redirectUris` yields `{}`: the panel then shows no
- *  URI rather than a guess. */
-export async function listOAuthClientsWithRedirects(): Promise<{ clients: OAuthClientConfig[]; redirectUris: Record<string, string> }> {
+ *  An older server without `redirectUris` yields `null`: the panel then shows no
+ *  URI rather than a guess. A provider missing from a reported map is one whose
+ *  URI the server could not build (e.g. no callback base configured).
+ *
+ *  ADR 1194 O0 — `nextRedirectUris` is the unversioned URI the v2 move
+ *  registers next, from the same server builder. The server omits it once it
+ *  already sends the unversioned URI (current equals next), so `{}` then. */
+export interface OAuthClientsRead {
+  clients: OAuthClientConfig[];
+  redirectUris: Record<string, string> | null;
+  nextRedirectUris: Record<string, string>;
+}
+export async function listOAuthClientsWithRedirects(): Promise<OAuthClientsRead> {
   const res = await fetch(`${base}/connections-oauth-clients`, fetchOpts({ headers: authedHeaders() }));
   if (res.status === 403) throw new ForbiddenError('not a superadmin');
-  const body = await asJson<{ clients: OAuthClientConfig[]; redirectUris?: Record<string, string> }>(res, 'listOAuthClients');
-  return { clients: body.clients, redirectUris: body.redirectUris ?? {} };
+  const body = await asJson<{ clients: OAuthClientConfig[]; redirectUris?: Record<string, string>; nextRedirectUris?: Record<string, string> }>(res, 'listOAuthClients');
+  return { clients: body.clients, redirectUris: body.redirectUris ?? null, nextRedirectUris: body.nextRedirectUris ?? {} };
 }
 
 /** Configure a provider's OAuth client (superadmin). The secret is write-only —
  *  it is sealed server-side and never read back. */
-export async function setOAuthClient(provider: string, clientId: string, clientSecret: string): Promise<void> {
+export async function setOAuthClient(
+  provider: string, clientId: string, clientSecret: string,
+  loginConfig?: { read?: string; write?: string },
+): Promise<void> {
+  const body = {
+    clientId, clientSecret,
+    ...(loginConfig?.read ? { loginConfigRead: loginConfig.read } : {}),
+    ...(loginConfig?.write ? { loginConfigWrite: loginConfig.write } : {}),
+  };
   const res = await fetch(
     `${base}/connections-oauth-clients/${encodeURIComponent(provider)}`,
-    fetchOpts({ method: 'PUT', headers: jsonHeaders(), body: JSON.stringify({ clientId, clientSecret }) }),
+    fetchOpts({ method: 'PUT', headers: jsonHeaders(), body: JSON.stringify(body) }),
   );
   if (!res.ok) {
     let detail = '';

@@ -16,6 +16,7 @@
  * sets `updatedBy` off `system` and freezes the page).
  */
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { createLogger } from '../observability/logger.js';
 import {
   createPage, getPage, listPages, transitionPage, updatePage,
@@ -125,6 +126,9 @@ function buildSections(): Section[] {
 export const FEATURE_SECTIONS: Section[] = buildSections();
 
 const seedMarker = new DurableCollection<{ id: 'seed'; version: number }>('features-page-seed', (m) => m.id);
+declareCollection('features-page-seed', { // ADR 1169 P2
+  owner: 'host', description: 'The version of the features-page seed last applied to the system site', tenantKey: 'host-global', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row, overwritten when the seed version changes' },
+});
 
 let ensuring: Promise<Page> | null = null;
 

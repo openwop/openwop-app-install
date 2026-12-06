@@ -18,6 +18,7 @@
  */
 import { createHash } from 'node:crypto';
 import { DurableCollection, keyableTenant, registerTenantPurgeHook } from '../hostExtPersistence.js';
+import { declareCollection } from '../dataCatalog.js';
 import { registerKvAgeOut } from '../kvAgeOut.js';
 import { runOwner } from '../runOwner.js';
 import type { RunRecord } from '../../types.js';
@@ -35,6 +36,9 @@ const KEY = /^[A-Za-z0-9._-]{1,64}$/;
 interface CounterRow { k: string; tenantId: string; count: number; updatedAt: string }
 
 const rows = new DurableCollection<CounterRow>(NAME, (r) => r.k);
+declareCollection('eval-counter', { // ADR 1169 P2
+  owner: 'host', description: 'One conformance eval counter, keyed by tenant, a hash of the run owner and the counter key', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 1 },
+});
 
 registerKvAgeOut({ id: NAME, prefix: PREFIX, ttlDays: TTL_DAYS, timestampField: 'updatedAt' });
 

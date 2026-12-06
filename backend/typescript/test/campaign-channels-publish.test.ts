@@ -3,7 +3,7 @@
  * (publish-landing-page / publish-email-sequence) over the cms + email feature
  * surfaces. Covers: the draft→entity mappers; fail-closed when the owning surface
  * is absent; org resolution from the brief; the real-surface delegation creating
- * DRAFT-only entities; replay idempotency (a re-run never duplicates); and tenant
+ * DRAFT-only entities; same-run idempotency; and tenant
  * isolation (the write keys on the scope tenant, never on args).
  *
  * Sabotage that turns it red: drop the `cms`/`email` capability check; resolve the
@@ -114,6 +114,15 @@ describe('publish-landing-page — mapper + fail-closed', () => {
   });
 });
 
+describe('publish-landing-page — error boundary', () => {
+  it('keeps arbitrary host error codes behind the existing publish_failed boundary', async () => {
+    const cms = { createDraftPage: async () => { throw Object.assign(new Error('private failure'), { code: 'ENOENT' }); } };
+    const out = await publishLP({ features: { cms }, inputs: { orgId: 'o1', draft: landingDraft }, runId: 'error-run', nodeId: 'n1' });
+    expect(out.status).toBe('failed');
+    expect(out.error?.code).toBe('publish_failed');
+  });
+});
+
 describe('publish-email-sequence — mapper + fail-closed', () => {
   it('fails closed when ctx.features.email is absent', async () => {
     const out = await publishEmail({ features: {}, inputs: { draft: emailDraft } });
@@ -157,7 +166,7 @@ describe('publish-email-sequence — mapper + fail-closed', () => {
 describe('real cms surface delegation — DRAFT-only + idempotent + tenant-isolated', () => {
   beforeEach(async () => { await __resetCms(); });
 
-  it('creates a real DRAFT page, and a replay returns the SAME page (no duplicate)', async () => {
+  it('creates a real DRAFT page, and a same-run retry returns the SAME page (no duplicate)', async () => {
     const cms = buildCmsSurface({ tenantId: 't1', runId: 'run-A' });
     const sections = [{ type: 'hero', data: { heading: 'Hello' } }];
     const first = await cms.createDraftPage({ orgId: 'o1', title: 'My Page', sections, pageId: 'page:run-A:n1' });
@@ -165,7 +174,7 @@ describe('real cms surface delegation — DRAFT-only + idempotent + tenant-isola
     const pages1 = await listPages('t1', 'o1');
     expect(pages1).toHaveLength(1);
 
-    // Replay: same deterministic pageId → same page, store unchanged.
+    // Same-run retry: same deterministic pageId → same page, store unchanged.
     const second = await cms.createDraftPage({ orgId: 'o1', title: 'My Page', sections, pageId: 'page:run-A:n1' });
     expect(second.pageId).toBe(first.pageId);
     // The SAME row returned, not re-written (slug unchanged). Double guard (honest

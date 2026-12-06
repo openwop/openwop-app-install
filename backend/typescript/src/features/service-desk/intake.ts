@@ -20,6 +20,11 @@
 import { createLogger } from '../../observability/logger.js';
 import { resolveToggle } from '../../host/featureToggles/service.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
+import { declarePiiFields } from '../../host/dataClassification.js';
+import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
+import { ERASED_USER_REF, subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 import { registerInboundObserver } from '../connections/inboundWebhooks.js';
 import { extractWaInbound, normalizeWaNumber } from '../whatsapp/whatsappService.js';
 import { ownerPublicRuntimeLapsed } from '../../host/publicLapse.js';
@@ -46,6 +51,11 @@ export const intakeConfigs = new DurableCollection<IntakeConfig>(
   undefined,
   (c) => c.tenantId,
 );
+declareCollection('service-desk:config', { // ADR 1169 P2
+  owner: 'service-desk', description: 'The service desk intake config of a tenant: the org new tickets file under, per-priority SLA hours, and who last changed it', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per tenant, kept until changed' },
+});
+// Census wave G — `updatedBy` is the member who last saved the intake config; eraseServiceDeskIntakeConfigSubject re-attributes it.
+declarePiiFields('service-desk:config', ['updatedBy'], { maskGloballyByFieldName: false });
 
 export async function getIntakeConfig(tenantId: string): Promise<IntakeConfig | null> {
   const c = await intakeConfigs.get(tenantId);
@@ -61,6 +71,36 @@ export async function setIntakeConfig(tenantId: string, defaultOrgId: string, up
   const cfg: IntakeConfig = { tenantId, defaultOrgId, ...(sla ? { slaHoursByPriority: sla } : {}), updatedBy, updatedAt: new Date().toISOString() };
   await intakeConfigs.put(cfg);
   return cfg;
+}
+
+/** ADR 1169/1170 CAT-9 — DSAR erasure: the tenant's intake config is KEPT; an
+ *  `updatedBy` naming the subject becomes `[erased]`. */
+export async function eraseServiceDeskIntakeConfigSubject(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
+  if (!tenantId || !subjectKey || subjectKey === ERASED_USER_REF) return { rowsTouched: 0 };
+  const { forms } = subjectKeyForms(subjectKey);
+  const c = await getIntakeConfig(tenantId);
+  if (!c || !forms.has(c.updatedBy)) return { rowsTouched: 0 };
+  if (!(await intakeConfigs.compareAndSwap(c, { ...c, updatedBy: ERASED_USER_REF }))) {
+    // A concurrent save replaced the row; re-check the new one once.
+    const fresh = await getIntakeConfig(tenantId);
+    if (!fresh || !forms.has(fresh.updatedBy)) return { rowsTouched: 0 };
+    await intakeConfigs.put({ ...fresh, updatedBy: ERASED_USER_REF });
+  }
+  return { rowsTouched: 1 };
+}
+
+/** ADR 1170 — the read twin of `eraseServiceDeskIntakeConfigSubject`. Read only. */
+export async function exportServiceDeskIntakeConfigSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey || subjectKey === ERASED_USER_REF) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const c = await getIntakeConfig(tenantId);
+  return c && forms.has(c.updatedBy) ? { serviceDeskIntakeConfig: [{ defaultOrgId: c.defaultOrgId, updatedBy: c.updatedBy, updatedAt: c.updatedAt }] } : {};
+}
+
+/** Registered from `feature.ts` (runs for every feature regardless of toggle). */
+export function registerServiceDeskIntakeConfigErasure(): void {
+  registerSubjectEraser(eraseServiceDeskIntakeConfigSubject);
+  registerSubjectExporter(exportServiceDeskIntakeConfigSubject, { mirrors: ['eraseServiceDeskIntakeConfigSubject'] });
 }
 
 /** ADR 0878 D2 — validate an operator's SLA table: integer hours 0–720 per known

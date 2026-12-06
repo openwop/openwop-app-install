@@ -14,6 +14,7 @@
  * tool catalog + an MCP/HTTP executor here instead.
  */
 
+import type { CurrentUserTurn } from './currentUserTurn.js';
 import type { ChatClarificationSink } from './clarificationChat.js';
 import { createKnowledgeSurface } from './knowledgeSurface.js';
 import { createWebResearchSurface } from './webResearchSurface.js';
@@ -832,6 +833,14 @@ export interface AgentToolCallScope {
   onClarificationAsk?: ChatClarificationSink | undefined;
   /** ADR 1017 D2 — chat only (see `BundleScope.turnMessageId`). */
   turnMessageId?: string | undefined;
+  /** ADR 1195 D1 — chat only (see `BundleScope.userTurn`); handed only to
+   *  `contentTrust: 'untrusted'` tools (D2). */
+  userTurn?: CurrentUserTurn | undefined;
+}
+
+function withoutUserTurn(scope: BundleScope): BundleScope {
+  const { userTurn: _omitted, ...rest } = scope;
+  return rest;
 }
 
 export function createScopedAgentToolProvider(
@@ -849,6 +858,7 @@ export function createScopedAgentToolProvider(
     ...(scope.onRunDispatched ? { onRunDispatched: scope.onRunDispatched } : {}),
     ...(scope.onClarificationAsk ? { onClarificationAsk: scope.onClarificationAsk } : {}),
     ...(scope.turnMessageId ? { turnMessageId: scope.turnMessageId } : {}),
+    ...(scope.userTurn ? { userTurn: scope.userTurn } : {}),
   });
 }
 
@@ -871,7 +881,9 @@ export function createAgentToolProvider(
         // `JSON.parse`, and wrapping it in prose here corrupts them. Fencing at
         // this layer broke `cfp1-small-packs-agent-tools.test.ts` with
         // `SyntaxError: Unexpected token 'B', "BEGIN UNTR"`.
-        return await tool.run(input, scope);
+        // ADR 1195 D2 — the person's turn and files reach only a tool whose
+        // results are fenced as untrusted when the model reads them.
+        return await tool.run(input, tool.contentTrust === 'untrusted' || !scope.userTurn ? scope : withoutUserTurn(scope));
       } catch (err) {
         // ADR 0764 (grade-code CHATCD-3) — a LOST LEASE is not a tool failure: this
         // instance no longer owns the run, and swallowing it into a tool error let

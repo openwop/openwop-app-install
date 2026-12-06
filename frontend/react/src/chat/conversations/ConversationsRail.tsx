@@ -66,8 +66,9 @@ interface Props {
   /** Start a fresh conversation — the single next action on the empty state. */
   onNewChat: () => void;
   /** Open-or-resume the Workspace conversation (ADR 0043 Phase 6 — the
-   *  assistant's tenant-graph chat). */
-  onOpenWorkspace: () => void;
+   *  assistant's tenant-graph chat). Omitted: the Workspace button is not shown
+   *  (ADR 1040 D5 — an agent's own page lists only that agent's threads). */
+  onOpenWorkspace?: () => void;
   /** Create a new channel (ADR 0154 Phase 2) — the "+" on the Channels section
    *  header. When set, the Channels section header renders even with zero
    *  channels (so the first one can be created). */
@@ -226,7 +227,7 @@ export function ConversationsRail({
         title={t('conversationsHeading')}
         onClose={onClose}
         closeLabel={t('closeConversations')}
-        actions={
+        actions={onOpenWorkspace ? (
           <Button
             variant="secondary" className="sesshist-mini-btn u-mr-2"
             onClick={onOpenWorkspace}
@@ -235,7 +236,7 @@ export function ConversationsRail({
             <span aria-hidden className="u-iflex u-mr-1"><BuildingIcon size={12} /></span>
             {t('workspace')}
           </Button>
-        }
+        ) : undefined}
       />
 
       {/* The active conversation's participants (Zone 1) moved OUT of the rail into the

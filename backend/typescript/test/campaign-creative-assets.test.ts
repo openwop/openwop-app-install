@@ -109,7 +109,7 @@ describe('media asset lineage (ADR 0229)', () => {
 
 describe('ctx.features.media.createAssetFromServeUrl (ADR 0229)', () => {
   it('registers a host-stored byte asset as a durable library asset with lineage', async () => {
-    const stored = await storeMediaAsset('tA', { contentBase64: PNG_B64, contentType: 'image/png' });
+    const stored = await storeMediaAsset('tA', { owner: { orgId: 'tA' }, contentBase64: PNG_B64, contentType: 'image/png' });
     const surface = buildMediaSurface({ tenantId: 'tA', runId: 'run-1' });
     const out = await surface.createAssetFromServeUrl({
       orgId: 'o1',
@@ -147,7 +147,7 @@ describe('ctx.features.media.createAssetFromServeUrl (ADR 0229)', () => {
   });
 
   it('a FOREIGN tenant token reads as not-found (RFC 0055 tenant scoping)', async () => {
-    const stored = await storeMediaAsset('tB', { contentBase64: PNG_B64, contentType: 'image/png' });
+    const stored = await storeMediaAsset('tB', { owner: { orgId: 'tB' }, contentBase64: PNG_B64, contentType: 'image/png' });
     const surface = buildMediaSurface({ tenantId: 'tA' });
     await expect(surface.createAssetFromServeUrl({ orgId: 'o1', url: stored.url })).rejects.toMatchObject({ code: 'not_found' });
   });
@@ -156,7 +156,7 @@ describe('ctx.features.media.createAssetFromServeUrl (ADR 0229)', () => {
     const surface = buildMediaSurface({ tenantId: 'tA' });
     await expect(surface.createAssetFromServeUrl({ orgId: 'o1', url: '/host/openwop-app/assets/does-not-exist' })).rejects.toMatchObject({ code: 'not_found' });
     await expect(surface.createAssetFromServeUrl({ orgId: 'o1', url: 'http://evil.example/../../etc' })).rejects.toMatchObject({ code: 'validation_error' });
-    const html = await storeMediaAsset('tA', { contentBase64: PNG_B64, contentType: 'text/html' });
+    const html = await storeMediaAsset('tA', { owner: { orgId: 'tA' }, contentBase64: PNG_B64, contentType: 'text/html' });
     await expect(surface.createAssetFromServeUrl({ orgId: 'o1', url: html.url })).rejects.toMatchObject({ code: 'validation_error' });
   });
 });

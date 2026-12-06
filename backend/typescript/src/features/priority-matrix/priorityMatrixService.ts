@@ -13,6 +13,8 @@
 
 import { randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
+import { declarePiiFields } from '../../host/dataClassification.js';
 import { OpenwopError } from '../../types.js';
 import { cleanString } from '../../host/boundedStrings.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
@@ -41,10 +43,31 @@ import {
 } from './types.js';
 
 const lists = new DurableCollection<PriorityList>('priority-matrix:list', (l) => `${l.tenantId}::${l.id}`);
+declareCollection('priority-matrix:list', { // ADR 1169 P2
+  owner: 'priority-matrix', description: 'A priority list of an org: name, kanban board, criteria set, voting mode and aggregation, voter weights by user and the creating user', tenantKey: 'id-prefix', pii: ['createdBy', 'voterWeights'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the list' },
+});
 const scores = new DurableCollection<IdeaScore>('priority-matrix:score', (s) => `${s.listId}::${s.cardId}`);
+declareCollection('priority-matrix:score', { // ADR 1169 P2
+  owner: 'priority-matrix', description: 'The shared criterion scores and computed priority of one idea on a list, and the user who last scored it; it carries no tenant id and goes with its list', tenantKey: 'host-global', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until its idea or list is deleted' }, references: [{ field: 'listId', target: 'priority-matrix:list', onDelete: 'cascade' }, { field: 'cardId', target: 'kanban:card', onDelete: 'cascade' }],
+});
+// Census wave E (ADR 0464 §9): eraseSubjectPriorityMatrix re-attributes it.
+declarePiiFields('priority-matrix:score', ['updatedBy'], { maskGloballyByFieldName: false });
 const votes = new DurableCollection<IdeaVote>('priority-matrix:vote', (v) => `${v.listId}::${v.cardId}::${v.voterId}`);
+declareCollection('priority-matrix:vote', { // ADR 1169 P2
+  owner: 'priority-matrix', description: 'One member vote of criterion scores on one idea; it carries no tenant id and goes with its list', tenantKey: 'host-global', pii: ['voterId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until its idea or list is deleted' }, references: [{ field: 'listId', target: 'priority-matrix:list', onDelete: 'cascade' }, { field: 'cardId', target: 'kanban:card', onDelete: 'cascade' }],
+});
+// Census wave E (ADR 0464 §9): eraseSubjectPriorityMatrix deletes the voter's row.
+declarePiiFields('priority-matrix:vote', ['voterId'], { maskGloballyByFieldName: false });
 const sessions = new DurableCollection<PlanningSession>('priority-matrix:session', (s) => `${s.tenantId}::${s.id}`);
+declareCollection('priority-matrix:session', { // ADR 1169 P2
+  owner: 'priority-matrix', description: 'A planning session on a list: selection, criteria snapshot, agenda document or markdown, rationale, scenarios and the creating user', tenantKey: 'id-prefix', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until its list is deleted' }, references: [{ field: 'listId', target: 'priority-matrix:list', onDelete: 'cascade' }],
+});
 const schedules = new DurableCollection<IdeaSchedule>('priority-matrix:schedule', (s) => `${s.listId}::${s.cardId}`);
+declareCollection('priority-matrix:schedule', { // ADR 1169 P2
+  owner: 'priority-matrix', description: 'The target and start dates of one idea on a list and the user who set them; it carries no tenant id and goes with its list', tenantKey: 'host-global', pii: ['setBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until its idea or list is deleted' }, references: [{ field: 'listId', target: 'priority-matrix:list', onDelete: 'cascade' }, { field: 'cardId', target: 'kanban:card', onDelete: 'cascade' }],
+});
+// Census wave E (ADR 0464 §9): eraseSubjectPriorityMatrix re-attributes it.
+declarePiiFields('priority-matrix:schedule', ['setBy'], { maskGloballyByFieldName: false });
 
 /** A scored value + the voter's weight (ADR 0059 weighted voters). */
 interface WeightedScore { value: number; weight: number }

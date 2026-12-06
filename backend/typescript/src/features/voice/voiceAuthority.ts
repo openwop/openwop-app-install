@@ -102,7 +102,10 @@ async function stillPresent(snap: VoiceAuthoritySnapshot): Promise<boolean> {
 
 /** `credential_revoked` (VOX2-F3) — the `owk_` key that opened the call was
  *  revoked or expired, or the workspace turned API keys off. */
-export type VoiceAuthorityLapse = 'toggle_off' | 'session_not_live' | 'credential_revoked' | 'not_a_member' | 'missing_scope';
+export type VoiceAuthorityLapse = 'toggle_off' | 'session_not_live' | 'credential_revoked' | 'not_a_member' | 'missing_scope'
+  /** ADR 1169 RI-12 — the conversation the call is bound to was deleted, or its opener
+   *  can no longer see it (asked by the sideband, not by `voiceAuthorityHolds`). */
+  | 'conversation_lost';
 /** `authority_unavailable` — a store error while re-checking (grade-code VOX2CD-3).
  *  It refuses the CURRENT event (fail-closed) but is not a lapse: the call is not
  *  ended for a transient fault. */

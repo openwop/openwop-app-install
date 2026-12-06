@@ -23,7 +23,8 @@ import { registerSubjectEraser, type SubjectEraseReport } from '../subjectErasur
 import { ERASED_USER_REF, subjectKeyForms } from '../subjectErasureRedaction.js';
 import { getUser } from '../../features/users/usersService.js';
 import { createLogger } from '../../observability/logger.js';
-import { eraseToggleSubject } from './service.js';
+import { eraseToggleSubject, toggleSubjectRows } from './service.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../subjectExport.js';
 
 const log = createLogger('host.featureToggles.erasure');
 
@@ -48,6 +49,20 @@ export async function eraseFeatureToggleSubject(tenantId: string, subjectKey: st
   return { rowsTouched: changed.length };
 }
 
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseFeatureToggleSubject`, matched
+ * the SAME way (`toggleSubjectIds`: the key's forms plus the home-tenant principal):
+ *  - `featureToggles`: each feature toggle whose closed-beta cohort admits the
+ *    person, or that they saved last. Never the other cohort members.
+ * Host-global rows, as the eraser states. Read only.
+ */
+export async function exportFeatureToggleSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey || subjectKey === ERASED_USER_REF) return {};
+  const out = await toggleSubjectRows(await toggleSubjectIds(tenantId, subjectKey));
+  return out.length ? { featureToggles: out } : {};
+}
+
 export function registerFeatureToggleErasure(): void {
   registerSubjectEraser(eraseFeatureToggleSubject);
+  registerSubjectExporter(exportFeatureToggleSubject, { mirrors: ['eraseFeatureToggleSubject'] }); // ADR 1170 P2
 }

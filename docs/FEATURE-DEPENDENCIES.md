@@ -12,7 +12,7 @@
 | Declared (`dependsOn`) | 16 | real hard deps, disable-lock active |
 | Undeclared → always-on target | 120 | correctly undeclared — an always-on dep can never lock (ADR 0439) |
 | **[1] Primitive** (undeclared → toggleable) | **0** | misfiled cross-cutting infra → **extract to a `host/` seam** |
-| **[2] Soft-read** (undeclared → toggleable) | **110** | domain read, target vacuous-when-off → **leave documented** (no lock) |
+| **[2] Soft-read** (undeclared → toggleable) | **111** | domain read, target vacuous-when-off → **leave documented** (no lock) |
 | **[3] Hard-dep** (undeclared → toggleable) | **0** | target refuses when off → **declare `dependsOn`** |
 
 The goal (ADR 0446) is **not** "drive the total to zero." It is: extract the **[1]**
@@ -39,6 +39,7 @@ _None._
 | `sharing` | `app-builder` | static | shareProjection | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `commerce` | `billing` | static | stripeApi, billingService, subscriptionInvoiceHook | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `commerce-connect` | `billing` | static | stripeApi, connectEventHook, billingService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
+| `media` | `cad` | dyn | meshAssets | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `brand` | `campaign-brief` | dyn | briefService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `campaign-channels` | `campaign-brief` | static | briefService, types | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `campaign-orchestration` | `campaign-brief` | static | briefService, types | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |

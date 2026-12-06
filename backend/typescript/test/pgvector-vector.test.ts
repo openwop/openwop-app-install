@@ -26,15 +26,35 @@ describe('pgvector SQL builders (pins the live SQL — the unrunnable path)', ()
   });
   it('upsert uses ON CONFLICT', () => {
     expect(upsertSql('host_vectors')).toBe(
-      'INSERT INTO host_vectors (tenant, namespace, id, embedding, metadata) VALUES ($1, $2, $3, $4::vector, $5::jsonb) '
-      + 'ON CONFLICT (tenant, namespace, id) DO UPDATE SET embedding = EXCLUDED.embedding, metadata = EXCLUDED.metadata',
+      'INSERT INTO host_vectors (tenant, namespace, id, embedding, metadata, embedder_id) VALUES ($1, $2, $3, $4::vector, $5::jsonb, $6::text) '
+      + 'ON CONFLICT (tenant, namespace, id) DO UPDATE SET embedding = EXCLUDED.embedding, metadata = EXCLUDED.metadata, '
+      + 'embedder_id = EXCLUDED.embedder_id',
     );
   });
   it('nearest uses the cosine distance operator, similarity score, ordered', () => {
-    // exact: the tenant + namespace predicate is part of the pin
+    // exact: the tenant + namespace predicate is part of the pin — in BOTH scans (the
+    // ADR 1184 embedder counts and the nearest-neighbour scan).
     expect(nearestSql('host_vectors')).toBe(
-      'SELECT id, metadata, 1 - (embedding <=> $1::vector) AS score FROM host_vectors '
-      + 'WHERE tenant = $2 AND namespace = $3 ORDER BY embedding <=> $1::vector LIMIT $4',
+      'WITH st AS (SELECT count(*) FILTER (WHERE embedder_id IS NULL)::int AS legacy, '
+      + 'count(*) FILTER (WHERE embedder_id IS NOT NULL)::int AS stamped, '
+      + 'count(*) FILTER (WHERE embedder_id IS DISTINCT FROM $5::text)::int AS other, '
+      + 'count(*) FILTER (WHERE embedder_id = $5::text)::int AS mine '
+      + 'FROM host_vectors WHERE tenant = $2 AND namespace = $3) '
+      + 'SELECT st.legacy, st.stamped, st.other, st.mine, m.id, m.metadata, m.score FROM st LEFT JOIN LATERAL ('
+      // ADR 1184 VEC-4 — ANN branch: the bare equality a partial HNSW index can prove.
+      + '(SELECT id, metadata, 1 - (embedding <=> $1::vector) AS score FROM host_vectors '
+      + 'WHERE embedder_id = $5::text AND tenant = $2 AND namespace = $3 AND st.mine >= $6::int '
+      + 'ORDER BY embedding <=> $1::vector LIMIT $4) UNION ALL '
+      // exact branch: `+ 0` so no index can serve the order.
+      + '(SELECT id, metadata, 1 - (embedding <=> $1::vector) AS score FROM host_vectors '
+      + 'WHERE embedder_id = $5::text AND tenant = $2 AND namespace = $3 AND st.mine < $6::int '
+      + 'ORDER BY (embedding <=> $1::vector) + 0 LIMIT $4) UNION ALL '
+      // legacy rows: the migration window, or a legacy caller.
+      + '(SELECT id, metadata, 1 - (embedding <=> $1::vector) AS score FROM host_vectors '
+      + 'WHERE embedder_id IS NULL AND tenant = $2 AND namespace = $3 AND ($5::text IS NULL OR st.stamped = 0) '
+      + 'ORDER BY (embedding <=> $1::vector) + 0 LIMIT $4)) m ON true '
+      // grade-code VEC-1 — the outer select is ordered too (a lateral's order is not the result's).
+      + 'ORDER BY m.score DESC NULLS LAST, m.id',
     );
   });
   it('delete by id array', () => {
@@ -58,7 +78,7 @@ function makeFakeRunner() {
       store.set(`${tenant}|${ns}|${id}`, { vector: parseVec(vecLit), metadata: JSON.parse(metaJson) });
       return { rows: [] };
     }
-    if (sql.startsWith('SELECT')) {
+    if (sql.startsWith('WITH')) { // ADR 1184 — nearestSql opens with the embedder-count CTE
       const [vecLit, tenant, ns, k] = params as [string, string, string, number];
       const q = parseVec(vecLit);
       const rows = [...store.entries()]

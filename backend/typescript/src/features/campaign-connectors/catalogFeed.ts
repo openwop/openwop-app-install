@@ -23,6 +23,7 @@
 
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { readSessionSecret } from '../../middleware/cookieSession.js';
 import { vendorPublicUrl } from '../featureRoute.js';
 import { catalogSize, iterateCatalog, isPubliclyListed, type Product } from '../commerce/commerceService.js';
@@ -213,6 +214,9 @@ export interface CatalogFeedSettings {
   updatedAt: string;
 }
 const settingsStore = new DurableCollection<CatalogFeedSettings>('campaign-connectors:catalog-feed', (s) => `${s.tenantId}::${s.orgId}`);
+declareCollection('campaign-connectors:catalog-feed', { // ADR 1169 P2
+  owner: 'campaign-connectors', description: 'The product catalog feed settings of an org: enabled flag, signing version, Meta catalog and Merchant Center ids, language and feed label', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per org, overwritten in place and never deleted' },
+});
 const settingsKey = (tenantId: string, orgId: string): string => `${tenantId}::${orgId}`;
 
 /** A read error serves the feed as OFF (fail closed). A WRITE never builds on that
@@ -278,6 +282,9 @@ export function verifyFeedSignature(s: CatalogFeedSettings, version: unknown, si
 
 interface PushLedgerRow { key: string; tenantId: string; orgId: string; platform: CatalogPlatform; itemId: string; hash: string; at: string }
 const pushLedger = new DurableCollection<PushLedgerRow>('campaign-connectors:catalog-push', (r) => `${r.tenantId}::${r.orgId}::${r.platform}::${r.itemId}`);
+declareCollection('campaign-connectors:catalog-push', { // ADR 1169 P2
+  owner: 'campaign-connectors', description: 'The push ledger of one product item to one ad platform for an org: content hash and push time', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept until a push deletes the item from the platform' },
+});
 
 export type CatalogPushOutcome =
   /** `excluded` lists at most EXCLUDED_LIST_CAP of `excludedTotal`; `remaining` is how many

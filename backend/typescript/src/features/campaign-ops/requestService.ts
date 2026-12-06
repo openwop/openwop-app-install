@@ -10,6 +10,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { cleanString } from '../../host/boundedStrings.js';
 import { OpenwopError } from '../../types.js';
@@ -29,6 +30,9 @@ const requests = new DurableCollection<StoredRequest>(
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('campaign-ops:request', { // ADR 1169 P2
+  owner: 'campaign-ops', description: 'A client change request: text, campaign and assets, answers, interpretation, status, duplicate override, change set, runs, earlier versions and the creating user', tenantKey: 'indexed', pii: ['createdBy', 'answers', 'duplicateOverride', 'text', 'previous'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'never deleted outside the demo seed; an edit keeps up to 20 earlier versions in the row' },
+});
 /** CHAN-F19 (ADR 0464 §9) — who made, answered and overrode a request. `eraseRequestActors` tombstones them. */
 declarePiiFields('campaign-ops:request', ['createdBy', 'answers', 'duplicateOverride'], { maskGloballyByFieldName: false });
 
@@ -244,6 +248,26 @@ export async function purgeRequestsForOrg(tenantId: string, orgId: string): Prom
   let n = 0;
   for (const r of await listRequests(tenantId, orgId)) if (await requests.delete(`${tenantId}::${orgId}::${r.requestId}`)) n++;
   return n;
+}
+
+/** ADR 1170 P2 — read half of `eraseRequestActors`: requests this person
+ *  created, the answers they gave, and a duplicate override they wrote (with
+ *  its reason, which the eraser blanks). Nobody else's id. Read only. */
+export async function requestActorRows(tenantId: string, forms: ReadonlySet<string>): Promise<Array<{
+  orgId: string; requestId: string; created: boolean; createdAt: string;
+  answers: Array<{ questionId: string; value: string; answeredAt: string }>;
+  duplicateOverride?: { reason: string; at: string };
+}>> {
+  const out: Awaited<ReturnType<typeof requestActorRows>> = [];
+  for (const r of await requests.listForTenantIndexed(tenantId)) {
+    if (r.tenantId !== tenantId) continue;
+    const created = forms.has(r.createdBy);
+    const answers = r.answers.filter((a) => forms.has(a.answeredBy)).map((a) => ({ questionId: a.questionId, value: a.value, answeredAt: a.answeredAt }));
+    const o = r.duplicateOverride && forms.has(r.duplicateOverride.by) ? { reason: r.duplicateOverride.reason, at: r.duplicateOverride.at } : undefined;
+    if (!created && !answers.length && !o) continue;
+    out.push({ orgId: r.orgId, requestId: r.requestId, created, createdAt: r.createdAt, answers, ...(o ? { duplicateOverride: o } : {}) });
+  }
+  return out;
 }
 
 /**

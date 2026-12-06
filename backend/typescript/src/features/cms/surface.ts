@@ -21,6 +21,7 @@ import { getContentLanguageSettings, getLocaleGrant, getPage as getStoredPage, g
 import { queueContentApproval } from './contentApproval.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
 import { runOrgScopeSubject } from '../../host/accessControlService.js';
+import { assertEffectAllowed } from '../../host/runEffectContext.js';
 
 export function buildCmsSurface(scope: BundleScope): FeatureSurface {
   const tenantId = scope.tenantId;
@@ -28,14 +29,17 @@ export function buildCmsSurface(scope: BundleScope): FeatureSurface {
   return {
     // Create a DRAFT page (ADR 0162) from a Campaign Studio landing-page draft. The
     // service sanitizes every section + enforces slug uniqueness; status is 'draft'
-    // (never published here). Idempotent on a deterministic `pageId` so a node
-    // replay/fork returns the same page rather than duplicating it.
+    // (never published here). A deterministic pageId deduplicates one run/node;
+    // replay serving belongs to the executor, with this write seam as backstop.
     createDraftPage: async (args) => {
       // ADR 0205 CMSGAP-1 — a translator grant is overlay-only on every path;
       // page creation authors base content.
       if (scope.actingUserId && (await getLocaleGrant(tenantId, str(args.orgId), scope.actingUserId))) {
         throw new OpenwopError('forbidden_scope', 'Your translator grant covers locale overlays only.', 403, {});
       }
+      // Coupled with the publisher's manifest classification (ADR 0162 correction).
+      // After the existing translator refusal, before the first durable write.
+      assertEffectAllowed('cms-write', 'cms.create-draft-page');
       const slug = optStr(args.slug);
       const pageId = optStr(args.pageId);
       const page = await createPage({
@@ -210,6 +214,21 @@ export function buildCmsSurface(scope: BundleScope): FeatureSurface {
         notify: true,
       });
       return { submitted: true, status: updated.status, pageId: updated.pageId };
+    },
+
+    // ADR 1154 D8 — the org's pages created by the given runs (ids, titles and
+    // status only), so the campaign launch run finds the landing pages its channel
+    // runs drafted (a draft page records its run as `createdBy`). Read-only; drafts
+    // are already visible to members.
+    listPagesCreatedBy: async (args) => {
+      const runIds = new Set((Array.isArray(args.runIds) ? args.runIds : []).filter((r): r is string => typeof r === 'string' && r.length > 0));
+      if (runIds.size === 0) return { pages: [] };
+      const pages = await listPages(tenantId, str(args.orgId));
+      return {
+        pages: pages
+          .filter((p) => runIds.has(p.createdBy))
+          .map((p) => ({ pageId: p.pageId, slug: p.slug, title: p.title, status: p.status })),
+      };
     },
 
     // Published pages for an org (titles/slugs/status — not section bodies).

@@ -22,10 +22,12 @@
  * (one row per (user, emoji), visible to the room). Neither feeds the other.
  */
 
+import { declareCollection } from './dataCatalog.js';
 import { DurableCollection } from './hostExtPersistence.js';
 import type { ServedModel } from './turnAttribution.js';
 import { sanitizeFreeText } from '../byok/textRedaction.js';
 import { registerSubjectEraser } from './subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 import { subjectKeyForms } from './subjectErasureRedaction.js';
 
 export type FeedbackRating = 'up' | 'down' | 'neutral';
@@ -55,6 +57,11 @@ const feedback = new DurableCollection<MessageFeedback>(
   'chat:message-feedback',
   (f) => `${f.tenantId}:${f.conversationId}:${f.messageId}:${f.subjectRef}`,
 );
+declareCollection('chat:message-feedback', { // ADR 1169 P2
+  owner: 'host', description: 'One person rating one chat message up or down, with an optional reason', tenantKey: 'id-prefix', pii: ['subjectRef', 'reason'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept with the conversation; removed when it is deleted or the rater is erased' },
+  references: [{ field: 'conversationId', target: 'chat:conversation', onDelete: 'cascade' }],
+});
+
 
 export function isFeedbackRating(v: unknown): v is FeedbackRating {
   return v === 'up' || v === 'down' || v === 'neutral';
@@ -147,6 +154,16 @@ export async function eraseSubjectFeedback(tenantId: string, subjectKey: string)
  *  reference). Called from the host-erasers boot step (host/hostSubjectErasers.ts). */
 export function registerMessageFeedbackErasure(): void {
   registerSubjectEraser(eraseSubjectFeedback);
+  registerSubjectExporter(exportSubjectFeedback, { mirrors: ['eraseSubjectFeedback'] });
+}
+
+/** ADR 1170 — the subject's own ratings, for the access export: exactly the rows
+ *  `eraseSubjectFeedback` deletes (same key forms, same tenant scan). */
+export async function exportSubjectFeedback(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const match = subjectKeyForms(subjectKey).forms;
+  const rows = (await feedback.listByPrefix(`${tenantId}:`)).filter((f) => match.has(f.subjectRef));
+  return rows.length ? { messageFeedback: rows } : {};
 }
 
 /** ADR 0288 P2 — drop every feedback row for a DELETED conversation (called

@@ -324,6 +324,7 @@ export const messages = {
   emailReviewAudience: 'Para {{audience}}',
   emailReviewEstimate_one: 'Unos {{n}} destinatario (estimación)',
   emailReviewEstimate_other: 'Unos {{n}} destinatarios (estimación)',
+  emailReviewSendsOnApproval: "Al aprobar esto, la campaña se envía ahora desde tu conexión de correo. La envió el lanzamiento de una campaña.",
   emailReviewMissing: "Esta revisión está desactualizada y no se puede aprobar. Pide a quien la envió que la envíe de nuevo.",
   approvalEmailStale: 'Esta campaña cambió después de enviarse a revisión. Pide a quien la envió que la vuelva a enviar a revisión.',
   approvalEmailClosed: 'Esta revisión se cerró automáticamente: la campaña ya no está en esta revisión.',

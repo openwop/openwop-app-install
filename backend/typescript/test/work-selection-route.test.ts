@@ -13,7 +13,9 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { bootPlanningApp, makeClient, enableToggle, uniqEmail, type Client } from './planningHarness.js';
 import { createBoard } from '../src/host/kanbanService.js';
-import type { RankedCardView } from '../src/features/work-selection/agentTools.js';
+import type { RankedCardView, BoardRanking } from '../src/features/work-selection/agentTools.js';
+import type { Organization } from '../src/host/accessControlService.js';
+import type { Project } from '../src/features/projects/projectsService.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 
@@ -36,7 +38,7 @@ async function signup(c: Client): Promise<void> {
 
 /** A board owned by the signed-in caller, with two To Do cards of differing priority. */
 async function seedBoard(c: Client): Promise<string> {
-  const board = await c.post('/host/openwop-app/kanban/boards', {
+  const board = await c.post<{ id: string; board?: { id: string } }>('/host/openwop-app/kanban/boards', {
     name: 'Agent board',
     ownerSubject: { kind: 'agent', id: 'roster-route-1' },
     columns: [
@@ -78,7 +80,7 @@ describe('ADR 0534 — the ranking route', () => {
     await signup(c);
     const boardId = await seedBoard(c);
 
-    const res = await c.get(RANKING(boardId));
+    const res = await c.get<BoardRanking>(RANKING(boardId));
     expect(res.status, JSON.stringify(res.body)).toBe(200);
 
     const ranked: RankedCardView[] = res.body.ranked;
@@ -99,8 +101,8 @@ describe('ADR 0534 — the ranking route', () => {
     await signup(stranger);
 
     // Control: the owner DOES rank this board, so the stranger's empty answer is the fence.
-    expect(((await owner.get(RANKING(boardId))).body.ranked as RankedCardView[]).length).toBe(2);
-    const res = await stranger.get(RANKING(boardId));
+    expect(((await owner.get<BoardRanking>(RANKING(boardId))).body.ranked as RankedCardView[]).length).toBe(2);
+    const res = await stranger.get<BoardRanking>(RANKING(boardId));
     expect(res.status, 'empty rather than 403 — existence must not leak').toBe(200);
     expect(res.body.ranked).toEqual([]);
   });
@@ -116,7 +118,7 @@ describe('ADR 0534 — the ranking route', () => {
     const boardId = await seedBoard(owner);
 
     const anon = client();
-    const res = await anon.get(RANKING(boardId));
+    const res = await anon.get<BoardRanking>(RANKING(boardId));
     expect(res.body.ranked, 'an anon tenant must not read an owned board').toEqual([]);
   });
 
@@ -128,8 +130,8 @@ describe('ADR 0534 — the ranking route', () => {
     await enableToggle('projects', 'on');
     try {
       const anon = client();
-      const orgId = (await anon.post('/host/openwop-app/orgs', { name: 'Anon org' })).body?.orgId as string;
-      const project = await anon.post('/host/openwop-app/projects', { orgId, name: 'Anon project' });
+      const orgId = (await anon.post<Organization>('/host/openwop-app/orgs', { name: 'Anon org' })).body?.orgId as string;
+      const project = await anon.post<Project>('/host/openwop-app/projects', { orgId, name: 'Anon project' });
       expect(project.status, JSON.stringify(project.body)).toBe(201);
       // The kanban create route does not bind a board to a project; seed the
       // project-owned board through the service, as the project surfaces do.
@@ -141,7 +143,7 @@ describe('ADR 0534 — the ranking route', () => {
       });
       expect((await anon.post(`/host/openwop-app/kanban/boards/${board.id}/cards`, { title: 'anon card', columnId: 'todo' })).status).toBe(201);
 
-      const res = await anon.get(RANKING(board.id));
+      const res = await anon.get<BoardRanking>(RANKING(board.id));
       expect(res.status, JSON.stringify(res.body)).toBe(200);
       const ranked: RankedCardView[] = res.body.ranked;
       expect(ranked.map((r) => r.title)).toEqual(['anon card']);

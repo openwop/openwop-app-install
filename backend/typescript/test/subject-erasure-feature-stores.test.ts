@@ -449,6 +449,9 @@ const EXPECTED_COVERED = new Set([
   // The debt note's worry (removing them "breaks the feed") was weighed and rejected:
   // an owner-less feed is valid RSS, and the operator can enter a new contact.
   'podcasts:show',
+  // CAT-11 (ADR 1169/1170) — moved out of RECORDED_DEBT: the row is the person's own
+  // preferences, deleted for every key form by `eraseNotificationPreferencesSubject`.
+  'notifications:prefs',
 ]);
 
 /**
@@ -457,11 +460,9 @@ const EXPECTED_COVERED = new Set([
  * promise to cover, and the ceiling below stops the list growing quietly.
  */
 const RECORDED_DEBT = new Map<string, string>([
-  ['notifications:prefs', 'Per-user notification preferences. Safe to delete on erasure; simply has no eraser yet.'],
   // ── FOUND BY the CRM-2 contactId/email widening. Each was read individually; none
   //    is a coverage claim. They are recorded rather than covered because each needs
   //    a decision from its owning feature that this CRM change is not the place to make.
-  ['production:vendor', 'FOUND BY the CRM-2 email widening: `contactEmail` is an EXTERNAL person\'s address on a vendor row (already declared PII by PROD2-M6). A vendor is an org business record like a CRM contact, so the cure is the same anonymize-do-not-delete shape crm/erasure.ts now uses — it just needs the production owner to confirm which fields are relationship vs person.'],
   // ADR 1102 D8 (2026-11-11) — `insights:config` LEFT this ledger because the work
   //    landed (`eraseInsightsSuiteSubject`, `features/insights-suite/insightsSuiteService.ts`),
   //    not because the gate stopped seeing it. The decision its note asked of the
@@ -476,6 +477,12 @@ const RECORDED_DEBT = new Map<string, string>([
  * different reason (its subject is not a person at all).
  */
 const REVIEWED_EXEMPT = new Map<string, string>([
+  ['env:promotion', 'census wave G (user decision 2026-11-30, reversing 2026-11-28): the promotion ledger KEEPS `actor` on erasure. It is the accountability record of who pushed config to production (GDPR Art. 17(3)(b)/(e)), as the env:promotion data-catalog entry (ADR 1169 CAT-9) states; only tenant teardown removes it, and the person can still see these rows through the subject export (exportEnvironmentsSubject).'],
+  ['capability-firewall:platform-rules', 'census wave G (user decision 2026-11-30): host-global operator config with one row and no tenant axis; `updatedBy` is the superadmin who last saved it. NOT erased on purpose: `eraseSubject` is tenant-scoped because the subject key is caller-supplied (subjectErasure.ts, WF-TWIN-3), so an eraser here would let any workspace admin rewrite host configuration by naming the superadmin. CAT-11 made the same call. This row: the platform rule set the superadmin manages (ruleStore.ts).'],
+  ['connections:oauth-client', 'census wave G (user decision 2026-11-30): host-global operator config with one row and no tenant axis; `updatedBy` is the superadmin who last saved it. NOT erased on purpose: `eraseSubject` is tenant-scoped because the subject key is caller-supplied (subjectErasure.ts, WF-TWIN-3), so an eraser here would let any workspace admin rewrite host configuration by naming the superadmin. CAT-11 made the same call. This row: one host OAuth app per provider (oauthClientStore.ts).'],
+  ['heartbeat-admin', 'census wave G (user decision 2026-11-30): host-global operator config with one row and no tenant axis; `updatedBy` is the superadmin who last saved it. NOT erased on purpose: `eraseSubject` is tenant-scoped because the subject key is caller-supplied (subjectErasure.ts, WF-TWIN-3), so an eraser here would let any workspace admin rewrite host configuration by naming the superadmin. CAT-11 made the same call. This row: the heartbeat work-loop singleton (heartbeat-admin/service.ts); its routes record the id of the acting user.'],
+  ['managed-tier', 'census wave G (user decision 2026-11-30): host-global operator config with one row and no tenant axis; `updatedBy` is the superadmin who last saved it. NOT erased on purpose: `eraseSubject` is tenant-scoped because the subject key is caller-supplied (subjectErasure.ts, WF-TWIN-3), so an eraser here would let any workspace admin rewrite host configuration by naming the superadmin. CAT-11 made the same call. This row: the free-tier singleton (managed-tier-admin/service.ts); its routes record the id of the acting user.'],
+  ['chatwidget:day', 'census wave G: a per-widget day counter. `members` are 12-hex hashes of ANONYMOUS chat-widget session keys (ADR 1018 D4), so a DSAR subject key can never be mapped to them, and an eraser would be a path that cannot fire. The 2-day age-out in capsTracker.ts (`registerKvAgeOut`, ttlDays 2) deletes every row, so the window is two days.'],
   ['commerce:ucp-token', 'FOUND BY the AGMEM-4 bare-`subject` widening. Its `subject` is a MACHINE client principal, not a person: `ucpClientStore.ts:102` writes `subject: `ucp:${c.clientId}``, minted from a registered UCP client id and never from a user session. A DSAR subject key can never equal it, so registering an eraser would add a code path that cannot fire while making the store READ as covered — the false-coverage shape in the other direction. The row is also short-lived (`expiresAt`). Revisit if a UCP token is ever minted on behalf of a named end user.'],
   ['connections:pendingAuth', 'Single-use OAuth handshake row: consumed (deleted) on the first callback, TTL-expired after 10 minutes otherwise. Never a durable record of the subject.'],
   ['voice-realtime-session', 'Ephemeral realtime-session registry with an explicit expiresAt + opportunistic per-tenant expiry sweep; rows are torn down with the session and reachable by the ADR 0284 tenant purge via its tenant extractor.'],
@@ -495,15 +502,7 @@ const REVIEWED_EXEMPT = new Map<string, string>([
  * owning feature has to choose. Reclaimed today only by tenant teardown.
  */
 const ACTOR_ATTRIBUTED_DEBT = new Map<string, string>([
-  ['cad:mesh', 'A CAD mesh asset authored by a member. Deleting it on erasure would destroy the org\'s model; re-attribution needs the cad owner.'],
-  ['campaign-brief:ad-angle', 'Saved campaign-brief artifact. Org marketing collateral authored by a member — re-attribute, do not delete.'],
-  ['campaign-brief:hook', 'Saved campaign-brief artifact. Same shape as ad-angle.'],
-  ['campaign-brief:targeting-pack', 'Saved campaign-brief artifact. Same shape as ad-angle.'],
-  ['campaign-brief:voc-evidence', 'Saved voice-of-customer evidence. May quote THIRD-PARTY prose, which an id-keyed eraser cannot reach either way — recorded so that limit is visible, not implied.'],
   ['chatwidget:config', 'A public chat-widget configuration (`createdBy` + a minted token). The widget must keep working when its author leaves, so this is re-attribute-or-transfer, not delete.'],
-  ['discovery:collection', 'Merchandising collection authored by a member; org storefront config.'],
-  ['discovery:merch-rule', 'Merchandising rule authored by a member; org storefront config.'],
-  ['funnels:funnel', 'A funnel definition — org config authored by a member.'],
   // ── `knowledge-sync:source` WAS RECORDED HERE and is not any more, and the
   //    removal is the point rather than a tidy-up. ADR 0605 Tier 3 added
   //    `SyncSource.createdBy`, which made the store actor-attributed and visible
@@ -513,7 +512,6 @@ const ACTOR_ATTRIBUTED_DEBT = new Map<string, string>([
   //    in the same batch, which is the one thing the ceiling exists to stop.
   //    Covered instead by `eraseKnowledgeSyncSubject` (ADR 0605 R2, `KSC-21`) —
   //    asserted below, decisions and residuals argued at the function itself.
-  ['reco:placement', 'A recommendations placement — org storefront config authored by a member.'],
   // ── FOUND BY the CONS-7 cross-file type resolution (mechanism 6). Every one of
   //    these declares `createdBy: string` in a sibling `types.ts`, imported into
   //    the service — the repo's DOMINANT convention — so `typeBodyIn`'s
@@ -526,9 +524,6 @@ const ACTOR_ATTRIBUTED_DEBT = new Map<string, string>([
   //    the row is an ORG business record its author happens to have created, so
   //    the honest erasure is RE-ATTRIBUTE, and re-attribution needs a target the
   //    owning feature has to choose.
-  ['advisory:board', 'FOUND BY the CONS-7 cross-file widening. `AdvisoryBoard.createdBy` (advisory-board/types.ts). The board is a tenant\'s simulation configuration — personas, turn policy, a `livingPersonaAck` right-of-publicity acknowledgement. Deleting it on erasure would destroy the org\'s configured board; the acknowledgement in particular is a COMPLIANCE record about a decision, which argues for re-attribute rather than delete. Needs the advisory-board owner. Reclaimed today only by tenant teardown.'],
-  ['campaign-brief:brief', 'FOUND BY the CONS-7 cross-file widening. `CampaignBrief.createdBy` (campaign-brief/types.ts). Org marketing collateral — the same shape as the `campaign-brief:*` artifacts already on this list, which is itself the tell that the family was only PARTLY visible before.'],
-  ['campaign-brief:persona', 'FOUND BY the CONS-7 cross-file widening. `Persona.createdBy` (campaign-brief/types.ts). An audience persona is org marketing config, not a person\'s own data (the persona DESCRIBES a market segment). Re-attribute.'],
 ]);
 
 /** NO-GROWTH for the actor-attribution class, tracked separately from `DEBT_CEILING`
@@ -671,7 +666,12 @@ const ACTOR_ATTRIBUTED_DEBT = new Map<string, string>([
  *  (briefs, versions, renders, grounding settings) by CAS and keeps the rows.
  *  `test/adr1039-p2-brief-cascade-and-erasure.test.ts` witnesses every field, both
  *  stored spellings and the not-an-edit rule. Ledger 13, ceiling 13. */
-const ACTOR_DEBT_CEILING = 13;
+/*  CAT-11 (ADR 1169/1170, 2026-11-28) — 7 -> 1: `cad:mesh`, `discovery:collection`,
+ *  `discovery:merch-rule`, `funnels:funnel`, `reco:placement` and `advisory:board` leave
+ *  this ledger. Each feature now registers an eraser that re-attributes the actor field
+ *  to `ERASED_USER_REF` (host/subjectActorReattribution.ts) and keeps the row; the
+ *  re-attribution target the old notes asked for is that tombstone. Ledger 1, ceiling 1. */
+const ACTOR_DEBT_CEILING = 1; // Data A+ — six campaign-brief stores (13 -> 7); CAT-11 six org-config stores (7 -> 1)
 
 /** NO-GROWTH: debt may only shrink. Raising this is a deliberate, reviewable act.
  *  RAISED 4→5 (2026-08-15, the R3 subjectId widening): the WIDENED matcher found
@@ -756,7 +756,11 @@ const ACTOR_DEBT_CEILING = 13;
 /*  ADR 1115 D8 (2026-11-13, feature loop row 93) — 5 -> 4: `podcasts:show` leaves the
  *  ledger because the work landed (`erasePodcastsSubject`).
  */
-const DEBT_CEILING = 4;
+/*  CAT-11 (ADR 1169/1170, 2026-11-28) — 4 -> 0: `notifications:prefs` is deleted by
+ *  `eraseNotificationPreferencesSubject`; `production:vendor` is anonymized by
+ *  `eraseProductionSubject` (creator re-attributed, a matching contact email removed,
+ *  the vendor kept — the crm shape the debt note asked for). */
+const DEBT_CEILING = 0;
 
 /**
  * ADR 0584 §Correction (FORM-ERASE-1) — PARTIAL COVERAGE: a store that DOES
@@ -869,16 +873,9 @@ const NON_COLLECTION_STORES = new Map<string, { eraser: string; why: string }>([
   //     + 'DSAR keyed by a contactId does not expand to that person\'s email, because '
   //     + 'resolveCrmSubjectKeys is one-directional email/phone -> contactId (CONS-11).',
   // }],
-  ['campaign-connectors:conversion', {
-    eraser: 'src/features/campaign-connectors/erasure.ts',
-    why: 'ADR 0907 D8. A THIRD reason beside (a) and (b): a typed DurableCollection whose subject '
-      + 'fields are named `visitor` (the consent subjectKey) and `emailHash` (SHA-256 of the '
-      + 'visitor email), and neither name matches any signal above, so the walk passes it. '
-      + 'Before D8 no eraser reached it; only the opt-in age purger did, while a hashed email '
-      + 'is still personal data. The eraser deletes on an EXACT match of either field, or of '
-      + 'the hash of an email-shaped key. RESIDUAL, stated: an event already delivered to an '
-      + 'ad platform persists there under the platform\'s retention.',
-  }],
+  // `campaign-connectors:conversion` WAS recorded here (ADR 0907 D8): its subject fields
+  // `visitor` and `emailHash` match no signal. Since census wave F it declares them in
+  // colon form, so the census sees it and it is classified in the ordinary ledgers.
 ]);
 
 function walk(dir: string): string[] {
@@ -1200,8 +1197,8 @@ describe('ADR 0464 — feature-owned subject-bearing stores', () => {
     // …and the FALSE POSITIVE that must stay OUT: `CampaignVersion` declares
     // only `actor: string`. It read as actor-attributed because `typeBodyIn`
     // ran past a string-union declaration and grabbed the next interface's
-    // body. If this flips true, that guard has regressed.
-    expect(stores.has('campaign-orchestration:campaignversion'), 'the string-union false positive must stay out').toBe(false);
+    // body. Census wave F moved that guard into its own case below: the store is
+    // now enumerated ON PURPOSE through its PII declaration, which masks the walk.
     // The two progress stores are the reason this gate exists — if the matcher
     // ever stops seeing them, every assertion below is silently hollow.
     expect(stores.has('tutorial-progress')).toBe(true);
@@ -1224,6 +1221,19 @@ describe('ADR 0464 — feature-owned subject-bearing stores', () => {
     // silence over the app's largest PII-bearing append-only store.
     expect(stores.has('analytics:event'), 'the sessionKey/visitorHash signal').toBe(true);
     expect(stores.get('analytics:event')?.signal).toBe('topic');
+  });
+
+  it('CONS-7: the string-union false positive stays out of the TYPE-BODY walk (CampaignVersion)', () => {
+    // Census wave F declares `campaign-orchestration:campaignversion`'s `actor` in
+    // colon form, so the store is enumerated on purpose through PII_DECLARED and the
+    // enumeration alone can no longer witness the `typeBodyIn` union guard. So the
+    // guard is asserted on the walk itself, which the declaration cannot mask.
+    const cvSrc = readFileSync(`${SRC_ROOT}/features/campaign-orchestration/campaignService.ts`, 'utf8');
+    const cvBody = expandNestedTypes(cvSrc, resolveTypeBody(cvSrc, 'CampaignVersion'));
+    expect(cvBody, 'the CampaignVersion body resolved (else the next line is vacuous)').toMatch(/\bactor\??:\s*string/);
+    expect(CREATED_BY_FIELD.test(cvBody), 'the string-union false positive must stay out').toBe(false);
+    expect(PII_DECLARED.has('campaign-orchestration:campaignversion'), 'wave F declares it').toBe(true);
+    expect(stores.get('campaign-orchestration:campaignversion')?.signal, 'present only via its declaration').toBe('topic');
   });
 
   it('ANL-3: the analytics family is CLASSIFIED, and the two stores this gate still cannot see are named', () => {
@@ -1908,8 +1918,32 @@ const SIGNAL_FREE_BASELINE: readonly string[] =
  *  store. Ten now declare their PII in colon form; four are pointers or a device id and are
  *  reviewed → 76.
  *  CHAN-F19 follow-up D (2026-11-22): team-ledger:suggestions declares its PII in colon
- *  form, and its eraser now also blanks an agent's summary of the subject's message → 75. */
-const SIGNAL_FREE_BASELINE_CEILING = 75;
+ *  form, and its eraser now also blanks an agent's summary of the subject's message → 75.
+ *  Census wave E (2026-11-26): 20 campaign-ops, crm, whatsapp and priority stores, each
+ *  traced to the line that erases it. Fifteen were reached and now declare their PII; five
+ *  held a member id nothing erased, and the crm and whatsapp erasers now replace it → 55.
+ *  Census wave F (2026-11-27): 21 campaign, session-replay, team-ledger, developer-key and
+ *  claude-code stores, each traced to the line that erases it. Eleven were reached and now
+ *  declare their PII in colon form. Eight named a member no eraser reached; by the user's
+ *  decisions the actor ids are tombstoned and the short-lived grant and sign-in rows are
+ *  deleted. Two device-flow user-code pointers hold no person and are reviewed → 34.
+ *  Census wave G (2026-11-28): the last 34, each traced to the line that erases it.
+ *  Twenty now declare their PII in colon form: 15 their feature's eraser already
+ *  reached, plus sync-binding (whose eraser now matches every spelling of the key),
+ *  the two hashed erasure tombstones (pause, consent) and chatwidget:day (hashes,
+ *  reclaimed by a 2-day age-out, REVIEWED_EXEMPT). Twelve named a member nothing
+ *  erased; by the user's decisions each id is tombstoned and the row kept, including
+ *  env:promotion, whose documented exemption the user overturned. Three hold no
+ *  person and are reviewed → 0.
+ *  > CORRECTED 2026-11-30 (merge with CAT-9 / CAT-11): of those twelve, seven are now
+ *  > erased by CAT-9 / CAT-11's erasers, which landed first, and wave G's copies were
+ *  > dropped. Four are host-global operator rows (platform rules, OAuth clients,
+ *  > heartbeat, managed-tier) that a tenant-scoped DSAR must not rewrite, so by the
+ *  > user's corrected decision they are REVIEWED_EXEMPT, not erased. Wave G's own
+ *  > eraser is now only email:settings: env:promotion keeps its actor as main's CAT-9
+ *  > retention states (GDPR Art. 17(3)), REVIEWED_EXEMPT by the user's 2026-11-30 decision. The baseline is EMPTY: every first-party store is
+ *  classified, and a new one must be classified when it lands. */
+const SIGNAL_FREE_BASELINE_CEILING = 0;
 
 /** Reviewed signal-free feature stores: each holds no subject data, and says why.
  *  Each was read at its declaration: the row type with its nested types, AND the
@@ -1929,6 +1963,10 @@ const SIGNAL_FREE_REVIEWED = new Map<string, string>([
   ['job-search:attestation-hashidx', 'CHAN-F19 follow-up C: a token-hash index row: the hash of an attestation token and the attestation id it points to. No person identifier. eraseSubjectAttestations redacts the attestation and deletes this row with it (job-search-data-integrity)'],
   ['job-search:digest', 'CHAN-F19 follow-up C: a job posting digest (title, company, salary, quotes from the posting) keyed by deal id and version. Posting content, not the applicant (digest.ts); deleted with its deal, which the applicant eraser deletes, and aged under internal'],
   ['orgs:invite-hashidx', 'CHAN-F19 follow-up C: a token-hash index row: the hash of an invite token, the invite id and its expiry. No person identifier. eraseOrgInvitationsSubject deletes it with an email-keyed subject\'s invite; it ages out 30 days after expiry'],
+  ['commerce-connect:order', 'census wave G: a marketplace order between two TENANTS (`buyerTenantId`, `sellerTenantId`), with amounts, Stripe ids and system anomaly text (webhookHandlers.ts). No member id or contact; tenant teardown reaches it'],
+  ['marketplace:imported-skill', 'census wave G: an imported third-party skill: its content, licence, compatibility and version. No actor field by design (skillImport/service.ts records the importer in the audit log, not here). `persona` is the name of the agent the skill becomes, the one field name the person-field guard exempts for it'],
+  ['podcast-speaker-profile', 'census wave G: reusable podcast CAST config an operator writes: a profile name, the TTS provider and model, and 1-4 fictional speakers (name, provider voice id, backstory, personality). `personality` is a character trait, the one field name the person-field guard exempts for it'],
+  ['claude-code:pairing-usercode', 'census wave F: an RFC 8628 user code (random, shown on the terminal) to a pairing-id hash, with its expiry; eraseClaudeCodeSubject deletes it with the pairing'],
   ['claude-code:presence', 'CHAN-F19 follow-up C: which instance a paired device\'s terminal is on: device id, instance id, connected and last-seen times. It names a device, not a person (terminalStore.ts); eraseClaudeCodeSubject deletes the subject\'s devices and their presence rows'],
   ['agent-deployment-pending-approvals', 'an open-approval claim: tenant, agent id, version, run id and created time'],
   ['agent-deployments', 'an agent version\'s deploy state: canary percent, channels, eval and run ids'],
@@ -2026,6 +2064,7 @@ const SIGNAL_FREE_REVIEWED = new Map<string, string>([
   ['dealers:dealer', 'a dealer business: company id, business name, tier, status, territory id'],
   ['dealers:outlet', 'a dealer\'s physical store: name, street address, coordinates and status'],
   ['dealers:partner-token', 'a partner-portal link: a hash of a random token, dealer ids and expiry'],
+  ['devkey:cli-login-usercode', 'census wave F: an RFC 8628 user code (random, no vowels) to a sign-in id hash, with its expiry; ages out in a day'],
   ['devkey:hashidx', 'lookup row: a hash of a random API key secret to its key id and tenant'],
   ['discovery:embedding-stale', 'ADR 1110 P3: an org queued for an embedding rebuild (tenant, org, when)'],
   ['documents:canvasmap', 'a mapping row keyed tenant:org:canvasId to a document id'],
@@ -2097,6 +2136,25 @@ const REVIEWED_SIGNAL_FREE = new Map<string, { why: string; recordedIn: string }
   ...DECLARED_SIGNAL_FREE.filter((d) => !SIGNAL_FREE_REVIEWED.has(d.ns))
     .map((d) => [d.ns, { why: d.why, recordedIn: d.srcRel }] as const),
 ]);
+
+/** Field names the person-field guard below exempts, each for the named store only,
+ *  and only as that exact name and type:
+ *  - census wave F: an RFC 8628 device-flow `userCode`, a random code shown to the
+ *    person, never their id;
+ *  - census wave G: a podcast speaker's `personality`, a character trait the operator
+ *    writes, and an imported skill's `persona`, the name of the agent it becomes
+ *    (`persona: conversion.name`). The guard's `person` arm matches both as substrings. */
+const REVIEWED_FIELD_EXEMPTIONS = new Map<string, readonly string[]>([
+  ['devkey:cli-login-usercode', ['userCode']],
+  ['claude-code:pairing-usercode', ['userCode']],
+  ['podcast-speaker-profile', ['personality']],
+  ['marketplace:imported-skill', ['persona']],
+]);
+const withoutFields = (body: string, names: readonly string[]): string => names.reduce(
+  (b, name) => b.replace(new RegExp(`${FIELD_START}${name}\\??:\\s*string`, 'gm'), (m) => m.slice(0, m.search(new RegExp(name)))),
+  body,
+);
+const withoutExemptFieldNames = (ns: string, body: string): string => withoutFields(body, REVIEWED_FIELD_EXEMPTIONS.get(ns) ?? []);
 
 /** A field that names a person under a name the census signals do not bind. A
  *  reviewed signal-free store must carry none of these (wave 1's finding above). */
@@ -2216,10 +2274,25 @@ describe('ADR 0464 — EVERY first-party feature store is governed (the full den
     for (const ns of REVIEWED_SIGNAL_FREE.keys()) {
       const body = bodies.get(ns);
       if (!body || !body.includes(':')) bad.push(`${ns}: row type did not resolve, so it was not checked`);
-      else if (PERSON_FIELD.test(body)) bad.push(`${ns}: ${body.match(PERSON_FIELD)![0].trim()} names a person`);
+      else if (PERSON_FIELD.test(withoutExemptFieldNames(ns, body))) bad.push(`${ns}: ${withoutExemptFieldNames(ns, body).match(PERSON_FIELD)![0].trim()} names a person`);
     }
-    // Non-vacuous: the same matcher sees the person field on a store wave 1 left in the baseline.
-    expect(baseline.has('capability-firewall:rules')).toBe(true);
+    // Census wave F: the ONE name exempted, and only that exact field. An RFC 8628
+    // `userCode` is a random code the user types, not a user id. Non-vacuous both ways:
+    // the guard alone would refuse it, and the exemption hides nothing else.
+    expect('{ userCode: string; loginId: string }').toMatch(PERSON_FIELD);
+    expect(withoutExemptFieldNames('devkey:cli-login-usercode', '{ userCode: string; loginId: string }')).not.toMatch(PERSON_FIELD);
+    expect(withoutExemptFieldNames('devkey:cli-login-usercode', '{ userCode: string; userId: string }')).toMatch(PERSON_FIELD);
+    // Census wave G: `personality` and `persona` likewise, each only for its own store,
+    // and a person field beside it is still caught.
+    expect('{ name: string; personality?: string }').toMatch(PERSON_FIELD);
+    expect(withoutExemptFieldNames('podcast-speaker-profile', '{ name: string; personality?: string }')).not.toMatch(PERSON_FIELD);
+    expect(withoutExemptFieldNames('podcast-speaker-profile', '{ personality?: string; personId: string }')).toMatch(PERSON_FIELD);
+    expect(withoutExemptFieldNames('marketplace:imported-skill', '{ persona: string; agentId: string }')).not.toMatch(PERSON_FIELD);
+    expect(withoutExemptFieldNames('some-other-store', '{ persona: string }'), 'an exemption is per store').toMatch(PERSON_FIELD);
+    // Non-vacuous: the same matcher sees the person field on a store wave 1 left in the
+    // baseline. Census wave G emptied the baseline: that store now declares `updatedBy`
+    // and is governed by the signal census, but its source still carries the field.
+    expect(stores.has('capability-firewall:rules'), 'wave G: governed through its declaration').toBe(true);
     const witness = readFileSync(join(FEATURES_ROOT, 'capability-firewall', 'ruleStore.ts'), 'utf8');
     expect(witness).toMatch(PERSON_FIELD);
     expect(bad, 'Move these back to the baseline, or cover them with a SubjectEraser.').toEqual([]);

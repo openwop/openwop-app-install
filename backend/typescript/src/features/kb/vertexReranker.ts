@@ -20,6 +20,7 @@ import { gcpMetadata, type GcpMetadataClient } from '../../host/gcpAdc.js';
 import { guardedEgressFetch } from '../../host/webhookEgressGuard.js';
 import { currentEffectContext, assertEffectAllowed } from '../../host/runEffectContext.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 
 const MODEL = 'semantic-ranker-default-004';
 const TIMEOUT_MS = 15_000;
@@ -43,6 +44,9 @@ export function assertVertexRerankBootConfig(env: NodeJS.ProcessEnv = process.en
 
 interface RerankUsageRow { tenantId: string; dateUtc: string; queries: number }
 const usage = new DurableCollection<RerankUsageRow>('kb:vertexrerankusage', (r) => `${r.tenantId}:${r.dateUtc}`);
+declareCollection('kb:vertexrerankusage', { // ADR 1169 P2
+  owner: 'kb', description: 'How many Vertex reranked queries one tenant made on one UTC day, enforcing the daily cap', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per tenant per day, never deleted' },
+});
 
 /** Reserve the existing daily query counter before the paid request. A lost
  * acknowledgement refuses dispatch and retains any possibly committed slot. */

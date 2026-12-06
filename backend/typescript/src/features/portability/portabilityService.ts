@@ -10,9 +10,11 @@
  *   - a `dependsOn` cycle is rejected before applying.
  */
 
+import { declareCollection } from '../../host/dataCatalog.js';
 import { EXPORT_KINDS, type ExportBundle, type ExportItem, type ExportKind, type ImportItemResult, type ImportPlan, type ImportResult } from './types.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import type { SubjectEraseReport } from '../../host/subjectErasure.js';
+import type { SubjectExportSections } from '../../host/subjectExport.js';
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 
 /** Cross-instance import dedup (ADR 0039 overlap residual — closed with the
@@ -32,6 +34,10 @@ interface ImportClaim {
   ownerUserId?: string;
 }
 const importClaims = new DurableCollection<ImportClaim>('portability:import-claims', (c) => c.key);
+declareCollection('portability:import-claims', { // ADR 1169 P2
+  owner: 'portability', description: 'A claim that one imported item was created once, so a repeated import does not duplicate it', tenantKey: 'id-prefix', pii: ['ownerUserId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'import is idempotent by content, so a claim is never released' },
+});
+
 async function claimImport(tenantId: string, kind: string, dedupKey: string, ownerUserId?: string): Promise<boolean> {
   return importClaims.compareAndSwap(null, {
     key: `${tenantId}:${kind}:${dedupKey}`,
@@ -51,17 +57,41 @@ async function claimImport(tenantId: string, kind: string, dedupKey: string, own
  */
 export async function erasePortabilitySubject(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
   if (!tenantId || !subjectKey) return { rowsTouched: 0 }; // never an unscoped sweep
-  const { forms } = subjectKeyForms(subjectKey);
-  const prefix = `${tenantId}:prompt:`;
   let rowsTouched = 0;
-  for (const c of await importClaims.listByPrefix(prefix)) {
-    if (c.tenantId !== tenantId) continue;
-    const rest = c.key.slice(prefix.length);
-    const mine = (c.ownerUserId !== undefined && forms.has(c.ownerUserId))
-      || [...forms].some((f) => f.startsWith('user:') && rest.includes(`:${f}:`));
-    if (mine && await importClaims.delete(c.key)) rowsTouched++;
+  for (const c of await subjectPromptClaims(tenantId, subjectKey)) {
+    if (await importClaims.delete(c.key)) rowsTouched++;
   }
   return { rowsTouched };
+}
+
+/** The claims `erasePortabilitySubject` deletes and `exportPortabilitySubject`
+ *  returns: this tenant's private-prompt claims whose `ownerUserId`, or (older
+ *  rows) whose `:${owner}:` key segment, is one of the subject's forms. */
+async function subjectPromptClaims(tenantId: string, subjectKey: string): Promise<ImportClaim[]> {
+  const { forms } = subjectKeyForms(subjectKey);
+  const prefix = `${tenantId}:prompt:`;
+  return (await importClaims.listByPrefix(prefix)).filter((c) => {
+    if (c.tenantId !== tenantId) return false;
+    const rest = c.key.slice(prefix.length);
+    return (c.ownerUserId !== undefined && forms.has(c.ownerUserId))
+      || [...forms].some((f) => f.startsWith('user:') && rest.includes(`:${f}:`));
+  });
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `erasePortabilitySubject`, matched by
+ * the SAME `subjectPromptClaims`:
+ *  - `privatePromptImportClaims`: each private prompt the person imported once:
+ *    the claim (`prompt:<org>:<owner>:<name>`, the tenant prefix dropped), the
+ *    owner and when.
+ * Read only.
+ */
+export async function exportPortabilitySubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const out = (await subjectPromptClaims(tenantId, subjectKey))
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.key.localeCompare(b.key))
+    .map((c) => ({ claim: c.key.slice(tenantId.length + 1), ...(c.ownerUserId !== undefined ? { ownerUserId: c.ownerUserId } : {}), createdAt: c.createdAt }));
+  return out.length ? { privatePromptImportClaims: out } : {};
 }
 // Owning services per kind (static — portability is a LEAF feature; build-time
 // cycle checking beats lazy import()). Host services + the email→crm-precedent

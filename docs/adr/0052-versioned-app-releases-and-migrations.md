@@ -167,6 +167,9 @@ Default: **no required stops.**
   That is a schema change with its own decision, recorded as a follow-up, not done
   here.
 
+  > **UPDATED 2026-12-03 (ADR 1215 D10):** still open. The real-database witnesses OPS-02
+  > also asked for are ADR 1215 D6 and D7.
+
 ### D3 — Forward-only; rollback = redeploy prior image + restore DB backup
 No down-migrations (the runner is forward-only and stays that way — reversibility is a
 maintenance tax and unsafe for data migrations; WordPress/Postgres/GitLab all effectively

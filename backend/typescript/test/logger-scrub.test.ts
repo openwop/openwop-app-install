@@ -116,3 +116,34 @@ describe('ADR 0733 — value-shaped PII actually reaches the sink masked', () =>
     }
   });
 });
+
+// ADR 1169 F5 — Cloud Logging reads a structured line's severity from `severity`,
+// never from `level`. Without it every line landed as DEFAULT (MEASURED on
+// openwop-dev 2026-12-01) and the deploy canary's ERROR-severity count was blind.
+describe('logger severity for Cloud Logging', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it.each([
+    ['info', 'stdout', 'INFO'],
+    ['warn', 'stdout', 'WARNING'],
+    ['error', 'stderr', 'ERROR'],
+  ] as const)('%s writes on %s with severity %s', (level, stream, severity) => {
+    const log = createLogger('test.severity');
+    const out = capture(stream, () => log[level]('m'));
+    expect(JSON.parse(out.trim()).severity).toBe(severity);
+  });
+
+  it('a caller field named severity cannot mask the level', () => {
+    const log = createLogger('test.severity');
+    const out = capture('stderr', () => log.error('m', { severity: 'low' }));
+    expect(JSON.parse(out.trim()).severity).toBe('ERROR');
+  });
+
+  it('the never-throw fallback line carries severity too', () => {
+    const log = createLogger('test.severity');
+    const bad: Record<string, unknown> = {};
+    bad.self = bad;
+    const out = capture('stderr', () => log.error('m', bad));
+    expect(JSON.parse(out.trim()).severity).toBe('ERROR');
+  });
+});

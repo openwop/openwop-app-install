@@ -32,7 +32,7 @@ export function registerHeartbeatAdminRoutes(deps: RouteDeps): void {
     try {
       requireSuperadmin(req);
       const config = validateConfig(req.body);
-      const saved = await saveConfig(config, req.tenantId ?? 'admin');
+      const saved = await saveConfig(config, req.userId ?? 'admin'); // census wave G: the acting user's id, not the caller's tenant id
       log.info('heartbeat_admin_saved', {
         status: saved.status,
         hostDefaultIntervalMs: saved.hostDefaultIntervalMs,

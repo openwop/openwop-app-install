@@ -12,6 +12,8 @@
 import { randomUUID } from 'node:crypto';
 import { OpenwopError } from '../../types.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
+import { declarePiiFields } from '../../host/dataClassification.js';
 import { cleanString, cleanOpaqueToken } from '../../host/boundedStrings.js';
 import { getCard } from '../../host/kanbanService.js';
 import { getList } from './priorityMatrixService.js';
@@ -70,7 +72,17 @@ export interface IdeaEvidence {
 }
 
 const intakes = new DurableCollection<IdeaIntake>('priority:intake', (r) => `${r.listId}::${r.cardId}`);
+// Census wave E (ADR 0464 §9): eraseSubjectPriorityMatrix clears both when they equal the subject; free text in notes, and a requester typed as a name, are stated limits (ADR 0464 §9).
+declarePiiFields('priority:intake', ['requester', 'updatedBy'], { maskGloballyByFieldName: false });
 const evidence = new DurableCollection<IdeaEvidence>('priority:evidence', (r) => r.evidenceId);
+declareCollection('priority:intake', { // ADR 1169 P2
+  owner: 'priority-matrix', description: 'The intake facts of one idea on a list: requester, source channel, estimated value, notes, source form submission, merge and promotion links, and the last editor; it carries no tenant id and goes with its list', tenantKey: 'host-global', pii: ['requester', 'notes', 'updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until its idea or list is deleted' }, references: [{ field: 'listId', target: 'priority-matrix:list', onDelete: 'cascade' }, { field: 'cardId', target: 'kanban:card', onDelete: 'cascade' }, { field: 'mergedInto', target: 'kanban:card', onDelete: 'keep' }],
+});
+declareCollection('priority:evidence', { // ADR 1169 P2
+  owner: 'priority-matrix', description: 'One evidence pointer on an idea (a document, knowledge collection or URL) with a label and the user who added it; it carries no tenant id and goes with its list', tenantKey: 'host-global', pii: ['addedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user removes it or its idea or list is deleted' }, references: [{ field: 'listId', target: 'priority-matrix:list', onDelete: 'cascade' }, { field: 'cardId', target: 'kanban:card', onDelete: 'cascade' }, { field: 'ref', target: 'documents:doc', onDelete: 'keep' }],
+});
+// Census wave E (ADR 0464 §9): eraseSubjectPriorityMatrix re-attributes it; label is free text, a stated limit.
+declarePiiFields('priority:evidence', ['addedBy'], { maskGloballyByFieldName: false });
 
 const EVIDENCE_CAP_PER_IDEA = 50;
 

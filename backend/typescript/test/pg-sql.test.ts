@@ -94,6 +94,8 @@ describe('pg sql adapter orchestration (tenant connection seam)', () => {
     expect(f.calls).toEqual([
       { sql: setPath, params: undefined },
       { sql: 'BEGIN', params: undefined },
+      // ADR 1189 TXC-N6 — the pack's transaction carries its tenant.
+      { sql: `SELECT set_config('app.tenant_id', $1, true)`, params: ['t1'] },
       { sql: 'INSERT INTO t VALUES ($1)', params: [1] },
       { sql: 'INSERT INTO t VALUES ($1)', params: [2] },
       { sql: 'COMMIT', params: undefined },
@@ -106,7 +108,7 @@ describe('pg sql adapter orchestration (tenant connection seam)', () => {
       { sql: 'INSERT INTO t VALUES ($1)', params: [2] },
       { sql: 'INSERT INTO t VALUES ($1)', params: [3] },
     ] })).rejects.toThrow('unique violation');
-    expect(g.sqls()).toEqual([setPath, 'BEGIN', 'INSERT INTO t VALUES ($1)', 'INSERT INTO t VALUES ($1)', 'ROLLBACK']);
+    expect(g.sqls()).toEqual([setPath, 'BEGIN', `SELECT set_config('app.tenant_id', $1, true)`, 'INSERT INTO t VALUES ($1)', 'INSERT INTO t VALUES ($1)', 'ROLLBACK']);
     expect(g.released()).toBe(1);
   });
 

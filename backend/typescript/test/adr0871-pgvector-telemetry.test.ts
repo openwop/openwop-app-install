@@ -20,6 +20,9 @@ vi.mock('pg', () => {
     constructor(opts: Record<string, unknown>) { poolOptions.push(opts); }
     async query(sql: string) {
       if (sql.includes('format_type')) return { rows: [{ embedding_type: 'vector(3)' }] };
+      // ADR 1184 — the embedder column and its index already exist (no DDL, no extra connection).
+      if (sql.includes("attname = 'embedder_id'")) return { rows: [{ present: 1 }] };
+      if (sql.includes('indisvalid')) return { rows: [{ valid: true }] };
       if (sql.includes('GROUP BY tenant, namespace')) return { rows: [{ namespaces: 4, max_rows: 70, total_rows: '120', over: 1 }] };
       if (sql.includes('pg_extension')) return { rows: [{ extversion: '0.8.0' }] };
       return { rows: [] };

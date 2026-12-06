@@ -164,7 +164,7 @@ export function startKanbanWorkItemDaemon(deps: StartRunDeps): KanbanWorkItemDae
       .catch((err) => log.warn('kanban work-item sweep failed', { error: err instanceof Error ? err.message : String(err) }))
       .finally(() => { running = false; });
   };
-  const timer = setInterval(() => runUnderWorkerContract(tick), POLL_INTERVAL_MS);
+  const timer = setInterval(() => runUnderWorkerContract(tick, { job: 'kanban-work-items' }), POLL_INTERVAL_MS);
   timer.unref?.();
   log.info('kanban work-item daemon started', { workerId, pollIntervalMs: POLL_INTERVAL_MS });
   return { stop: () => clearInterval(timer) };

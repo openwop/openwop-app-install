@@ -27,7 +27,9 @@ import {
   satisfiedMemoryDimensions,
   type MemoryDimension,
 } from '../src/host/memoryDimensions.js';
-import { corpusSchema } from './support/corpusSchema.js';
+import { corpusSchema, corpusSchemaId, registerCorpusSchemas } from './support/corpusSchema.js';
+import { buildV2Advertisement } from '../src/routes/discovery.js';
+import { loadConfigFromEnv } from '../src/index.js';
 
 /** Env this file moves (`OPENWOP_SURFACE_MEMORY`, `OPENWOP_SURFACE_BACKEND`,
  *  `OPENWOP_TEST_TRIGGER_COMPACTION`), restored after EVERY test so a leaked
@@ -64,7 +66,7 @@ function durableTier(): void {
 
 describe('RFC 0080 §A — the dimension vocabulary is the CORPUS vocabulary', () => {
   it('MEMORY_DIMENSIONS equals the degradedMemoryDimensions enum, in order', () => {
-    // Derived from the SSoT: the enum shipped in @openwop/openwop-conformance,
+    // Derived from the SSoT: the enum shipped in @openwop/spec-artifacts (v2),
     // not the repo's vendored copy and not a literal restated here. A ninth
     // dimension upstream turns this red instead of silently narrowing the model.
     const schema = corpusSchema('agent-inventory-response.schema.json');
@@ -171,36 +173,48 @@ describe('RFC 0080 §A — satisfaction is DERIVED per tier, never asserted', ()
     expect(satisfiedMemoryDimensions().has('attribution')).toBe(true);
   });
 
-  it('the advertised block validates against capabilities.schema.json §memory', () => {
+  it('the advertised v2 memory record validates against capabilities.schema.json §memory', () => {
     // The block this module now OWNS is the one that reaches the wire, and this
     // repo has no whole-document ajv check over the advert — so the field being
     // flipped gets its own. Validated against the CORPUS copy (the lockfile-pinned
     // package), never the vendored one: a vendored copy certifies the advert
     // against whatever that copy happens to say, which is how `capabilities`
     // once sat seven properties behind upstream while everything stayed green.
+    //
+    // RFC 0266 §D — this validated the v1 BLOCK (`memoryCapability()`, with its
+    // `supported` flags) against the flat v1 §memory. The wire is major 2 now
+    // (ADR 0812): what reaches it is the closed v2 record `buildV2Advertisement`
+    // derives from that same owner (`status/since/until/witness` + the facets,
+    // `supported` stripped), so that record is what is held to the v2 §memory.
     const caps = corpusSchema('capabilities.schema.json');
     const memorySchema = (caps.properties as Record<string, unknown> | undefined)?.memory;
     expect(memorySchema, 'capabilities.schema.json MUST declare the memory family').toBeDefined();
 
-    const ajv = new Ajv2020({ strict: false, allErrors: true });
-    const validate = ajv.compile(memorySchema as object);
+    const ajv = registerCorpusSchemas(new Ajv2020({ strict: false, allErrors: true }));
+    const validate = ajv.getSchema(corpusSchemaId('capabilities.schema.json', '/properties/memory'))!;
 
     // Both tiers AND both compaction postures — the advert varies across all of
     // them, so validating one shape would leave the others unchecked.
+    let last: Record<string, unknown> | undefined;
     for (const tier of [defaultTier, durableTier]) {
       for (const compaction of [undefined, 'true']) {
         tier();
         setEnv('OPENWOP_TEST_TRIGGER_COMPACTION', compaction);
-        const block = memoryCapability();
-        if (!validate(block)) {
+        const record = buildV2Advertisement(loadConfigFromEnv())['memory'] as Record<string, unknown> | undefined;
+        expect(record, 'the memory family is advertised at major 2 on every tier').toBeDefined();
+        if (!validate(record)) {
           throw new Error(`capabilities.memory failed its own schema: ${ajv.errorsText(validate.errors)}`);
         }
+        if (compaction === 'true') expect(record!['compaction'], 'the compaction facet reaches the v2 record').toBeDefined();
+        last = record;
       }
     }
 
     // Non-vacuity: the compiled schema must actually reject something, or the
-    // loop above proves only that ajv ran.
-    expect(validate({ supported: 'yes' }), 'the schema must constrain `supported`').toBe(false);
+    // loop above proves only that ajv ran — here, the v1 `supported` seat the
+    // closed v2 record retired, and a mistyped `status`.
+    expect(validate({ ...last, supported: true }), 'the closed v2 record must refuse the v1 `supported` seat').toBe(false);
+    expect(validate({ ...last, status: 'yes' }), 'the schema must constrain `status`').toBe(false);
   });
 });
 

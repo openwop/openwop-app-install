@@ -17,7 +17,7 @@ import { surfaceStr as str, surfaceOptStr as optStr, type FeatureSurface } from 
 // ADR 0655 D4 (EMWF-4 — the ANLWF-2 class): a missing `orgId` is a typed refusal, never
 // a coerced `''` that lists nobody's templates as success-with-empty.
 import { requireString } from '../featureRoute.js';
-import { listTemplates, getTemplate, renderTemplate, createTemplate, createCampaign, draftRowId } from './emailService.js';
+import { listTemplates, getTemplate, renderTemplate, createTemplate, createCampaign, draftRowId, listSendsForMarketingCampaign } from './emailService.js';
 import { submitForReview } from './sendApproval.js';
 import { runOrgScopeSubject } from '../../host/accessControlService.js';
 import { CONTACT_STAGES, type ContactStage } from '../crm/contactsService.js';
@@ -82,8 +82,23 @@ export function buildEmailSurface(scope: BundleScope): FeatureSurface {
     submitForReview: async (args) => {
       const orgId = requireString(args.orgId, 'orgId');
       const campaignId = requireString(args.campaignId, 'campaignId');
-      const { campaign, approval } = await submitForReview(tenantId, orgId, campaignId, scope.actingUserId, scope.actingUserId ? undefined : runOrgScopeSubject(scope));
+      // ADR 1154 D8 — `sendOnApproval` asks that approving the review also send it
+      // (the campaign launch run). The approval is still a person's, under the same
+      // gate; the run never sends.
+      const sendOnApproval = args.sendOnApproval === true;
+      const { campaign, approval } = await submitForReview(tenantId, orgId, campaignId, scope.actingUserId, scope.actingUserId ? undefined : runOrgScopeSubject(scope), { sendOnApproval });
       return { campaignId: campaign.campaignId, status: campaign.status, approvalId: approval.approvalId, templateVersion: campaign.review?.pin.templateVersion ?? null };
+    },
+
+    // ADR 1154 D8 — the email campaigns of the run's MarketingCampaign in `orgId`
+    // (ids and status only). The campaign comes from the run's tag, never an argument.
+    // Named without "send": ADR 0905 D5 pins that this surface has no send-like method.
+    listCampaignEmails: async (args) => {
+      const orgId = requireString(args.orgId, 'orgId');
+      const mc = await campaignForRun((id) => hostExtStorage().getRun(id), tenantId, scope.runId, undefined).catch(() => null);
+      if (!mc || mc.orgId !== orgId) return { campaigns: [] };
+      const rows = await listSendsForMarketingCampaign(tenantId, orgId, mc.campaignId, mc.briefId);
+      return { campaigns: rows.map((c) => ({ campaignId: c.campaignId, status: c.status })) };
     },
 
     listTemplates: async (args) => {

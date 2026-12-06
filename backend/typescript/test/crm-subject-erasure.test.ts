@@ -306,8 +306,11 @@ describe('CRM-2 — suppression is RETAINED on purpose, and the reason matters',
 describe('CRM-2 — an email-keyed DSAR reaches CRM (the route that was promised and never built)', () => {
   it('an email subject key resolves to the contactId through the authoritative index', async () => {
     const contactId = await seedContact();
-    expect(await resolveCrmSubjectKeys(T, EMAIL)).toEqual([contactId]);
+    // Census wave E: the contact's own phone number comes back too, so the number-keyed
+    // stores (WhatsApp) are reached from an email DSAR. A phone key does not echo itself.
+    expect(await resolveCrmSubjectKeys(T, EMAIL)).toEqual([contactId, '+15550109999']);
     expect(await resolveCrmSubjectKeys(T, '+15550109999')).toEqual([contactId]);
+    expect(await resolveCrmSubjectKeys(T, contactId)).toEqual(['+15550109999']);
   });
 
   it('an UNKNOWN address resolves to nothing — never a heuristic match', async () => {
@@ -464,6 +467,7 @@ describe('CRM-2 / B2 — a RETRY after a partial failure must still erase', () =
     expect(
       await resolveCrmSubjectKeys(T, EMAIL),
       'after a failed run the email must still resolve, or the retry has no subject to erase',
-    ).toEqual([contactId]);
+      // Census wave E: the contact's own E.164 phone rides along, so a retry still reaches phone-keyed rows.
+    ).toEqual([contactId, '+15550109999']);
   });
 });

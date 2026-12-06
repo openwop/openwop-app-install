@@ -9,10 +9,12 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { registerRetentionPurger, purgeRowsByAge } from '../../host/retentionPurger.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
-import { ERASED, subjectKeyForms } from '../../host/subjectErasureRedaction.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
+import { ERASED, subjectKeyForms, mentionsSubject, freeTextMentionForms } from '../../host/subjectErasureRedaction.js';
 import { OpenwopError } from '../../types.js';
 import type { IntentLedger } from './types.js';
 
@@ -23,6 +25,9 @@ import type { IntentLedger } from './types.js';
 declarePiiFields('intentLedger.entry', ['goal', 'sampleGoal']);
 
 const store = new DurableCollection<IntentLedger>('intent-ledger:ledgers', (l) => `${l.tenantId}:${l.conversationId}`);
+declareCollection('intent-ledger:ledgers', { // ADR 1169 P2
+  owner: 'intent-ledger', description: 'The one mission ledger of a conversation: model-summarized goal, allowed, forbidden and approval-gated tools, success criteria, TTL, status and the approving or rejecting user', tenantKey: 'id-prefix', pii: ['goal', 'approvedBy', 'rejectedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it that no longer govern' }, references: [{ field: 'conversationId', target: 'chat:conversation', onDelete: 'cascade' }],
+});
 const MAX_ITEMS = 50;
 
 // ADR 0077/0081 P5 — time-based retention for mission ledgers (the `goal` is
@@ -106,11 +111,19 @@ registerRetentionPurger({
  *   into the shared key set would hand them to all 78 erasers, which is the
  *   over-erasure hazard `identityLinkService`'s namespace guard exists to stop.
  *   That is a seam change, not an eraser.
+ *
+ *   CAT-11 (ADR 1169/1170) narrows the gap: a `goal` that MENTIONS a form of
+ *   the subject (`freeTextMentionForms`: an email or a tagged id, never a
+ *   bare word; case-insensitive) becomes `[erased]`, whoever's conversation it summarises. A
+ *   goal that names nobody is kept, so one participant's erasure cannot blank
+ *   a mission the others still run.
  */
 export async function eraseIntentLedgerSubject(tenantId: string, subjectKey: string): Promise<void> {
   if (!tenantId || !subjectKey) return;
   const forms = subjectKeyForms(subjectKey).forms;
-  const names = (l: IntentLedger): boolean => (l.approvedBy !== undefined && forms.has(l.approvedBy)) || (l.rejectedBy !== undefined && forms.has(l.rejectedBy));
+  const mention = freeTextMentionForms(forms);
+  const goalNames = (l: IntentLedger): boolean => l.goal !== ERASED && mentionsSubject(l.goal, mention);
+  const names = (l: IntentLedger): boolean => (l.approvedBy !== undefined && forms.has(l.approvedBy)) || (l.rejectedBy !== undefined && forms.has(l.rejectedBy)) || goalNames(l);
   for (const listed of await store.listByPrefix(`${tenantId}:`)) {
     if (listed.tenantId !== tenantId) continue;
     let l: IntentLedger | null = listed;
@@ -118,6 +131,7 @@ export async function eraseIntentLedgerSubject(tenantId: string, subjectKey: str
       const redacted: IntentLedger = { ...l };
       if (l.approvedBy !== undefined && forms.has(l.approvedBy)) redacted.approvedBy = ERASED;
       if (l.rejectedBy !== undefined && forms.has(l.rejectedBy)) redacted.rejectedBy = ERASED;
+      if (goalNames(l)) redacted.goal = ERASED;
       if (await writeLedger(l, redacted)) break;
       // IL2CD-9 — a DSAR never reports success over a row it could not redact.
       if (attempt === 2) throw new Error(`intent-ledger erasure lost the write race 3 times for ${l.conversationId}`);
@@ -131,6 +145,41 @@ export async function eraseIntentLedgerSubject(tenantId: string, subjectKey: str
  *  re-register as a duplicate on every boot. */
 export function registerIntentLedgerErasure(): void {
   registerSubjectEraser(eraseIntentLedgerSubject);
+  registerSubjectExporter(exportIntentLedgerSubject, { mirrors: ['eraseIntentLedgerSubject'] }); // ADR 1170 P2
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseIntentLedgerSubject`, matched
+ * the SAME way (this tenant's ledgers, `subjectKeyForms` on `approvedBy` and
+ * `rejectedBy`):
+ *  - `intentLedgerDecisions`: each mission ledger the person approved or
+ *    rejected: conversation, status, revision and when.
+ *  - `intentLedgerGoalMentions` (CAT-11): ledgers whose `goal` mentions the
+ *    person, which the eraser blanks: conversation, status and the goal.
+ * Not other goals or the tool lists: model-summarised text of a conversation
+ * that may have several participants, which the eraser keeps. Read only.
+ */
+export async function exportIntentLedgerSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const forms = subjectKeyForms(subjectKey).forms;
+  const out: unknown[] = [];
+  const listed = (await store.listByPrefix(`${tenantId}:`)).filter((l) => l.tenantId === tenantId)
+    .sort((a, b) => a.conversationId.localeCompare(b.conversationId) || a.ledgerId.localeCompare(b.ledgerId));
+  const mention = freeTextMentionForms(forms);
+  const goals: unknown[] = [];
+  for (const l of listed) {
+    if (l.goal !== ERASED && mentionsSubject(l.goal, mention)) goals.push({ ledgerId: l.ledgerId, conversationId: l.conversationId, status: l.status, goal: l.goal });
+    const approved = l.approvedBy !== undefined && forms.has(l.approvedBy);
+    const rejected = l.rejectedBy !== undefined && forms.has(l.rejectedBy);
+    if (!approved && !rejected) continue;
+    out.push({
+      ledgerId: l.ledgerId, conversationId: l.conversationId, status: l.status,
+      ...(l.revision !== undefined ? { revision: l.revision } : {}),
+      ...(approved ? { approvedBy: l.approvedBy, ...(l.approvedAt !== undefined ? { approvedAt: l.approvedAt } : {}) } : {}),
+      ...(rejected ? { rejectedBy: l.rejectedBy, ...(l.rejectedAt !== undefined ? { rejectedAt: l.rejectedAt } : {}) } : {}),
+    });
+  }
+  return { ...(out.length ? { intentLedgerDecisions: out } : {}), ...(goals.length ? { intentLedgerGoalMentions: goals } : {}) };
 }
 
 export async function getLedger(tenantId: string, conversationId: string): Promise<IntentLedger | null> {
@@ -203,3 +252,6 @@ export function validateLedgerInput(input: unknown): Pick<IntentLedger, 'goal' |
     ...(o.expiresAtRelMs !== undefined ? { expiresAtRelMs: o.expiresAtRelMs as number } : {}),
   };
 }
+
+// Census wave G — the deciders; the ledger eraser redacts them.
+declarePiiFields('intent-ledger:ledgers', ['approvedBy', 'rejectedBy'], { maskGloballyByFieldName: false });

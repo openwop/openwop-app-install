@@ -45,7 +45,7 @@ const anonSession = (): { tenant: string; cookie: string } => {
   const tenant = `anon:${sid}`;
   return { tenant, cookie: `__session=${signSession({ sid, tenantId: tenant, tier: 'anon', personalTenant: tenant, iat: now(), exp: now() + COOKIE_TTL_SECONDS })}` };
 };
-const store = async (tenantId: string): Promise<string> => (await storeMediaAsset(tenantId, { contentBase64: PNG, contentType: 'image/png' })).token;
+const store = async (tenantId: string): Promise<string> => (await storeMediaAsset(tenantId, { owner: { orgId: tenantId }, contentBase64: PNG, contentType: 'image/png' })).token;
 const read = async (token: string, cookie?: string): Promise<{ status: number; body: string; cache: string | null; vary: string | null }> => {
   const res = await fetch(`${BASE}/host/openwop-app/assets/${token}`, cookie ? { headers: { cookie } } : {});
   return { status: res.status, body: await res.text(), cache: res.headers.get('cache-control'), vary: res.headers.get('vary') };

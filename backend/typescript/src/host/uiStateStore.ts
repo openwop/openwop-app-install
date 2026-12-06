@@ -20,6 +20,7 @@
  */
 
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { sanitizeFreeTextDeep } from '../byok/textRedaction.js';
 import { OpenwopError } from '../types.js';
 
@@ -48,6 +49,9 @@ const store = new DurableCollection<UiStateEntry>(
   'chat:ui-state',
   (e) => `${e.tenantId}:${e.subjectRef}:${e.resourceType}:${e.resourceId}:${e.key}`,
 );
+declareCollection('chat:ui-state', { // ADR 1169 P2
+  owner: 'host', description: 'One display preference of one user for one conversation, review, artifact or message: a small bounded value', tenantKey: 'id-prefix', pii: ['subjectRef'], erasure: 'tenant-only', retention: { kind: 'permanent', reason: 'kept until the user clears it or its conversation (with its messages) is deleted; review and artifact rows have no cascade yet' },
+});
 
 export function isUiStateResourceType(v: unknown): v is UiStateResourceType {
   return typeof v === 'string' && (RESOURCE_TYPES as readonly string[]).includes(v);
@@ -123,3 +127,20 @@ export async function deleteUiState(
   return store.delete(`${tenantId}:${subjectRef}:${resourceType}:${resourceId}:${key}`);
 }
 
+
+/** Conversation delete (catalog batch 8 orphan): every user's display state for
+ *  the conversation and for its messages. Called by `deleteConversationCompletely`
+ *  with the message ids it captured before the SQL cascade. Returns rows deleted. */
+export async function deleteUiStateForConversation(tenantId: string, conversationId: string, messageIds: readonly string[] = []): Promise<number> {
+  const messages = new Set(messageIds);
+  let n = 0;
+  for (const e of await store.listByPrefix(`${tenantId}:`)) {
+    if (e.tenantId !== tenantId) continue;
+    const hit = (e.resourceType === 'conversation' && e.resourceId === conversationId)
+      || (e.resourceType === 'message' && messages.has(e.resourceId));
+    if (!hit) continue;
+    await store.delete(`${e.tenantId}:${e.subjectRef}:${e.resourceType}:${e.resourceId}:${e.key}`);
+    n += 1;
+  }
+  return n;
+}

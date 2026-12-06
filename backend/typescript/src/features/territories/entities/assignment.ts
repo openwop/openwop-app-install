@@ -21,6 +21,7 @@
  * @see docs/adr/0272-sales-territory-management.md
  */
 
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
 import { validateAssignmentRule, validateAssignment } from './rowGuards.js';
@@ -89,7 +90,15 @@ const LEAD_FIELDS = new Set(['stage', 'company', 'owner', 'source', 'band', 'sco
 const MAX = { conditions: 100, depth: 6, perModelRules: 500, valueLen: 200 };
 
 const rules = new DurableCollection<AssignmentRule>('crm:territory-rule', (r) => r.ruleId, validateAssignmentRule, (r) => r.tenantId);
+declareCollection('crm:territory-rule', { // ADR 1169 P2
+  owner: 'territories', description: 'A territory assignment rule: target kind, filter expression and priority', tenantKey: 'indexed', pii: ['filter'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept with its model; an erasure rewrites filter literals naming the subject' },
+  references: [{ field: 'modelId', target: 'crm:territory-model', onDelete: 'cascade' }],
+});
 const assignments = new DurableCollection<Assignment>('crm:territory-assignment', (a) => a.assignmentId, validateAssignment, (a) => a.tenantId);
+declareCollection('crm:territory-assignment', { // ADR 1169 P2
+  owner: 'territories', description: 'A materialized assignment of a deal or company record to a territory, by rule or by hand', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'rebuilt on materialize; pruned when its record is deleted or its model is purged' },
+  references: [{ field: 'modelId', target: 'crm:territory-model', onDelete: 'cascade' }],
+});
 
 const nowIso = (): string => new Date().toISOString();
 const assignmentId = (modelId: string, target: AssignTarget, recordId: string): string => `${modelId}:${target}:${recordId}`;
@@ -413,3 +422,16 @@ export async function reassignActiveModel(tenantId: string, orgId: string): Prom
   return materializeAssignments(tenantId, orgId, activeId);
 }
 
+
+/** ADR 1170 P2 — the read twin of `__eraseRuleLiterals`: the tenant's rules with a
+ *  filter literal in `forms`, found by the same walk. Read only. */
+export async function __rulesNamingSubjectForExport(tenantId: string, forms: ReadonlySet<string>): Promise<AssignmentRule[]> {
+  if (!tenantId || forms.size === 0) return [];
+  const names = (e: FilterExpr): boolean => {
+    if ('all' in e) return e.all.some(names);
+    if ('any' in e) return e.any.some(names);
+    if (e.value === undefined) return false;
+    return (Array.isArray(e.value) ? e.value : [e.value]).some((v) => typeof v === 'string' && forms.has(v));
+  };
+  return (await rules.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId && names(r.filter));
+}

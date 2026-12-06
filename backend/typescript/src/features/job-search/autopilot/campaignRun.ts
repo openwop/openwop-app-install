@@ -46,9 +46,11 @@
 import { createLogger } from '../../../observability/logger.js';
 import { currentEffectContext } from '../../../host/runEffectContext.js';
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { registerSubjectEraser } from '../../../host/subjectErasure.js';
 import { registerRetentionPurger, purgeRowsByAge } from '../../../host/retentionPurger.js';
 import { subjectKeyForms } from '../../../host/subjectErasureRedaction.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../../host/subjectExport.js';
 import { appendAudit } from '../../../host/auditChainService.js';
 import { applyGrants, type ApplyGrant } from '../../../host/applyGrant.js';
 import { getSteering } from '../agent/steering.js';
@@ -101,6 +103,9 @@ export const campaignDayCounts = new DurableCollection<DayCount>(
   undefined,
   (c) => c.tenantId,
 );
+declareCollection('job-search:campaign-day', { // ADR 1169 P2
+  owner: 'job-search', description: 'How many applications the agent sent for one person on one UTC day, enforcing the daily cap', tenantKey: 'indexed', pii: ['subjectId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges days before the cutoff day' },
+});
 
 const utcDay = (now: number): string => new Date(now).toISOString().slice(0, 10);
 
@@ -118,6 +123,22 @@ export async function eraseSubjectCampaignDays(tenantId: string, subjectKey: str
 }
 
 registerSubjectEraser(eraseSubjectCampaignDays);
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectCampaignDays`, matched
+ * the SAME way (this tenant's prefix, `subjectId` in `subjectKeyForms`).
+ *  - `jobSearchCampaignDays`: each UTC day and how many applications the agent
+ *    sent for the person that day. Read only.
+ */
+export async function exportSubjectCampaignDays(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const out = (await campaignDayCounts.listByPrefix(`${tenantId}:`))
+    .filter((r) => r.tenantId === tenantId && forms.has(r.subjectId))
+    .map((r) => ({ subjectId: r.subjectId, day: r.day, used: r.used }));
+  return out.length ? { jobSearchCampaignDays: out } : {};
+}
+registerSubjectExporter(exportSubjectCampaignDays, { mirrors: ['eraseSubjectCampaignDays'] });
 
 // JS-DATA-6 — age-out: day counters accrete ~365/subject/year and are pure
 // pacing state; a year-old counter guards nothing. The guard is DAY-granular:

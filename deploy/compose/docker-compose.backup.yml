@@ -1,0 +1,72 @@
+# Backup sidecar for the bundled Postgres — an OVERRIDE file.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.backup.yml up -d
+#
+# What it does: every OPENWOP_BACKUP_INTERVAL_S seconds (default 6 hours) it
+# writes a compressed `pg_dump` of the application database into the `pgbackups`
+# volume, then deletes dumps older than OPENWOP_BACKUP_KEEP_DAYS (default 7).
+#
+# What it does NOT do, stated plainly:
+#   - It is NOT point-in-time recovery. The most you can lose is one interval
+#     (6 hours by default). If that is too much, use a managed Postgres with
+#     point-in-time recovery (the aws/, azure/ and gcp/ packs) instead.
+#   - The volume is on THIS host. A lost disk loses the database and its
+#     backups together. Copy the dumps off the host: set OPENWOP_BACKUP_COPY_CMD
+#     to a command that receives the dump path as "$1" (an `aws s3 cp`, an
+#     `rclone copy`, an `scp`).
+#   - It does not back up uploaded files or the secret-wrapping key. See
+#     ../RESTORE.md for the full list of what a restore needs.
+#
+# Restore with ../../scripts/restore-drill.sh or the commands in ../RESTORE.md.
+
+services:
+  # ADR 1201 — daily (here: 6-hourly) backups make this the small-team tier.
+  backend:
+    environment:
+      OPENWOP_RECOVERY_TIER: ${OPENWOP_RECOVERY_TIER:-small-team}
+
+  db-backup:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGHOST: db
+      PGUSER: ${POSTGRES_USER:-openwop}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      PGDATABASE: ${POSTGRES_DB:-openwop}
+      BACKUP_INTERVAL_S: ${OPENWOP_BACKUP_INTERVAL_S:-21600}
+      BACKUP_KEEP_DAYS: ${OPENWOP_BACKUP_KEEP_DAYS:-7}
+      BACKUP_COPY_CMD: ${OPENWOP_BACKUP_COPY_CMD:-}
+    volumes:
+      - pgbackups:/backups
+    entrypoint: ['/bin/sh', '-c']
+    command:
+      - |
+        set -u
+        echo "[db-backup] every $${BACKUP_INTERVAL_S}s, keeping $${BACKUP_KEEP_DAYS} day(s)"
+        while true; do
+          stamp=$$(date -u +%Y%m%dT%H%M%SZ)
+          out="/backups/openwop-$${stamp}.dump"
+          # Custom format: compressed, and restorable table by table with pg_restore.
+          if pg_dump --format=custom --no-owner --no-privileges --file="$${out}.partial"; then
+            mv "$${out}.partial" "$${out}"
+            echo "[db-backup] wrote $${out} ($$(du -h "$${out}" | cut -f1))"
+            if [ -n "$${BACKUP_COPY_CMD}" ]; then
+              if sh -c "$${BACKUP_COPY_CMD}" copy "$${out}"; then
+                echo "[db-backup] copied off-host"
+              else
+                echo "[db-backup] ERROR: off-host copy failed for $${out}" >&2
+              fi
+            fi
+            find /backups -name 'openwop-*.dump' -mtime "+$${BACKUP_KEEP_DAYS}" -delete
+          else
+            echo "[db-backup] ERROR: pg_dump failed; keeping earlier backups" >&2
+            rm -f "$${out}.partial"
+          fi
+          sleep "$${BACKUP_INTERVAL_S}"
+        done
+
+volumes:
+  pgbackups:

@@ -131,6 +131,9 @@ export const messages = {
   firstRunStepConnectDesc: 'Reliez les outils de votre équipe pour que les agents agissent.',
   firstRunStepConnectLink: 'Connecter des applications',
   // Generic BYOK gate for any feature embedding the chat (EmbeddedChatPanel, ADR 0073).
+  // ADR 1213 D5 — AgentChatPage's right-rail toggle and its close button.
+  agentChatDetails: 'Détails',
+  agentChatCloseDetails: 'Fermer les détails',
   embedNeedsProvider: 'Connectez un fournisseur d’IA pour utiliser l’IA ici.',
   byokForbidden: 'Seul le propriétaire ou un administrateur de l’espace de travail peut changer de fournisseur d’IA.',
   byokManagedDefault: 'inclus',
@@ -943,6 +946,10 @@ export const messages = {
   reviewCardLabel: 'Relecture : {{summary}}',
   reviewQuorumApproved: '{{approvals}} sur {{required}} approuvés',
   reviewQuorumRejected: '{{count}} rejetés',
+  reviewQuorumPartyAgencyApproved: 'Approuvé par l’agence',
+  reviewQuorumPartyAgencyWaiting: 'En attente de l’agence',
+  reviewQuorumPartyClientApproved: 'Approuvé par le client',
+  reviewQuorumPartyClientWaiting: 'En attente du client',
   reviewQuorumAria: 'Quorum : {{approvals}} sur {{required}} approuvés',
   composedSectionAria: 'Workflow proposé',
   composedKindLabel: 'Workflow proposé',

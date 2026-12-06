@@ -182,7 +182,7 @@ describe('ADR 1115 D2 — the run lane gives the doors\' answer', () => {
 
   it('R6 mixClips muxes the episode\'s STORED clips, never the URLs a node passes', async () => {
     const f = await fixture();
-    const foreign = await storeMediaAsset(f.tenantId, { contentBase64: Buffer.from('ID3fake-mp3').toString('base64'), contentType: 'audio/mpeg' });
+    const foreign = await storeMediaAsset(f.tenantId, { owner: { orgId: f.tenantId }, contentBase64: Buffer.from('ID3fake-mp3').toString('base64'), contentType: 'audio/mpeg' });
     // The episode holds no clips; the node passes a real asset's URL. Nothing is muxed.
     const out = as<{ url: string; refused?: string }>(await asActor(f.tenantId, f.ownerId).mixClips({ episodeId: f.a.episodeId, clips: [{ url: foreign.url }] }));
     expect(out).toEqual({ url: '' });

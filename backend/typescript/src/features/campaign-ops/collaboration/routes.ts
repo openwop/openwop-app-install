@@ -28,7 +28,7 @@ import {
 } from '../../../host/externalCollaborators.js';
 import { authorizeClient } from '../routes.js';
 import { getClient } from '../clientService.js';
-import { assertCollaboratorMaySuspend, getApprover, revokeApprover } from '../portal.js';
+import { assertCollaboratorMaySuspend, getApprover, noticeApproverChange, revokeApprover } from '../portal.js';
 import { registerIntakeRoutes } from './intakeRoutes.js';
 
 export const EXTERNAL_COLLAB_TOGGLE = 'campaign-ops.external-collab';
@@ -162,6 +162,11 @@ export function registerCollaborationRoutes(deps: RouteDeps): void {
       }
       const c = await setCollaboratorStatus(tenantId, orgId, req.params.collaboratorId, status, userId);
       if (status === 'revoked') await purgeLinksForResource(tenantId, 'collab_invite', c.collaboratorId);
+      // ADR 0924 P2b (C3.3) — suspending or reactivating a client approver changes who approves.
+      if (approver && approver.status !== status) {
+        const client = await getClient(tenantId, orgId);
+        if (client) await noticeApproverChange(tenantId, client, status === 'active' ? 'reactivated' : 'suspended', approver.approverId, userId);
+      }
       res.json({ collaborator: view(c) });
     } catch (err) { next(err); }
   });

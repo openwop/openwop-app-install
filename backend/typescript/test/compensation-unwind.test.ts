@@ -46,6 +46,8 @@ import {
 } from '../src/host/compensationLedger.js';
 import type { WorkflowDefinition } from '../src/executor/types.js';
 import type { RunRecord } from '../src/types.js';
+import { projectV2Payload } from '../src/storage/v2PayloadProjection.js';
+import { projectV2RunIds } from '../src/host/v2Ids.js';
 import {
   COMPENSATION_DEFAULT_RETRY,
   COMPENSATION_ORDERING_MODEL,
@@ -451,10 +453,10 @@ describe('RFC 0151 §D/§G — every event kind validates against the CORPUS sch
    * schema violation rather than a code-review question.
    */
   async function validator() {
-    const { corpusSchema } = await import('./support/corpusSchema.js');
+    const { corpusSchema, corpusSchemaId, registerCorpusSchemas } = await import('./support/corpusSchema.js');
     const { Ajv2020 } = await import('ajv/dist/2020.js');
     const schema = corpusSchema('run-event-payloads.schema.json') as { $defs: Record<string, object> };
-    const ajv = new Ajv2020({ strict: false, allErrors: true });
+    const ajv = registerCorpusSchemas(new Ajv2020({ strict: false, allErrors: true }));
     return (events: readonly CompensationEvent[]) => {
       for (const e of events) {
         const key = e.type
@@ -462,9 +464,12 @@ describe('RFC 0151 §D/§G — every event kind validates against the CORPUS sch
           .replace(/_([a-z])/g, (_m, c: string) => c.toUpperCase());
         const def = schema.$defs[key];
         expect(def, `no $defs entry for ${e.type} (looked up '${key}')`).toBeDefined();
-        const validate = ajv.compile(def!);
+        const validate = ajv.getSchema(corpusSchemaId('run-event-payloads.schema.json', `/$defs/${key}`))!;
+        // RFC 0266 §D — validated as a major-2 reader receives it (the era
+        // adapter's projection, then tenant-bound ids), not the stored shape.
+        const wire = projectV2RunIds(projectV2Payload(e.type, e.payload, { runId: ROOT }, T), T);
         expect(
-          validate(e.payload),
+          validate(wire),
           `${e.type} payload invalid: ${ajv.errorsText(validate.errors)}`,
         ).toBe(true);
       }

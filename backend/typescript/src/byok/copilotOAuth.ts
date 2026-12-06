@@ -28,6 +28,8 @@
 
 import { createHash, randomBytes } from 'node:crypto';
 import { DurableCollection } from '../host/hostExtPersistence.js';
+import { declareCollection } from '../host/dataCatalog.js';
+import { registerKvAgeOut } from '../host/kvAgeOut.js';
 import { guardedEgressFetch } from '../host/webhookEgressGuard.js';
 import { callbackBaseUrl, appReturnUrl } from '../features/connections/oauthFlow.js';
 import { createLogger } from '../observability/logger.js';
@@ -66,6 +68,17 @@ interface PendingCopilotAuth {
 }
 
 const pending = new DurableCollection<PendingCopilotAuth>('byok:copilot-oauth-pending', (p) => p.state);
+declareCollection('byok:copilot-oauth-pending', { // ADR 1169 P2
+  owner: 'host', description: 'One in-flight GitHub Copilot OAuth authorization keyed by its single-use state: the initiating principal, their personal tenant, the PKCE code verifier and the return path', tenantKey: 'host-global', pii: ['principalId', 'personalTenant'], erasure: 'tenant-only', retention: { kind: 'scratch', hours: 24 },
+});
+// CAT-11 (ADR 1169/1170) — an ABANDONED handshake (the user never came back
+// from GitHub) was never swept, so its principal id, personal tenant and PKCE
+// verifier lived forever. The callback refuses a row older than 10 minutes, so
+// nothing reads a row past that; one day on the ADR 0380 age-out lane is the
+// shortest TTL the lane takes. Host-global: a row belongs to no tenant, so no
+// tenant's hold can protect it. A DSAR does not reach the row directly; the
+// age-out bounds what it would have found to a day.
+registerKvAgeOut({ id: 'byok:copilot-oauth-pending', prefix: 'hostext:byok:copilot-oauth-pending:', ttlDays: 1, timestampField: 'createdAt', hostGlobal: true });
 
 const base64url = (buf: Buffer): string =>
   buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');

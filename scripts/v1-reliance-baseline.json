@@ -1,7 +1,7 @@
 {
-  "testCorpusV1Refs": 280,
+  "testCorpusV1Refs": 237,
   "ownV1PathRefs": 0,
-  "keptV1Lines": 9,
+  "keptV1Lines": 5,
   "spaOpenWopVersionHeaders": 4,
   "backendVersionedOwnUrls": 0,
   "flatSchemaReads": 0

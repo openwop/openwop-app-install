@@ -20,6 +20,7 @@
 import { isInternalHref } from '../../host/internalHref.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { cleanContent, cleanString } from '../../host/boundedStrings.js';
 import { assignArm } from '../../host/experiments/assign.js';
@@ -36,6 +37,10 @@ import { getMarketingEvent } from '../webinars/entities/marketingEvent.js';
 import { getForm } from '../forms/formsService.js';
 import { getDomain, isServingDomain, normalizeHostname } from '../../host/customDomains.js';
 import { STEP_OUTCOMES, type StepOutcome, type StepRule } from './funnelRouting.js';
+import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
+import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
+import { reattributeSubjectActors, exportRowsNamingSubject } from '../../host/subjectActorReattribution.js';
 
 const nowIso = (): string => new Date().toISOString();
 const MAX = { name: 200, slug: 80, stepName: 120, steps: 20, perOrg: 200, rulesPerStep: 10, utm: 200, variants: 4, variantKey: 40 } as const;
@@ -140,6 +145,9 @@ export interface Funnel {
 }
 
 const funnels = new DurableCollection<Funnel>('funnels:funnel', (f) => f.funnelId, undefined, (f) => f.tenantId);
+declareCollection('funnels:funnel', { // ADR 1169 P2
+  owner: 'funnels', description: 'A marketing funnel of an org: name, slug, status, ordered steps with their pages, routing, offers, webinar or application binding and step experiments, the campaign, the custom domain and the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the funnel' }, references: [{ field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }, { field: 'steps.pageId', target: 'cms:page', onDelete: 'keep' }, { field: 'steps.webinar.marketingEventId', target: 'webinars:event', onDelete: 'keep' }, { field: 'steps.application.formId', target: 'forms:def', onDelete: 'keep' }, { field: 'steps.offer.productIds', target: 'entity:record', onDelete: 'keep' }, { field: 'steps.experiment.experimentId', target: 'experiments:experiment', onDelete: 'keep' }, { field: 'campaignId', target: 'campaign-orchestration:campaign', onDelete: 'keep' }, { field: 'primaryHostname', target: 'custom-domains:domain', onDelete: 'keep' }],
+});
 
 // ── ADR 0949 P2c — a stored step experiment is a POINTER ─────────────────────
 //
@@ -832,6 +840,11 @@ export async function deleteFunnel(tenantId: string, orgId: string, funnelId: st
   await funnels.delete(funnelId);
   // ADR 0949 P1b — the funnel row is the only pointer to its step experiments.
   for (const st of f.steps) if (st.experiment) await releaseStepExperiment(tenantId, orgId, st.experiment.experimentId, nowIso());
+  // RI-13 — its derived day rows go with it, or an org's last funnel leaves rows
+  // that carry `orgId` and keep `deleteOrg` refusing the org. Dynamic import:
+  // funnelStats imports this module, so a static edge back would cycle.
+  const { deleteFunnelStats } = await import('./funnelStats.js');
+  await deleteFunnelStats(tenantId, orgId, funnelId);
   return true;
 }
 
@@ -1113,3 +1126,27 @@ export async function reconcileStepPromotion(
   }
   throw new OpenwopError('conflict', 'The funnel changed repeatedly. Retry the promotion.', 409, { reason: 'funnel_changed' });
 }
+
+// ── CAT-11 (ADR 1169/1170) — subject erasure and access export ──────────────
+// A funnel is the org's marketing configuration and its published pages must
+// keep routing, so erasure RE-ATTRIBUTES `createdBy` to `ERASED_USER_REF` and
+// keeps the funnel.
+const FUNNEL_ACTOR_FIELDS = ['createdBy'] as const;
+
+export async function eraseFunnelsSubject(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
+  if (!tenantId || !subjectKey) return { rowsTouched: 0 };
+  const rows = (await funnels.listForTenantIndexed(tenantId)).filter((f) => f.tenantId === tenantId);
+  return { rowsTouched: await reattributeSubjectActors(funnels, (f) => f.funnelId, rows, FUNNEL_ACTOR_FIELDS, subjectKeyForms(subjectKey).forms, 'funnels:funnel') };
+}
+registerSubjectEraser(eraseFunnelsSubject);
+
+/** ADR 1170 — the mirror of `eraseFunnelsSubject`: the funnels the person
+ *  created (id, org, name, slug, status, when). Read only. */
+export async function exportFunnelsSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const rows = (await funnels.listForTenantIndexed(tenantId)).filter((f) => f.tenantId === tenantId);
+  const out = exportRowsNamingSubject(rows, FUNNEL_ACTOR_FIELDS, subjectKeyForms(subjectKey).forms,
+    (f) => ({ funnelId: f.funnelId, orgId: f.orgId, name: f.name, slug: f.slug, status: f.status, createdBy: f.createdBy, createdAt: f.createdAt, updatedAt: f.updatedAt }));
+  return out.length ? { funnels: out } : {};
+}
+registerSubjectExporter(exportFunnelsSubject, { mirrors: ['eraseFunnelsSubject'] });

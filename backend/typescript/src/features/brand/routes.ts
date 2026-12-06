@@ -22,7 +22,8 @@ import type { Request } from 'express';
 import { OpenwopError } from '../../types.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { resolveEffectiveAccess, type Scope } from '../../host/accessControlService.js';
-import { requireString } from '../featureRoute.js';
+import { requireString, requireTenantScope } from '../featureRoute.js';
+import { resolveWorkspaceIdentity, setWorkspaceIdentity } from './workspaceIdentity.js';
 import { putBrandFont, listBrandFonts, deleteBrandFont, BRAND_FONT_ROLES, type BrandFontRole } from './brandFonts.js';
 import { BRAND_CHANNELS, type Brand } from './types.js';
 import {
@@ -161,6 +162,27 @@ export function registerBrandRoutes(deps: RouteDeps): void {
     try {
       const orgId = typeof req.query.orgId === 'string' && req.query.orgId.length > 0 ? req.query.orgId : undefined;
       res.json({ brands: await readableBrands(req, orgId) });
+    } catch (err) { next(err); }
+  });
+
+  // ── ADR 1193 — the workspace's own logo ──
+  // D2: any member of the tenant reads the narrow projection (name + logo only).
+  app.get(`${BASE}/workspace-identity`, async (req, res, next) => {
+    try {
+      res.json(await resolveWorkspaceIdentity(tenantOf(req)));
+    } catch (err) { next(err); }
+  });
+
+  // D3: a workspace admin points it at one of the tenant's brands, or clears it.
+  app.put(`${BASE}/workspace-identity`, async (req, res, next) => {
+    try {
+      await requireTenantScope(req, 'host:members:manage');
+      const body = (req.body ?? {}) as { brandId?: unknown };
+      if (!('brandId' in body) || (body.brandId !== null && typeof body.brandId !== 'string')) {
+        throw new OpenwopError('validation_error', '`brandId` must be a brand id or null.', 400, { field: 'brandId' });
+      }
+      const brandId = body.brandId === null ? null : requireString(body.brandId, 'brandId');
+      res.json(await setWorkspaceIdentity(tenantOf(req), brandId, actingUserOf(req) ?? 'unknown'));
     } catch (err) { next(err); }
   });
 

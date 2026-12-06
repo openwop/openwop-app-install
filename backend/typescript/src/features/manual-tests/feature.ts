@@ -7,8 +7,9 @@
  */
 import type { BackendFeature } from '../types.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { registerSubjectExporter } from '../../host/subjectExport.js';
 import { registerManualTestsRoutes } from './routes.js';
-import { eraseManualTestRunsSubject } from './manualTestsService.js';
+import { eraseManualTestRunsSubject, exportManualTestRunsSubject } from './manualTestsService.js';
 
 export const manualTestsFeature: BackendFeature = {
   id: 'manual-tests',
@@ -16,5 +17,6 @@ export const manualTestsFeature: BackendFeature = {
     registerManualTestsRoutes(deps);
     // ADR 0464 correction (DSAR-DBL) — a run's verdicts and notes are the tester's own data.
     registerSubjectEraser(eraseManualTestRunsSubject);
+    registerSubjectExporter(exportManualTestRunsSubject, { mirrors: ['eraseManualTestRunsSubject'] });
   },
 };

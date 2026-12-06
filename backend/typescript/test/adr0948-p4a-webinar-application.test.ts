@@ -46,9 +46,9 @@ afterAll(async () => { await close(); });
 async function world() {
   const tenantId = `org:p4a-${Date.now()}-${n++}`;
   const c: Client = makeClient(() => BASE);
-  const ownerId = (await c.post(`${H}/test/login`, { email: uniqEmail('p4a'), tenantId })).body.user.userId as string;
-  const orgA = (await c.post(`${H}/orgs`, { name: 'A' })).body.orgId as string;
-  const orgB = (await c.post(`${H}/orgs`, { name: 'B' })).body.orgId as string;
+  const ownerId = (await c.post<{ user: { userId: string } }>(`${H}/test/login`, { email: uniqEmail('p4a'), tenantId })).body.user.userId;
+  const orgA = (await c.post<{ orgId: string }>(`${H}/orgs`, { name: 'A' })).body.orgId;
+  const orgB = (await c.post<{ orgId: string }>(`${H}/orgs`, { name: 'B' })).body.orgId;
   const page = async (title: string) => {
     const p = await createPage({ tenantId, orgId: orgA, title, createdBy: 'seed' });
     await transitionPage(tenantId, orgA, p.pageId, 'publish', 'seed');

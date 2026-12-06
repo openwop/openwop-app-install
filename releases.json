@@ -1,6 +1,6 @@
 {
   "_comment": "ADR 0052 §D2/§D7 — machine-readable release manifest and the single source of truth for REQUIRED UPGRADE STOPS. /cut-app-release PREPENDS each immutable vX.Y.Z release into `releases` (newest first) and sets `latest`. An upgrade tool reads `releases` to compute which required stops sit between a customer's current version and the target. `latest` names the newest stable (the moving alias the /install/ download points at). `requiredStop` (land on this version before going past it) and `rollingSafe` (the previous binary may keep running against this version's schema; false ⇒ stop every old instance first, even when skipping past it) are separate constraints (ADR 0052 §D2a); `node scripts/upgrade-plan.mjs <from> [<to>]` computes the plan. The per-entry field shape is documented in `_releaseShape` — that is a SCHEMA EXAMPLE, never a real release; do not parse it as one.",
-  "latest": "0.23.0",
+  "latest": "0.24.0",
   "_releaseShape": {
     "version": "X.Y.Z",
     "date": "YYYY-MM-DD",
@@ -14,9 +14,42 @@
     },
     "appMigrationVersion": 0,
     "breakingConfig": [],
+    "migrationRunnerChange": null,
     "notes": "CHANGELOG.md#xyz"
   },
   "releases": [
+    {
+      "version": "0.24.0",
+      "date": "2026-12-05",
+      "requiredStop": false,
+      "requiredStopReason": null,
+      "rollingSafe": true,
+      "rollingUnsafeReason": null,
+      "schemaVersion": {
+        "sqlite": 61,
+        "postgres": 59
+      },
+      "appMigrationVersion": 27,
+      "breakingConfig": [
+        "In-process adopters: storeMediaAsset(tenantId, input) and mediaStorage.put(tenantId, input) now require input.owner ({ orgId }) (ADR 1211 P0, #6602)",
+        "AWS deploy pack: deletion protection is on by default and db_backup_retention_days = 0 is refused when the pack is re-applied (ADR 1201)",
+        "Render deploy pack no longer generates OPENWOP_BYOK_ENCRYPTION_KEY for a new service; set it yourself (an existing service keeps its value) (ADR 1201)"
+      ],
+      "operatorActions": [
+        "Declare OPENWOP_RECOVERY_TIER to match your database (ADR 1201); unset is assumed small-team on Postgres, evaluation otherwise",
+        "Optional: with OPENWOP_MEDIA_BYTES=auto on an s3/gcs host, do not roll back below 0.24.0 afterwards (ADR 1168)"
+      ],
+      "backfills": [
+        "audit-tenant-column",
+        "run-children-tenant-column",
+        "parent-tenant-columns",
+        "kv-namespace-stamp",
+        "kv-json-copy",
+        "secret-envelope"
+      ],
+      "migrationRunnerChange": "schema and app migrations run one step at a time under a cross-instance advisory lock, each with its own version stamp (ADR 1163, #6293)",
+      "notes": "CHANGELOG.md#0240--2026-12-05"
+    },
     {
       "version": "0.23.0",
       "date": "2026-11-27",
@@ -29,7 +62,10 @@
         "postgres": 52
       },
       "appMigrationVersion": 27,
-      "breakingConfig": [],
+      "breakingConfig": [
+        "OPENWOP_REGISTRY_TREE and OPENWOP_REGISTRY_LEGACY_V1_PATHS removed (RFC 0266, #6256): the installer reads only the registry's v2 tree; a registry without endpoints.v2 is refused at boot with registry_v2_tree_missing",
+        "v1-signed chain packs are refused as workflow_chain_pack_signing_v1 (RFC 0266, #6256): install from the v2 tree, or run npm run chains:migrate-v2 and resubmit"
+      ],
       "notes": "CHANGELOG.md#0230--2026-11-27"
     },
     {

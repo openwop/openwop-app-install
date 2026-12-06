@@ -31,6 +31,7 @@
  */
 
 import { DurableCollection } from '../hostExtPersistence.js';
+import { declareCollection } from '../dataCatalog.js';
 
 export interface Widget {
   widgetId: string;
@@ -51,6 +52,9 @@ const widgets = new DurableCollection<StoredWidget>(
   'example:widget',
   (w) => `${w.tenantId}:${w.widgetId}`,
 );
+declareCollection('example:widget', { // ADR 1169 P2
+  owner: 'host', description: 'One demo widget of the host/examples reference surface: name and status', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'no delete path in code' },
+});
 
 /** List a tenant's widgets. The filter re-checks tenantId even though the key
  *  prefix already scopes — belt-and-suspenders (PRD §4 lesson). */

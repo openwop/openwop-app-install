@@ -34,7 +34,7 @@ import { registerCrmBookingRoutes } from './bookingRoutes.js';
 import { registerCrmSignRoutes } from './signRoutes.js';
 import { registerEsignAssetGrantProvider } from './assetGrantProvider.js';
 import { registerGmailSyncRoutes } from './gmailSyncRoutes.js';
-import { buildCrmSurface, CRM_SURFACE_POLICY } from './surface.js';
+import { buildCrmSurface, CRM_SURFACE_POLICY, QUALIFICATION_REPLAY_ADMITTED_NODES, qualificationReplayAdmission } from './surface.js';
 import { registerCrmApprovalHandlers } from './contactMergeApproval.js';
 import { registerCrmFormsSink } from './formsSubmissionSink.js';
 import { registerCrmAgentTools } from './agentTools.js';
@@ -69,6 +69,12 @@ export const crmFeature: BackendFeature = {
   // effect). `sharing`/`media` are also soft-imported but always-on, so listing
   // them would be vacuous; only the toggleable targets belong here.
   recommends: ['commerce', 'documents'],
+  // ADR 1151 correction (2026-12-02) — the qualification nodes are served on a
+  // replay fork (role "side-effect"); their current admission (ADR 0954 D4: an
+  // erased lead cannot replay) is checked by the executor BEFORE serving.
+  hostContributions: {
+    replayAdmissions: Object.fromEntries(QUALIFICATION_REPLAY_ADMITTED_NODES.map((typeId) => [typeId, qualificationReplayAdmission])),
+  },
   registerRoutes: (deps) => {
     registerGmailSyncWorkflowFeature(); // ADR 0820 §7 / G6
     registerSignTransactionalTemplates(); // ADR 0905 D6 — the e-sign emails' kinds

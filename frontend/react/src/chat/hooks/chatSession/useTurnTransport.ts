@@ -78,6 +78,12 @@ export function useTurnTransport(
   // marker survive the merge, the persist (it rides the message's content JSON —
   // no backend change), and a later reopen.
   const orchestratedIdsRef = useRef<Set<string>>(new Set());
+  // ISS-021 — the last async `message-error` this hook already surfaced, per run.
+  // An errored exchange does not advance the turn cursor (its user turn must stay
+  // readable), so without this floor the NEXT exchange's subscribe-from-cursor
+  // replayed that same error as its own settle signal: asking a second agent after
+  // the first one failed showed the first agent's failure again.
+  const consumedErrorRef = useRef<{ runId: string; seq: number } | null>(null);
   // The tool-call cards a turn collected while it streamed (ADR 1017 side fix). They
   // land on the optimistic "thinking" bubble, which the merge below REPLACES with the
   // wire turn, so without this every settled reply lost every tool card it had shown. Same re-stamp-by-id shape
@@ -416,6 +422,14 @@ export function useTurnTransport(
       // Holder (not a bare `let`) so control-flow analysis re-widens it after the
       // `await` below — a bare let assigned only inside the closure narrows to `null`.
       const asyncErr: { value: { code?: string; message?: string } | null } = { value: null };
+      // ISS-021 — an error at or below the floor was already shown for an earlier exchange.
+      const errorFloor = consumedErrorRef.current?.runId === runId ? consumedErrorRef.current.seq : -1;
+      const takeError = (ev: { type?: string; sequence?: number; payload?: unknown }): boolean => {
+        if (typeof ev.sequence !== 'number' || ev.sequence <= errorFloor) return false;
+        asyncErr.value = exchangeErrorPayload(ev);
+        consumedErrorRef.current = { runId, seq: ev.sequence };
+        return true;
+      };
       // RCL-UX-1 — holder (same narrowing rationale as `asyncErr`): flipped by
       // the event stream, read after the awaits below to stamp the reply.
       const recallUsed = { value: false };
@@ -436,7 +450,7 @@ export function useTurnTransport(
             for (const ev of page.events) {
               if (typeof ev.sequence === 'number' && ev.sequence > cursor) cursor = ev.sequence;
               const signal = exchangeSettleSignal(ev, startSeq);
-              if (signal === 'error') { asyncErr.value = exchangeErrorPayload(ev); resolveSettle?.('error'); }
+              if (signal === 'error') { if (takeError(ev)) resolveSettle?.('error'); }
               else if (signal === 'agent') resolveSettle?.('agent');
             }
           } catch { /* transient — the next tick retries; the settle timeout still bounds the wait */ }
@@ -465,7 +479,7 @@ export function useTurnTransport(
           const autoTitle = titledFromEvent(ev, startSeq);
           if (autoTitle) { applyTitleOnce(autoTitle, titleSessionId); return; }
           const signal = exchangeSettleSignal(ev, startSeq);
-          if (signal === 'error') { asyncErr.value = exchangeErrorPayload(ev); resolveSettle?.('error'); }
+          if (signal === 'error') { if (takeError(ev)) resolveSettle?.('error'); }
           else if (signal === 'agent') resolveSettle?.('agent');
         },
         // The stream can fail outright — a 429 from the per-tenant SSE cap

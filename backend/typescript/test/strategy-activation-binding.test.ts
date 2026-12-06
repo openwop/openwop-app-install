@@ -45,6 +45,17 @@ import { createMember, createOrg, hasDistinctScopeHolder } from '../src/host/acc
 import { createStrategyActivationApproval, getApproval } from '../src/host/approvalService.js';
 import { nodes as strategyNodes } from '../../../packs/feature.strategy.nodes/index.mjs';
 import { bootPlanningApp, makeClient, enableToggle, uniqEmail, type Client } from './planningHarness.js';
+import type { Strategy } from '../src/features/strategy/types.js';
+import type { StrategyRevision } from '../src/features/strategy/revisions.js';
+import type { User } from '../src/features/users/usersService.js';
+import type { Organization } from '../src/host/accessControlService.js';
+import type { ApiKeyPublic } from '../src/features/developer-keys/apiKeyService.js';
+
+/** The strategy routes' create / PATCH / restore body: the row plus its response-only markers. */
+type StrategyRes = Strategy & {
+  activationPending?: boolean; autoRevertedToDraft?: boolean; autoRevertedFields?: string[]; activationReviewClosed?: boolean;
+};
+type ImportRes = { imported: number; strategy: Strategy; autoRevertedToDraft?: boolean; activationReviewClosed?: boolean };
 
 type ActivationCard = {
   approvalId: string; tenantId: string; kind: string; strategyId: string;
@@ -71,7 +82,7 @@ const S = '/host/openwop-app/strategy';
 const APPROVALS = '/host/openwop-app/approvals';
 
 async function signup(c: Client, tenantId: string): Promise<{ userId: string }> {
-  const r = await c.post('/host/openwop-app/test/login', { email: uniqEmail('bind'), tenantId });
+  const r = await c.post<{ user: User }>('/host/openwop-app/test/login', { email: uniqEmail('bind'), tenantId });
   expect(r.status, JSON.stringify(r.body)).toBe(201);
   return r.body.user;
 }
@@ -82,13 +93,13 @@ async function ownerWithOrg(): Promise<{ owner: Client; ownerId: string; orgId: 
   const tenantId = `org:bind-${Date.now()}-${n++}`;
   const owner = client();
   const u = await signup(owner, tenantId);
-  const org = await owner.post('/host/openwop-app/orgs', { name: 'Acme' });
+  const org = await owner.post<Organization>('/host/openwop-app/orgs', { name: 'Acme' });
   expect(org.status, JSON.stringify(org.body)).toBe(201);
   return { owner, ownerId: u.userId, orgId: org.body.orgId, tenantId };
 }
 
 async function pendingActivation(c: Client, strategyId: string): Promise<ActivationCard | undefined> {
-  const inbox = await c.get(`${APPROVALS}?status=pending`);
+  const inbox = await c.get<{ items: ActivationCard[] }>(`${APPROVALS}?status=pending`);
   expect(inbox.status).toBe(200);
   return (inbox.body.items as ActivationCard[]).find((a) => a.kind === 'strategy-activation' && a.strategyId === strategyId);
 }
@@ -101,8 +112,8 @@ async function withGate<T>(fn: () => Promise<T>): Promise<T> {
 /** Activate with the gate OFF, so the fixture starts from an approved, live strategy. */
 async function liveStrategy(owner: Client, orgId: string, objectiveTitle: string): Promise<{ id: string }> {
   await enableToggle('strategy-approval-gate', 'off');
-  const s = (await owner.post(S, { orgId, title: 'Live', objectives: [{ title: objectiveTitle, keyResults: [] }] })).body;
-  const r = await owner.patch(`${S}/${s.id}`, { status: 'active' });
+  const s = (await owner.post<StrategyRes>(S,{ orgId, title: 'Live', objectives: [{ title: objectiveTitle, keyResults: [] }] })).body;
+  const r = await owner.patch<StrategyRes>(`${S}/${s.id}`, { status: 'active' });
   expect(r.body.status).toBe('active');
   return s;
 }
@@ -111,11 +122,11 @@ describe('STR3WF-2 — CSV import is a protected-field write', () => {
   it('withdraws a pending activation review, so the approver cannot activate unseen objectives', async () => {
     const { owner, orgId } = await ownerWithOrg();
     await withGate(async () => {
-      const s = (await owner.post(S, { orgId, title: 'Draft plan', objectives: [{ title: 'Shown', keyResults: [] }] })).body;
-      await owner.patch(`${S}/${s.id}`, { status: 'active' });
+      const s = (await owner.post<StrategyRes>(S,{ orgId, title: 'Draft plan', objectives: [{ title: 'Shown', keyResults: [] }] })).body;
+      await owner.patch<StrategyRes>(`${S}/${s.id}`, { status: 'active' });
       expect(await pendingActivation(owner, s.id), 'positive control: the submission queued').toBeTruthy();
 
-      const imp = await owner.post(`${S}/${s.id}/import-objectives`, { csv: 'objective,keyResult,target,unit\nNever shown,,,' });
+      const imp = await owner.post<ImportRes>(`${S}/${s.id}/import-objectives`, { csv: 'objective,keyResult,target,unit\nNever shown,,,' });
       expect(imp.status, JSON.stringify(imp.body)).toBe(200);
       expect(imp.body.activationReviewClosed, 'the import did not say it withdrew the review').toBe(true);
       expect(await pendingActivation(owner, s.id), 'a review over replaced content is still pending').toBeUndefined();
@@ -126,7 +137,7 @@ describe('STR3WF-2 — CSV import is a protected-field write', () => {
     const { owner, orgId } = await ownerWithOrg();
     const s = await liveStrategy(owner, orgId, 'Approved');
     await withGate(async () => {
-      const imp = await owner.post(`${S}/${s.id}/import-objectives`, { csv: 'objective,keyResult,target,unit\nUnapproved,,,' });
+      const imp = await owner.post<ImportRes>(`${S}/${s.id}/import-objectives`, { csv: 'objective,keyResult,target,unit\nUnapproved,,,' });
       expect(imp.status, JSON.stringify(imp.body)).toBe(200);
       expect(imp.body.strategy.status, 'imported objectives went live without re-approval').toBe('draft');
       expect(imp.body.autoRevertedToDraft).toBe(true);
@@ -136,7 +147,7 @@ describe('STR3WF-2 — CSV import is a protected-field write', () => {
   it('MATCHED CONTROL — gate OFF, the import leaves an active strategy active', async () => {
     const { owner, orgId } = await ownerWithOrg();
     const s = await liveStrategy(owner, orgId, 'Approved');
-    const imp = await owner.post(`${S}/${s.id}/import-objectives`, { csv: 'objective,keyResult,target,unit\nMore,,,' });
+    const imp = await owner.post<ImportRes>(`${S}/${s.id}/import-objectives`, { csv: 'objective,keyResult,target,unit\nMore,,,' });
     expect(imp.status, JSON.stringify(imp.body)).toBe(200);
     expect(imp.body.strategy.status).toBe('active');
   });
@@ -146,14 +157,14 @@ describe('STR3WF-3 — restore on an approved strategy re-opens review', () => {
   it('restoring a draft-era revision onto an ACTIVE strategy reverts it to draft', async () => {
     const { owner, orgId } = await ownerWithOrg();
     await enableToggle('strategy-approval-gate', 'off');
-    const s = (await owner.post(S, { orgId, title: 'Plan', objectives: [{ title: 'Never approved', keyResults: [] }] })).body;
-    await owner.patch(`${S}/${s.id}`, { objectives: [{ title: 'Approved', keyResults: [] }] });
-    await owner.patch(`${S}/${s.id}`, { status: 'active' });
-    const revs = (await owner.get(`${S}/${s.id}/versions`)).body.versions as Array<{ n: number }>;
+    const s = (await owner.post<StrategyRes>(S,{ orgId, title: 'Plan', objectives: [{ title: 'Never approved', keyResults: [] }] })).body;
+    await owner.patch<StrategyRes>(`${S}/${s.id}`, { objectives: [{ title: 'Approved', keyResults: [] }] });
+    await owner.patch<StrategyRes>(`${S}/${s.id}`, { status: 'active' });
+    const revs = (await owner.get<{ versions: Array<{ n: number }> }>(`${S}/${s.id}/versions`)).body.versions as Array<{ n: number }>;
     const first = revs.sort((x, y) => x.n - y.n)[0]!;
-    expect((await owner.get(`${S}/${s.id}/versions/${first.n}`)).body.snapshot.objectives[0].title).toBe('Never approved');
+    expect((await owner.get<StrategyRevision>(`${S}/${s.id}/versions/${first.n}`)).body.snapshot.objectives[0].title).toBe('Never approved');
     await withGate(async () => {
-      const r = await owner.post(`${S}/${s.id}/versions/${first.n}/restore`);
+      const r = await owner.post<StrategyRes>(`${S}/${s.id}/versions/${first.n}/restore`);
       expect(r.status, JSON.stringify(r.body)).toBe(200);
       expect(r.body.objectives[0].title).toBe('Never approved');
       expect(r.body.status, 'a never-approved revision went live through restore').toBe('draft');
@@ -168,29 +179,29 @@ describe('STR3WF-4 — the submitter cannot clear their own gate when another ap
     const admin = client(); const adminUser = await signup(admin, tenantId);
     expect((await addMember(owner, orgId, adminUser.userId, ['admin'])).status).toBeLessThan(300);
     await withGate(async () => {
-      const s = (await owner.post(S, { orgId, title: 'Mine' })).body;
-      await owner.patch(`${S}/${s.id}`, { status: 'active' });
+      const s = (await owner.post<StrategyRes>(S,{ orgId, title: 'Mine' })).body;
+      await owner.patch<StrategyRes>(`${S}/${s.id}`, { status: 'active' });
       const appr = (await pendingActivation(owner, s.id))!;
       expect(appr).toBeTruthy();
       const self = await owner.post(`${APPROVALS}/${appr.approvalId}/claim`);
       expect(self.status, `self-approval cleared the gate: ${JSON.stringify(self.body)}`).toBe(403);
       expect(JSON.stringify(self.body), 'refused for the wrong reason').toContain('separation-of-duties');
-      expect((await owner.get(`${S}/${s.id}`)).body.status).toBe('draft');
+      expect((await owner.get<StrategyRes>(`${S}/${s.id}`)).body.status).toBe('draft');
       // Positive control: a DIFFERENT approver clears it.
       const other = await admin.post(`${APPROVALS}/${appr.approvalId}/claim`);
       expect(other.status, JSON.stringify(other.body)).toBe(200);
-      expect((await owner.get(`${S}/${s.id}`)).body.status).toBe('active');
+      expect((await owner.get<StrategyRes>(`${S}/${s.id}`)).body.status).toBe('active');
     });
   });
 
   it('a SOLE approver is not locked out of their own submission', async () => {
     const { owner, orgId } = await ownerWithOrg();
     await withGate(async () => {
-      const s = (await owner.post(S, { orgId, title: 'Solo' })).body;
-      await owner.patch(`${S}/${s.id}`, { status: 'active' });
+      const s = (await owner.post<StrategyRes>(S,{ orgId, title: 'Solo' })).body;
+      await owner.patch<StrategyRes>(`${S}/${s.id}`, { status: 'active' });
       const appr = (await pendingActivation(owner, s.id))!;
       expect((await owner.post(`${APPROVALS}/${appr.approvalId}/claim`)).status).toBe(200);
-      expect((await owner.get(`${S}/${s.id}`)).body.status).toBe('active');
+      expect((await owner.get<StrategyRes>(`${S}/${s.id}`)).body.status).toBe('active');
     });
   });
 });
@@ -198,13 +209,13 @@ describe('STR3WF-4 — the submitter cannot clear their own gate when another ap
 describe('STR3WF-1 — a human-started run is held to its starter\'s access', () => {
   async function twoOrgs() {
     const { owner, orgId: orgA, tenantId } = await ownerWithOrg();
-    const orgB = (await owner.post('/host/openwop-app/orgs', { name: 'Bravo' })).body.orgId;
+    const orgB = (await owner.post<Organization>('/host/openwop-app/orgs', { name: 'Bravo' })).body.orgId;
     const member = client(); const memberUser = await signup(member, tenantId);
     await addMember(owner, orgA, memberUser.userId, ['editor']);
     await enableToggle('strategy-approval-gate', 'off');
     const kr = { title: 'KR', target: '10' };
-    const a = (await owner.post(S, { orgId: orgA, title: 'A plan', scope: 'org', objectives: [{ title: 'A obj', keyResults: [kr] }] })).body;
-    const b = (await owner.post(S, { orgId: orgB, title: 'B secret plan', scope: 'org', objectives: [{ title: 'B secret obj', keyResults: [kr] }] })).body;
+    const a = (await owner.post<StrategyRes>(S,{ orgId: orgA, title: 'A plan', scope: 'org', objectives: [{ title: 'A obj', keyResults: [kr] }] })).body;
+    const b = (await owner.post<StrategyRes>(S,{ orgId: orgB, title: 'B secret plan', scope: 'org', objectives: [{ title: 'B secret obj', keyResults: [kr] }] })).body;
     return { tenantId, memberId: memberUser.userId, a, b };
   }
 
@@ -245,7 +256,7 @@ describe('STR3WF-8 — creating straight into active is an activation', () => {
   it('gate ON: POST {status:active} creates a draft and submits it for approval', async () => {
     const { owner, orgId } = await ownerWithOrg();
     await withGate(async () => {
-      const r = await owner.post(S, { orgId, title: 'Born live', status: 'active', objectives: [{ title: 'O', keyResults: [] }] });
+      const r = await owner.post<StrategyRes>(S,{ orgId, title: 'Born live', status: 'active', objectives: [{ title: 'O', keyResults: [] }] });
       expect(r.status, JSON.stringify(r.body)).toBe(201);
       expect(r.body.status, 'a strategy was created live with no approval').toBe('draft');
       expect(r.body.activationPending).toBe(true);
@@ -256,7 +267,7 @@ describe('STR3WF-8 — creating straight into active is an activation', () => {
   it('MATCHED CONTROL — gate OFF: POST {status:active} is live', async () => {
     const { owner, orgId } = await ownerWithOrg();
     await enableToggle('strategy-approval-gate', 'off');
-    const r = await owner.post(S, { orgId, title: 'Live', status: 'active' });
+    const r = await owner.post<StrategyRes>(S,{ orgId, title: 'Live', status: 'active' });
     expect(r.body.status).toBe('active');
   });
 });
@@ -265,8 +276,8 @@ describe('ADR 0845 D2 — the approval binds to the content shown, at the decide
   it('a writer that never withdraws the review still cannot get unseen content activated', async () => {
     const { owner, orgId } = await ownerWithOrg();
     await withGate(async () => {
-      const s = (await owner.post(S, { orgId, title: 'Bound', objectives: [{ title: 'Shown', keyResults: [] }] })).body;
-      await owner.patch(`${S}/${s.id}`, { status: 'active' });
+      const s = (await owner.post<StrategyRes>(S,{ orgId, title: 'Bound', objectives: [{ title: 'Shown', keyResults: [] }] })).body;
+      await owner.patch<StrategyRes>(`${S}/${s.id}`, { status: 'active' });
       const appr = (await pendingActivation(owner, s.id))!;
       expect(appr.strategySnapshot!.objectives[0]!.title, 'the card carries what is approved').toBe('Shown');
       expect(appr.strategyContentDigest).toMatch(/^[0-9a-f]{64}$/);
@@ -277,7 +288,7 @@ describe('ADR 0845 D2 — the approval binds to the content shown, at the decide
       // The pre-CAS binding check's own code: the CAS precondition also answers 409 but
       // re-opens the card, and the legacy arm answers `unbound_legacy`.
       expect(JSON.stringify(claim.body)).toContain('content_changed');
-      expect((await owner.get(`${S}/${s.id}`)).body.status, 'unseen objectives went live').toBe('draft');
+      expect((await owner.get<StrategyRes>(`${S}/${s.id}`)).body.status, 'unseen objectives went live').toBe('draft');
       expect(await pendingActivation(owner, s.id), 'the stale card stays open').toBeUndefined();
     });
   });
@@ -285,25 +296,25 @@ describe('ADR 0845 D2 — the approval binds to the content shown, at the decide
   it('MATCHED CONTROL — an unprotected change (summary) does not unbind the approval', async () => {
     const { owner, orgId } = await ownerWithOrg();
     await withGate(async () => {
-      const s = (await owner.post(S, { orgId, title: 'Bound', objectives: [{ title: 'Shown', keyResults: [] }] })).body;
-      await owner.patch(`${S}/${s.id}`, { status: 'active' });
+      const s = (await owner.post<StrategyRes>(S,{ orgId, title: 'Bound', objectives: [{ title: 'Shown', keyResults: [] }] })).body;
+      await owner.patch<StrategyRes>(`${S}/${s.id}`, { status: 'active' });
       const appr = (await pendingActivation(owner, s.id))!;
       await updateStrategy(appr.tenantId, s.id, { summary: 'a note' }, 'test');
       expect((await owner.post(`${APPROVALS}/${appr.approvalId}/claim`)).status).toBe(200);
-      expect((await owner.get(`${S}/${s.id}`)).body.status).toBe('active');
+      expect((await owner.get<StrategyRes>(`${S}/${s.id}`)).body.status).toBe('active');
     });
   });
 
   it('re-submitting over a stale card replaces it; an identical re-submit keeps it', async () => {
     const { owner, orgId } = await ownerWithOrg();
     await withGate(async () => {
-      const s = (await owner.post(S, { orgId, title: 'Resubmit', objectives: [{ title: 'v1', keyResults: [] }] })).body;
-      await owner.patch(`${S}/${s.id}`, { status: 'active' });
+      const s = (await owner.post<StrategyRes>(S,{ orgId, title: 'Resubmit', objectives: [{ title: 'v1', keyResults: [] }] })).body;
+      await owner.patch<StrategyRes>(`${S}/${s.id}`, { status: 'active' });
       const first = (await pendingActivation(owner, s.id))!;
-      await owner.patch(`${S}/${s.id}`, { status: 'active' });
+      await owner.patch<StrategyRes>(`${S}/${s.id}`, { status: 'active' });
       expect((await pendingActivation(owner, s.id))?.approvalId, 'identical re-submit minted a new card').toBe(first.approvalId);
       await updateStrategy(first.tenantId, s.id, { objectives: [{ title: 'v2', keyResults: [] }] }, 'test');
-      await owner.patch(`${S}/${s.id}`, { status: 'active' });
+      await owner.patch<StrategyRes>(`${S}/${s.id}`, { status: 'active' });
       const second = (await pendingActivation(owner, s.id))!;
       expect(second.approvalId).not.toBe(first.approvalId);
       expect(second.strategySnapshot!.objectives[0]!.title).toBe('v2');
@@ -317,7 +328,7 @@ describe('ADR 0845 D4 — a strategy write is a compare-and-swap against what th
   it('a write based on a stale read loses with 409 instead of erasing the newer write', async () => {
     const { owner, orgId } = await ownerWithOrg();
     await enableToggle('strategy-approval-gate', 'off');
-    const created = (await owner.post(S, { orgId, title: 'CAS' })).body;
+    const created = (await owner.post<StrategyRes>(S,{ orgId, title: 'CAS' })).body;
     const stale = (await getStrategy(created.tenantId, created.id))!;
     await updateStrategy(created.tenantId, created.id, { title: 'Newer' }, 'a', { base: stale });
     await expect(updateStrategy(created.tenantId, created.id, { summary: 'from a stale read' }, 'b', { base: stale }))
@@ -331,11 +342,11 @@ describe('ADR 0845 D5 — separation of duties survives a delegated key and a sh
     const { owner, orgId, tenantId } = await ownerWithOrg();
     const admin = client(); const adminUser = await signup(admin, tenantId);
     await addMember(owner, orgId, adminUser.userId, ['admin']);
-    const key = await owner.post('/host/openwop-app/developer-keys', { name: 'mine', scopes: ['*'] });
+    const key = await owner.post<{ token: string; key: ApiKeyPublic }>('/host/openwop-app/developer-keys', { name: 'mine', scopes: ['*'] });
     expect(key.status, JSON.stringify(key.body)).toBe(201);
     await withGate(async () => {
-      const s = (await owner.post(S, { orgId, title: 'Via key' })).body;
-      await owner.patch(`${S}/${s.id}`, { status: 'active' });
+      const s = (await owner.post<StrategyRes>(S,{ orgId, title: 'Via key' })).body;
+      await owner.patch<StrategyRes>(`${S}/${s.id}`, { status: 'active' });
       const appr = (await pendingActivation(owner, s.id))!;
       // The key must resolve to its ISSUER (the recorded submitter). Without this the 403
       // below can come from the fail-closed `null` arm with no mapping at all.
@@ -348,7 +359,7 @@ describe('ADR 0845 D5 — separation of duties survives a delegated key and a sh
       const body = await viaKey.json().catch(() => ({}));
       expect(viaKey.status, JSON.stringify(body)).toBe(403);
       expect(JSON.stringify(body), 'refused for the wrong reason').toContain('separation-of-duties');
-      expect((await owner.get(`${S}/${s.id}`)).body.status).toBe('draft');
+      expect((await owner.get<StrategyRes>(`${S}/${s.id}`)).body.status).toBe('draft');
     });
   });
 
@@ -357,7 +368,7 @@ describe('ADR 0845 D5 — separation of duties survives a delegated key and a sh
   // via-key leg above order-dependent (it 403'd `forbidden_scope` under shuffle).
   it('canonicalDecider maps a key to its issuer, and fails closed on a foreign or unknown key', async () => {
     const { owner, tenantId } = await ownerWithOrg();
-    const key = await owner.post('/host/openwop-app/developer-keys', { name: 'canon', scopes: ['*'] });
+    const key = await owner.post<{ token: string; key: ApiKeyPublic }>('/host/openwop-app/developer-keys', { name: 'canon', scopes: ['*'] });
     expect(key.status, JSON.stringify(key.body)).toBe(201);
     const keyId = key.body.key.keyId as string;
     const issuer = key.body.key.createdBy as string;
@@ -382,14 +393,14 @@ describe('ADR 0845 D5 — separation of duties survives a delegated key and a sh
 describe('ADR 0845 D1 — run lane: proposal bar, sync bar, typed node failure, verb ratchet', () => {
   it('an agent check-in needs READ (it is a proposal); a sync check-in needs WRITE', async () => {
     const { owner, orgId: orgA, tenantId } = await ownerWithOrg();
-    const orgB = (await owner.post('/host/openwop-app/orgs', { name: 'Bravo' })).body.orgId;
+    const orgB = (await owner.post<Organization>('/host/openwop-app/orgs', { name: 'Bravo' })).body.orgId;
     const m = client(); const mu = await signup(m, tenantId);
     await addMember(owner, orgA, mu.userId, ['editor']);
     await addMember(owner, orgB, mu.userId, ['viewer']);
     await enableToggle('strategy-approval-gate', 'off');
     // A SOURCED KR: without a `measure.source` the sync write is refused by `appendCheckIn`'s
     // own source guard too, so `canWrite` would not be the only thing refusing it.
-    const b = (await owner.post(S, { orgId: orgB, title: 'B', scope: 'org', objectives: [{ title: 'o', keyResults: [{ title: 'kr', measure: { kind: 'numeric', source: { kind: 'crm-deal-total', orgId: orgB } } }] }] })).body;
+    const b = (await owner.post<StrategyRes>(S,{ orgId: orgB, title: 'B', scope: 'org', objectives: [{ title: 'o', keyResults: [{ title: 'kr', measure: { kind: 'numeric', source: { kind: 'crm-deal-total', orgId: orgB } } }] }] })).body;
     const krId = b.objectives[0].keyResults[0].id;
     const surface = buildStrategySurface({ tenantId, actingUserId: mu.userId });
     const proposed = (await surface.checkIn({ strategyId: b.id, krId, value: 1 })) as CheckInOut;
@@ -455,7 +466,10 @@ describe('ADR 0845 D3 — strategy:record writer ratchet', () => {
   });
 
   it('the collection has ONE binding (a second `strategy:record` handle would bypass every writer above)', () => {
-    const hits = walk(SRC).filter((f) => readFileSync(f, 'utf8').includes("'strategy:record'"));
+    // A HANDLE is a collection constructed on the namespace. A catalog declaration
+    // naming it as a reference target (ADR 1169 `references[].target`) is not one.
+    const handle = /new\s+DurableCollection\b[^;]*?\(\s*'strategy:record'/; // any generic, nested or not
+    const hits = walk(SRC).filter((f) => handle.test(readFileSync(f, 'utf8')));
     expect(hits.map((f) => f.slice(SRC.length + 1))).toEqual(['features/strategy/strategyService.ts']);
   });
 });
@@ -463,10 +477,10 @@ describe('ADR 0845 D3 — strategy:record writer ratchet', () => {
 describe('ADR 0845 STR3CD-3 — relocating an approved strategy re-opens review', () => {
   it('moving an ACTIVE strategy into another org returns it to draft (gate ON)', async () => {
     const { owner, orgId } = await ownerWithOrg();
-    const orgB = (await owner.post('/host/openwop-app/orgs', { name: 'Dest' })).body.orgId;
+    const orgB = (await owner.post<Organization>('/host/openwop-app/orgs', { name: 'Dest' })).body.orgId;
     const s = await liveStrategy(owner, orgId, 'Approved in A');
     await withGate(async () => {
-      const r = await owner.patch(`${S}/${s.id}`, { orgId: orgB });
+      const r = await owner.patch<StrategyRes>(`${S}/${s.id}`, { orgId: orgB });
       expect(r.status, JSON.stringify(r.body)).toBe(200);
       expect(r.body.orgId).toBe(orgB);
       expect(r.body.status, 'a live strategy changed org with no approval from the destination').toBe('draft');
@@ -478,7 +492,7 @@ describe('ADR 0845 STR3CD-3 — relocating an approved strategy re-opens review'
 describe('ADR 0845 D8 / STR3CD-6 — a metric source must be an org the writer can read', () => {
   it('an org-A editor cannot point a KR at org B\'s data; the owner (who can read B) can', async () => {
     const { owner, orgId: orgA, tenantId } = await ownerWithOrg();
-    const orgB = (await owner.post('/host/openwop-app/orgs', { name: 'Bravo' })).body.orgId;
+    const orgB = (await owner.post<Organization>('/host/openwop-app/orgs', { name: 'Bravo' })).body.orgId;
     const m = client(); const mu = await signup(m, tenantId);
     await addMember(owner, orgA, mu.userId, ['editor']);
     await enableToggle('strategy-approval-gate', 'off');
@@ -488,7 +502,7 @@ describe('ADR 0845 D8 / STR3CD-6 — a metric source must be an org the writer c
     expect(JSON.stringify(denied.body), 'refused for the wrong reason').toContain('metric source must be an organization you can read');
     const own = await m.post(S, { orgId: orgA, title: 'Own', objectives: [{ title: 'o', keyResults: [kr(orgA)] }] });
     expect(own.status, JSON.stringify(own.body)).toBe(201);
-    const byOwner = await owner.post(S, { orgId: orgA, title: 'Cross', objectives: [{ title: 'o', keyResults: [kr(orgB)] }] });
+    const byOwner = await owner.post<StrategyRes>(S,{ orgId: orgA, title: 'Cross', objectives: [{ title: 'o', keyResults: [kr(orgB)] }] });
     expect(byOwner.status, JSON.stringify(byOwner.body)).toBe(201);
     // Editing a KR whose source someone else configured does not lock the editor out.
     const keep = await m.patch(`${S}/${byOwner.body.id}`, { objectives: (byOwner.body.objectives as Array<{ title: string }>).map((o) => ({ ...o, title: 'renamed' })) });
@@ -500,13 +514,13 @@ describe('ADR 0845 D2 — legacy rows and resolved rows', () => {
   it('#4507 — a legacy row (no digest) is refused and closed, never activated', async () => {
     const { owner, orgId, tenantId } = await ownerWithOrg();
     await withGate(async () => {
-      const s = (await owner.post(S, { orgId, title: 'Legacy' })).body;
+      const s = (await owner.post<StrategyRes>(S,{ orgId, title: 'Legacy' })).body;
       const appr = await createStrategyActivationApproval({ tenantId, orgId, strategyId: s.id, strategyTitle: s.title, strategyFromStatus: 'draft', proposal: 'legacy' });
       expect(appr.strategyContentDigest, 'the fixture is a legacy row').toBeUndefined();
       const claim = await owner.post(`${APPROVALS}/${appr.approvalId}/claim`);
       expect(claim.status, JSON.stringify(claim.body)).toBe(409);
       expect(JSON.stringify(claim.body)).toContain('unbound_legacy');
-      expect((await owner.get(`${S}/${s.id}`)).body.status).toBe('draft');
+      expect((await owner.get<StrategyRes>(`${S}/${s.id}`)).body.status).toBe('draft');
       expect((await getApproval(appr.approvalId))?.status).toBe('rejected');
     });
   });
@@ -514,8 +528,8 @@ describe('ADR 0845 D2 — legacy rows and resolved rows', () => {
   it('resolving drops the content snapshot but keeps the digest it was bound to', async () => {
     const { owner, orgId } = await ownerWithOrg();
     await withGate(async () => {
-      const s = (await owner.post(S, { orgId, title: 'Strip', objectives: [{ title: 'o', keyResults: [] }] })).body;
-      await owner.patch(`${S}/${s.id}`, { status: 'active' });
+      const s = (await owner.post<StrategyRes>(S,{ orgId, title: 'Strip', objectives: [{ title: 'o', keyResults: [] }] })).body;
+      await owner.patch<StrategyRes>(`${S}/${s.id}`, { status: 'active' });
       const appr = (await pendingActivation(owner, s.id))!;
       expect(appr.strategySnapshot).toBeTruthy();
       expect((await owner.post(`${APPROVALS}/${appr.approvalId}/claim`)).status).toBe(200);
@@ -529,11 +543,11 @@ describe('ADR 0845 D2 — legacy rows and resolved rows', () => {
 describe('ADR 0845 D1 — behavioural sweep: no verb returns or writes another org\'s strategy for an org-A run', () => {
   it('every classified verb, called at the org-B strategy, yields nothing of it', async () => {
     const { owner, orgId: orgA, tenantId } = await ownerWithOrg();
-    const orgB = (await owner.post('/host/openwop-app/orgs', { name: 'Bravo' })).body.orgId;
+    const orgB = (await owner.post<Organization>('/host/openwop-app/orgs', { name: 'Bravo' })).body.orgId;
     const m = client(); const mu = await signup(m, tenantId);
     await addMember(owner, orgA, mu.userId, ['editor']);
     await enableToggle('strategy-approval-gate', 'off');
-    const b = (await owner.post(S, { orgId: orgB, title: 'B secret plan', scope: 'org', status: 'active', objectives: [{ title: 'B secret obj', keyResults: [{ title: 'kr', measure: { kind: 'numeric' } }] }] })).body;
+    const b = (await owner.post<StrategyRes>(S,{ orgId: orgB, title: 'B secret plan', scope: 'org', status: 'active', objectives: [{ title: 'B secret obj', keyResults: [{ title: 'kr', measure: { kind: 'numeric' } }] }] })).body;
     const surface = buildStrategySurface({ tenantId, actingUserId: mu.userId }) as Record<string, (a: Record<string, unknown>) => Promise<unknown>>;
     const args = { id: b.id, strategyId: b.id, krId: b.objectives[0].keyResults[0].id, value: 1, staleDays: 0.0001 };
     for (const verb of Object.keys(SURFACE_VERB_ACCESS)) {

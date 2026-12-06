@@ -12,7 +12,8 @@
  * whose Exif is unreadable reads the stored 5×3; truncation, garbage, a self-referential
  * JPEG segment length (0 and 2), declared lengths past the buffer and an oversized claim
  * return undefined; and a seeded fuzz (truncations, byte flips, garbage) never throws,
- * only returns undefined or two in-range integers, and finishes in bounded time.
+ * only returns undefined or two in-range integers, and does work linear in its input
+ * (a deterministic read count, not a clock: see `counted`).
  *
  * Sabotage, each restored, each red: the JPEG walk not stepping past a segment (the
  * segment cap ends it; the fixture and Exif cases go red); dropping the
@@ -23,6 +24,14 @@
  */
 import { describe, expect, it } from 'vitest';
 import { MAX_IMAGE_DIMENSION, imageDimensions } from '../src/host/imageDimensions.js';
+// Static, not `await import()` inside the test: these pull in the storage and media
+// module graphs, and loading them inside the test body charged that cold load to the
+// 15 s testTimeout (MEASURED 2026-12-03: "Test timed out in 15000ms" at background
+// QoS while the assertions themselves take milliseconds). Collection is not timed.
+import { openStorage } from '../src/storage/index.js';
+import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
+import * as mediaStorage from '../src/features/media/mediaStorage.js';
+import { createAsset } from '../src/features/media/mediaService.js';
 
 const FIXTURES = {
   png: 'iVBORw0KGgoAAAANSUhEUgAAAAUAAAADCAIAAADUVFKvAAAAO0lEQVR4nAEwAM//AAAoUHigyPAYQGiQuOAIMABagqrS+iJKcprC6hI6YooAtNwELFR8pMz0HERslLzk9S8WC4qdoZMAAAAASUVORK5CYII=',
@@ -33,6 +42,75 @@ const FIXTURES = {
   webpExtended: 'UklGRoAAAABXRUJQVlA4WAoAAAAQAAAABAAAAgAAQUxQSBAAAAAAeBi4WPjSchKyUizMbAysVlA4IEoAAADQAQCdASoFAAMAAsBMJbACdAD0h/vOAADLSDqx8rTLq/X+m9QvGRZB4rit562RjKkpSv0FX7v3v6StcyVTBPESvwePv/+L8pAAAA==',
 } as const;
 const buf = (k: keyof typeof FIXTURES): Buffer => Buffer.from(FIXTURES[k], 'base64');
+
+/**
+ * The parser's WORK on one input, counted rather than timed, in BYTES TOUCHED: an index
+ * read or `length` is 1; a fixed-width `read*` is its width; a method that takes a range
+ * (`toString(enc, start, end)`, `subarray`/`slice` views) costs the bytes it covers, with
+ * the default end being the buffer's length; any method that may scan the whole buffer
+ * (`indexOf`, `includes`, `compare`, `equals`, `toJSON`, an unknown one) and the `buffer`
+ * escape hatch cost the whole length. A `subarray`/`slice` view is itself counted and
+ * shares the same counter, so work cannot hide in a copy. Deterministic, so the
+ * "bounded work" pins below mean the same thing on an idle laptop and inside a loaded
+ * merge train.
+ *
+ * WHY NOT `performance.now()`: this file used to assert wall-clock bounds (one parse
+ * < 200 ms, any fuzz case < 50 ms, the whole fuzz < 750 ms). Those measure the
+ * machine, not the parser: MEASURED in Tracegate red packets 2026-11-30..12-02 the
+ * fuzz read 767-1007 ms (and one case 71-126 ms) at load1 8-14, then passed alone.
+ * A count also catches what a clock cannot: a walk that spins to its segment cap on
+ * a 12-byte input costs microseconds but tens of thousands of reads.
+ *
+ * WHY BYTES, NOT CALLS (review of #6613): counting each method call as 1 let a
+ * `b.toString('hex')` per JPEG segment through — 5 ms to 377 ms on `empties`, yet only
+ * 40,966 "reads". Each such call now costs the whole buffer.
+ *
+ * Past `limit` the proxy throws to end a runaway walk (so a regression is a red, not a
+ * hung worker). The parser swallows exceptions by contract, so the caller checks
+ * `exceeded`, never only the return value.
+ */
+const WIDTH: Record<string, number> = { Int8: 1, UInt8: 1, Uint8: 1, Int16: 2, UInt16: 2, Uint16: 2, Int32: 4, UInt32: 4, Uint32: 4, Float: 4, Double: 8, BigInt64: 8, BigUInt64: 8, BigUint64: 8 };
+function counted(b: Buffer, limit: number): { buf: Buffer; reads: () => number; exceeded: () => boolean } {
+  let n = 0;
+  let over = false;
+  const charge = (cost: number): void => {
+    n += Math.max(1, cost);
+    if (n > limit) { over = true; throw new Error(`read budget of ${limit} exceeded`); }
+  };
+  const span = (len: number, start: unknown, end: unknown): number => {
+    const norm = (v: unknown, dflt: number): number => {
+      if (v === undefined) return dflt;
+      const x = Math.trunc(Number(v)) || 0;
+      return Math.min(len, Math.max(0, x < 0 ? len + x : x));
+    };
+    return Math.max(0, norm(end, len) - norm(start, 0));
+  };
+  const wrap = (target: Buffer): Buffer => new Proxy(target, {
+    get(t, key) {
+      const len = t.length;
+      if (key === 'buffer') { charge(len); return Reflect.get(t, key, t); }
+      const v: unknown = Reflect.get(t, key, t);
+      if (typeof v !== 'function') { charge(1); return v; }
+      const name = String(key);
+      const fn = v as (...a: unknown[]) => unknown;
+      return (...args: unknown[]): unknown => {
+        const read = /^read(.+?)(?:LE|BE)?$/.exec(name);
+        if (name === 'readUIntLE' || name === 'readUIntBE' || name === 'readIntLE' || name === 'readIntBE') charge(Number(args[1]) || len);
+        else if (read && WIDTH[read[1]!]) charge(WIDTH[read[1]!]!);
+        else if (name === 'toString') charge(span(len, args[1], args[2]));
+        else if (name === 'subarray' || name === 'slice') { charge(1); return wrap(fn.apply(t, args) as Buffer); }
+        else charge(len); // indexOf, includes, compare, equals, toJSON, copy, anything else
+        return fn.apply(t, args);
+      };
+    },
+  });
+  return { buf: wrap(b), reads: () => n, exceeded: () => over };
+}
+/** Linear in the input: the parser may scan each byte a bounded number of times (a run
+ *  of 0xFF fill bytes is read byte by byte, `length` beside each), plus a constant for
+ *  the fixed-offset header fields. The 0xFF-fill case below sits near 2 reads per byte,
+ *  so a walk that rescans even once more per byte crosses it. */
+const readBudget = (b: Buffer): number => 3 * b.length + 256;
 
 /** The JPEG fixture with its APP1 replaced by a minimal big-endian Exif whose IFD0 holds
  *  one entry: Orientation (0x0112), SHORT, count 1, `value`. */
@@ -104,11 +182,19 @@ describe('#5928 ask 4 — hostile and truncated headers return undefined', () =>
     // Length 2 is an EMPTY segment: legal, and each one advances 4 bytes. 20,000 of them
     // end at the segment cap or the buffer, never in a loop.
     const empties = Buffer.concat([Buffer.from([0xff, 0xd8]), Buffer.alloc(80_000, Buffer.from([0xff, 0xe0, 0x00, 0x02]))]);
-    const t = performance.now();
-    expect(imageDimensions(empties)).toBeUndefined();
-    expect(performance.now() - t).toBeLessThan(200);
+    // The walk stops at its 4,096-segment cap, far short of the buffer, so the linear
+    // budget (~960k) would be loose here. MEASURED 40,966 bytes touched (≈10 per
+    // segment); the pin allows ~17% over that and nothing like a whole-buffer read per
+    // segment (review of #6613: one `toString('hex')` per segment is 4,096 × 320 KB).
+    const EMPTIES_BUDGET = 48_000;
+    const e = counted(empties, EMPTIES_BUDGET);
+    expect(imageDimensions(e.buf)).toBeUndefined();
+    expect(e.exceeded(), `reads ${e.reads()} > budget ${EMPTIES_BUDGET}`).toBe(false);
     // Endless 0xFF fill bytes are bounded by the buffer.
-    expect(imageDimensions(Buffer.concat([Buffer.from([0xff, 0xd8]), Buffer.alloc(100_000, 0xff)]))).toBeUndefined();
+    const fill = Buffer.concat([Buffer.from([0xff, 0xd8]), Buffer.alloc(100_000, 0xff)]);
+    const f = counted(fill, readBudget(fill));
+    expect(imageDimensions(f.buf)).toBeUndefined();
+    expect(f.exceeded(), `reads ${f.reads()} > budget ${readBudget(fill)}`).toBe(false);
   });
 
   it('a declared length past the buffer, or a frame header shorter than its fields', () => {
@@ -154,7 +240,7 @@ describe('#5928 ask 4 — seeded fuzz', () => {
     && [(r as { width: unknown }).width, (r as { height: unknown }).height].every((v) => Number.isInteger(v) && (v as number) >= 1 && (v as number) <= MAX_IMAGE_DIMENSION)
   );
 
-  it('truncations, byte flips and garbage: never throws, only undefined or two in-range integers, bounded time', () => {
+  it('truncations, byte flips and garbage: never throws, only undefined or two in-range integers, bounded work', () => {
     const rnd = prng(0x5928);
     const int = (n: number): number => Math.floor(rnd() * n);
     const seeds = [...(Object.keys(FIXTURES) as (keyof typeof FIXTURES)[]).map(buf), jpegWithOrientation(6), jpegWithOrientation(8, { le: true })];
@@ -176,31 +262,33 @@ describe('#5928 ask 4 — seeded fuzz', () => {
       cases.push(rnd() < 0.5 ? Buffer.concat([sigs[int(sigs.length)]!, g]) : g);
     }
     expect(cases.length).toBeGreaterThan(8000);
-    let slowest = 0;
     let found = 0;
-    const t0 = performance.now();
+    let totalReads = 0;
+    let totalBytes = 0;
     for (const c of cases) {
-      const t = performance.now();
+      // One parse per case, through the counter (it forwards every read unchanged).
+      const w = counted(c, readBudget(c));
       let r: unknown;
-      expect(() => { r = imageDimensions(c); }).not.toThrow();
-      slowest = Math.max(slowest, performance.now() - t);
+      try { r = imageDimensions(w.buf); } catch (e) {
+        throw new Error(`imageDimensions threw (${String(e)}) for ${c.toString('base64').slice(0, 120)}`);
+      }
+      // Bounded work: a budget linear in the input's size.
+      if (w.exceeded()) throw new Error(`read budget ${readBudget(c)} exceeded for ${c.toString('base64').slice(0, 120)}`);
       if (!valid(r)) throw new Error(`invalid result ${JSON.stringify(r)} for ${c.toString('base64').slice(0, 120)}`);
       if (r) found += 1;
+      totalReads += w.reads();
+      totalBytes += c.length;
     }
     expect(found).toBeGreaterThan(0); // the fuzz still reaches the success path
-    expect(slowest).toBeLessThan(50);
-    expect(performance.now() - t0).toBeLessThan(750);
+    // The whole fuzz stays linear too, with a tighter constant than any one case.
+    expect(totalReads).toBeLessThanOrEqual(totalBytes + 256 * cases.length);
   });
 });
 
 describe('#5928 ask 4 — createAsset records them on every lane', () => {
   it('reads the stored head when the caller passes no bytes (the seed, render, video and intake lanes), and never across tenants', async () => {
-    const { openStorage } = await import('../src/storage/index.js');
-    const { initHostExtPersistence } = await import('../src/host/hostExtPersistence.js');
     initHostExtPersistence(await openStorage('memory://'));
-    const mediaStorage = await import('../src/features/media/mediaStorage.js');
-    const { createAsset } = await import('../src/features/media/mediaService.js');
-    const stored = await mediaStorage.put('t-dim', { contentBase64: FIXTURES.webpExtended, contentType: 'image/webp' });
+    const stored = await mediaStorage.put('t-dim', { owner: { orgId: 't-dim' }, contentBase64: FIXTURES.webpExtended, contentType: 'image/webp' });
     const base = { tenantId: 't-dim', orgId: 'o', name: 'x.webp', contentType: 'image/webp', sizeBytes: stored.sizeBytes, storageRef: stored.storageRef, serveToken: stored.serveToken, uploadedBy: 'u' };
     expect(await createAsset(base)).toMatchObject({ width: 5, height: 3 });
     // Caller-held bytes win (no storage read), and a non-image gets none.

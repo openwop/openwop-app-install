@@ -19,6 +19,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { OpenwopError } from '../../types.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
+import { declarePiiFields } from '../../host/dataClassification.js';
 import { emitHostEvent } from '../../host/hostEventDispatcher.js';
 import {
   createEnvironmentPromotionApproval,
@@ -88,9 +90,24 @@ export interface EnvironmentSettings {
 }
 
 const environments = new DurableCollection<EnvironmentRecord>('env:environment', (e) => e.environmentId, undefined, (e) => e.tenantId);
+declareCollection('env:environment', { // ADR 1169 P2
+  owner: 'environments', description: 'One config environment of a tenant (dev, staging, prod or a slug): its order in the promotion chain, protection level and the hash of the snapshot it runs', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'tenant configuration; no delete path, removed by tenant teardown' }, references: [{ field: 'currentSnapshot', target: 'env:snapshot', onDelete: 'refuse' }],
+});
 const snapshots = new DurableCollection<ConfigSnapshotRecord>('env:snapshot', (s) => s.snapshotId, undefined, (s) => s.tenantId);
+declareCollection('env:snapshot', { // ADR 1169 P2
+  owner: 'environments', description: 'An immutable, content-hashed snapshot of a tenant config domains, with the source environment and who captured it', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'a snapshot an environment runs is never purged; dormant ones are aged out by the operator retention window' },
+});
 const promotions = new DurableCollection<PromotionRecord>('env:promotion', (p) => p.promotionId, undefined, (p) => p.tenantId);
+declareCollection('env:promotion', { // ADR 1169 P2
+  owner: 'environments', description: 'One promotion or rollback in the append-only ledger: from and to environment, snapshot hash, actor, diff summary, approval and disposition', tenantKey: 'indexed', pii: ['actor'], erasure: 'tenant-only', retention: { kind: 'permanent', reason: 'the audit record of production config changes (who pushed what to live), capped at the newest 200 rows per tenant. RETAINED ON ERASURE BY DESIGN: `actor` is the accountability record for a production change, so a subject erasure deliberately leaves it (GDPR Art. 17(3)(b)/(e): security and legal-claims record) and only tenant teardown removes it; the person can still see these rows through the subject export (eraseEnvironmentsSubject docstring, ADR 1169/1170 CAT-9)' }, references: [{ field: 'snapshotHash', target: 'env:snapshot', onDelete: 'keep' }],
+});
+// Census wave G — `actor` is the member who ran the promotion. Kept on erasure by
+// design (the catalog entry above; user decision 2026-11-30); REVIEWED_EXEMPT in the census.
+declarePiiFields('env:promotion', ['actor'], { maskGloballyByFieldName: false });
 const settingsStore = new DurableCollection<EnvironmentSettings>('env:settings', (s) => s.tenantId, undefined, (s) => s.tenantId);
+declareCollection('env:settings', { // ADR 1169 P2
+  owner: 'environments', description: 'The environments settings of a tenant: whether a promotion needs an approval', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per tenant, kept until changed' },
+});
 
 export const MAX_ENVIRONMENTS_PER_TENANT = 20;
 

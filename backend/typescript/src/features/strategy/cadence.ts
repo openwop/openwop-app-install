@@ -17,6 +17,7 @@ import { ERASED_USER_REF } from '../../host/subjectErasureRedaction.js';
 import { workflowRoomLive } from '../../host/collab/workflowCollabResource.js';
 import { OpenwopError } from '../../types.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { registerJob, deleteJob, getJob } from '../../host/schedulingService.js';
 import { getChain, expandChain, findUnfilledExpansionParams } from '../../host/workflowChainPackLoader.js';
 import { registerWorkflow, getRegisteredWorkflow } from '../../host/workflowsRegistry.js';
@@ -57,6 +58,9 @@ export interface StrategyCadenceConfig {
 }
 
 const configs = new DurableCollection<StrategyCadenceConfig>('strategy:cadence', (c) => c.tenantId);
+declareCollection('strategy:cadence', { // ADR 1169 P2
+  owner: 'strategy', description: 'The strategy cadence settings of a tenant: the weekly check-in, metric sync and board pack schedules and the user who owns them', tenantKey: 'id-prefix', pii: ['ownerUserId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per tenant, overwritten in place' },
+});
 
 const CHAINS = {
   weeklyCheckin: 'strategy.weekly-checkin',
@@ -315,4 +319,11 @@ export async function eraseCadenceSubject(tenantId: string, forms: ReadonlySet<s
   const c = await configs.get(tenantId);
   if (!c || !forms.has(c.ownerUserId)) return;
   await configs.put({ ...c, ownerUserId: ERASED_USER_REF });
+}
+
+/** ADR 1170 P2 — the read twin of `eraseCadenceSubject`: the tenant's cadence
+ *  config when the person owns it. Read only. */
+export async function getCadenceForSubjectExport(tenantId: string, forms: ReadonlySet<string>): Promise<StrategyCadenceConfig | null> {
+  const c = await configs.get(tenantId);
+  return c && c.tenantId === tenantId && forms.has(c.ownerUserId) ? c : null;
 }

@@ -5,6 +5,7 @@
 // for products) — the seam rejects them at define time (empty allowed-ref list).
 
 import { randomUUID } from 'node:crypto';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { OpenwopError } from '../../types.js';
 import { buildFieldSpec, isBuiltinFieldType, validateFieldValues, type FieldType, type FieldSpec } from '../../host/customFields/index.js';
@@ -24,6 +25,9 @@ export interface ProductFieldDef {
 }
 
 const productFieldDefs = new DurableCollection<ProductFieldDef>('commerce:product-fielddef', (f) => f.defId, undefined, (f) => f.tenantId);
+declareCollection('commerce:product-fielddef', { // ADR 1169 P2
+  owner: 'commerce', description: 'A typed custom-field definition for products in one org: key, label, type, required flag and options', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept until an operator deletes it' },
+});
 
 export async function listProductFieldDefs(tenantId: string, orgId: string): Promise<ProductFieldDef[]> {
   return (await productFieldDefs.listForTenantIndexed(tenantId)).filter((f) => f.orgId === orgId).sort((a, b) => a.key.localeCompare(b.key));

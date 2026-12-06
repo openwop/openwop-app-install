@@ -2,7 +2,9 @@
  * feature.campaign-channels.nodes — Campaign Studio channel generation (ADR 0157).
  * ONE parameterized `generate` node (the MyndHyve channelWorkflowFactory pattern:
  * the per-channel difference is the prompt + schema, not the executor) + a
- * `content.quality.check` node. role:"action" so drafts are recorded → replay-safe.
+ * `content.quality.check` node. Recording drafts does not itself suppress writes.
+ * Correction (2026-11-22 / ADR 0162): the landing publisher uses its manifest
+ * classification and the CMS write backstop, not a cross-run page identity.
  * Pure-JS, Node-20 stdlib only.
  *
  * generate composes the brief context + kernel (ctx.features['campaign-brief'].
@@ -639,8 +641,10 @@ export async function contentQualityCheck(ctx) {
 // ── publish: channel draft → live entity (ADR 0162) ──────────────────────────
 // The "last mile" deferred by ADR 0157/0158: a generated draft becomes a real
 // (DRAFT, never auto-published/sent) CMS page / email campaign via the owning
-// feature's surface (ctx.features.cms / .email). role:"action" + deterministic
-// idem keys → a replay/fork reuses the entity instead of duplicating it.
+// feature's surface (ctx.features.cms / .email). Correction (2026-11-22 / ADR 0162):
+// landing pageId deduplicates one run/node. Classified replay serves its source
+// terminal; a branch tail may create another draft, while an inherited prefix
+// does not execute the publisher. The CMS write seam is a fail-closed backstop.
 
 /** The upstream draft, from `{ draft }` or a wrapped `{ input: { draft } }`. */
 function pickDraft(i) {
@@ -725,6 +729,14 @@ export async function publishLandingPage(ctx) {
     const page = await cms.createDraftPage({ orgId, title, sections, pageId: `page:${idemBase}` });
     return { status: 'success', outputs: { page } };
   } catch (e) {
+    // The existing host replay backstop must retain its typed refusal. Other
+    // host failures keep this node's existing publish_failed boundary.
+    if (e && typeof e === 'object' && e.code === 'replay_source_missing') throw e;
+    // Transport only the current host CMS lease-control candidate, unchanged.
+    // Shape is NOT authority: the normal host loader authenticates the original
+    // LeaseLostError instance, this runId and its existing lost-lease truth.
+    if (e instanceof Error && e.name === 'LeaseLostError' && e.runId === ctx.runId
+        && e.effectKind === 'cms-write' && !('code' in e)) throw e;
     return { status: 'failed', error: { code: 'publish_failed', message: e instanceof Error ? e.message : 'landing-page publish failed' } };
   }
 }
@@ -1097,7 +1109,45 @@ export async function publishSocialPosts(ctx) {
   return publishToDocument(ctx, { itemsKey: 'posts', toMarkdown: socialPostsToMarkdown, kind: 'campaign-social-calendar', title: 'Social Calendar', nodeFallback: 'publish-social' });
 }
 
+/**
+ * ADR 1154 D4 — note this channel's state on the campaign the run belongs to.
+ * The host takes the campaign and the run id from the run's own tag
+ * (`ctx.features['campaign-orchestration'].recordChannelOutcome`), so this node
+ * passes only the channel and the state, both from config: a chain author's
+ * constants, never model text. The note is for the campaign's progress read; the
+ * channel's own work does not depend on it. So a run that is not a campaign run
+ * (a channel chain started on its own), and a workspace with Campaign
+ * orchestration off, record nothing and still succeed, and say which. A refusal
+ * of the arguments, or a campaign that no longer exists, is a typed failure.
+ * role "side-effect": a replay fork serves the recorded outcome and writes
+ * nothing under the fork's run id.
+ */
+export async function recordOutcome(ctx) {
+  const cfg = ctx.config ?? {};
+  const channel = str(cfg.channel);
+  const state = str(cfg.state);
+  const off = { status: 'success', outputs: { recorded: false, reason: 'orchestration_off', channel, state } };
+  const orch = ctx.features && ctx.features['campaign-orchestration'];
+  if (!orch || typeof orch.recordChannelOutcome !== 'function') return off;
+  let out;
+  try {
+    out = await orch.recordChannelOutcome({ channel, state });
+  } catch (e) {
+    if (e && e.code === 'host_capability_disabled') return off;
+    throw e;
+  }
+  if (out && out.recorded === true) {
+    return { status: 'success', outputs: { recorded: true, changed: out.changed === true, channel, state } };
+  }
+  const err = (out && out.error) || {};
+  if (str(err.code) === 'not_a_campaign_run') {
+    return { status: 'success', outputs: { recorded: false, reason: 'not_a_campaign_run', channel, state } };
+  }
+  return { status: 'failed', error: { code: str(err.code) || 'outcome_not_recorded', message: str(err.message) || 'The channel outcome was not recorded.' } };
+}
+
 export const nodes = {
+  'feature.campaign-channels.nodes.record-outcome': recordOutcome,
   'feature.campaign-channels.nodes.create-creative-briefs': createCreativeBriefs,
   'feature.campaign-channels.nodes.generate': generate,
   'feature.campaign-channels.nodes.content-quality-check': contentQualityCheck,

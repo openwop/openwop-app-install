@@ -878,3 +878,199 @@ follow, where a summary follows its source.
 - `team-ledger:suggestions` declares its PII in colon form (the dotted
   `teamLedger.suggestion` names no store) and leaves the baseline.
 Tests: `test/chan-f19-followups-d.test.ts`.
+
+**Census wave E (2026-11-26, 1a; user decisions the same day): baseline −20 (ceiling 75 → 55).**
+Twenty stores (campaign-ops ×6, crm ×5, whatsapp ×3, priority-matrix ×3, priority ×3) were
+each traced to the line that erases them, by reading the writer and the eraser, not the
+folder (EM-4b).
+- *Fifteen were already reached and now declare their PII* in colon form, next to the
+  collection, with `maskGloballyByFieldName: false`: the six campaign-ops stores (agent
+  binding, approval link, client context sources, client decision, client note proposal,
+  report), `crm:lead-routing`, the six priority stores, and `whatsapp:conversation` and
+  `whatsapp:dispatch`.
+- *Five held a workspace member's id that nothing erased:* `crm:company-merge-event.actor`,
+  `crm:sender-state.resumedBy`, `crm:sms-sender.boundBy`, `crm:stagehistory.actor` and
+  `whatsapp:attestation.attestedBy`. *Decision:* the id becomes `ERASED_USER_REF` and the row
+  is kept, as the workspace's audit or compliance record (the booking-link and brand-font
+  precedent). The four crm ones run from `eraseCrmTaskAssignees`; WhatsApp gets a second
+  registered eraser, `eraseWhatsAppAttestationSubject`, because `eraseWhatsAppSubject` only
+  takes phone numbers. All five use the new `host/subjectFieldTombstone.ts`: a
+  compare-and-swap per row, retried on a fresh read, 409 when it keeps losing (the
+  follow-up C deal-claim rule, written once).
+- *An erased external approver.* `eraseCollaboratorRows` now drops their approval links
+  (the sharing link, the grant and the row, whose key carries their id; audited as
+  `campaign-ops.approver.links-dropped`, like `revokeApprover`) and replaces their id on the
+  client decisions they made. The decision stays as the agency's record. *Review addition
+  (76):* the host approval also records the decider as `client-approver:<id>` and keeps
+  the comment they typed as its `note`; the host's universal decider redaction now runs
+  for that subject on change-set approvals (both become `[erased]`), and their quorum votes
+  in `review:decision` are anonymized. `writerOf` reads the recorded writer for an erased
+  client decision, so a fork of the execute run still writes under the member who sent the
+  link.
+- *WhatsApp reach (decided: fix in this wave).* The rows are keyed by phone number, and the
+  CRM resolver mapped a phone to its contact but never a contact to its phones, so a DSAR
+  filed by email or contact id never reached them. `resolveCrmSubjectKeys` now also returns
+  the contact's own E.164 numbers, read from its `identifiers` (the store the index is
+  built from, so it is not a heuristic), and only when the identifier index resolves the
+  number back to that contact. *Review correction (76):* the index is last-writer-wins, so
+  two contacts can list one number while the index names the other, and without that check
+  hop 2 erased the OTHER person. *Stated limit:* a shared number indexed to someone else is
+  not reached from this contact's DSAR. ADR 0857 D1 re-check: E.164 keys start with `+`,
+  which `isLinkableSessionKey` refuses, so they cannot alias an analytics session; the
+  resolver set is unchanged.
+- *Stated limits (decided):* free text that names a person by name is not matched:
+  `priority:intake.notes`, a `requester` typed as a name, `priority:evidence.label`, and a
+  client note proposal's `content`/`rationale`. These fields are not declared, because
+  declaring them would claim coverage that does not exist. A voter's per-criterion scores
+  stay on `priority:score-change` with the voter replaced (pseudonymous history).
+Tests: `test/census-wave-e.test.ts` (including the reach of `crm:lead-routing`'s author and
+the four priority stores the existing tests did not pin), `test/crm-subject-erasure.test.ts`
+(resolver), the census, and the existing reach tests `adr0954-routing-profile-cas` (routing
+pool and named reps) and `priority-matrix-honesty` (votes and scores).
+
+**Census wave F (2026-11-27, 1a; user decisions the same day): baseline −21 (ceiling 55 → 34,
+after wave E).** Twenty-one stores (campaign-brief,
+-connectors ×2, -intel ×2, -journeys, -orchestration, -playbooks ×3, creative-briefs ×2,
+analytics replay ×3, team-ledger ×2, developer-keys ×3, claude-code) were each traced to the
+line that erases them.
+- *Eleven were already reached and now declare their PII* in colon form with
+  `maskGloballyByFieldName: false`: `analytics:replay-subject.subjectHash`,
+  `team-ledger:ledgers.ownerSubject`, `team-ledger:deltas` (`author`, `decidedBy`, `why`;
+  an accepted delta's `patch` is the project's state, not the person, and is not declared),
+  `campaign-intel` attribution settings and UTM policy, the three `campaign-playbooks`
+  stores, the two `creative-briefs` stores, and `campaign-connectors:conversion`. The last
+  had only a dotted declaration and sat in the census test's `NON_COLLECTION_STORES`; in
+  colon form the census sees it, so it leaves that ledger.
+- *Two are reviewed signal-free:* `devkey:cli-login-usercode` and
+  `claude-code:pairing-usercode` map an RFC 8628 user code (random, shown on the terminal)
+  to a hash. The person-field guard matched `userCode` as "user"; that one exact field
+  name is now exempt, with witnesses that the guard still reds on `userId` beside it.
+- *Five kept a member id nothing erased. Decision: replace it with `ERASED_USER_REF`, keep
+  the row* (the wave E rule): `campaign-connectors:connector-settings.updatedBy` (from
+  `eraseCampaignConversions`), `campaign-journeys:send-policy.updatedBy` (a new
+  `eraseJourneySendPolicySubject`; the enrollment eraser answers only CRM contact keys),
+  `campaign-orchestration:campaignversion.actor` (`eraseCampaignAuthor`),
+  `devkey:policy.updatedBy` (`eraseDeveloperKeysForSubject`) and
+  `analytics:replay-org-eligibility.attestedBy` (a new `eraseReplayMemberSubject`; the
+  attestation stays in force).
+- *Two are short-lived. Decision: delete on erasure.* A replay playback grant (10 minutes)
+  records its `viewer`; `eraseReplayMemberSubject` deletes the subject's grants, which costs
+  at most one more audited view. A CLI sign-in (10 minutes, aged out in a day) records
+  `approvedBy` and the requester's IP; the account-delete handler only flipped it to
+  `denied`. The new `eraseCliLoginSubject` deletes every sign-in the subject approved in the
+  tenant, with its user-code pointer, so an approved, uncollected one can never mint a key.
+- *campaign-brief had no eraser. Decision: write it.* `eraseCampaignBriefSubject` keeps every
+  brief, version snapshot, persona, hook, ad angle, targeting pack and VoC evidence row and
+  tombstones `createdBy` (and a snapshot's `actor`), by a fresh-read compare-and-swap, never
+  through the edit path (no version bump, no new snapshot). Six of these stores leave
+  `ACTOR_ATTRIBUTED_DEBT` (ceiling 13 → 7).
+- *Stated limits:* free text a member typed into a brief, persona or hook is org content and
+  stays; a VoC `quote` holds a third party's words, which an id-keyed eraser cannot find; a
+  pending CLI sign-in's IP is tied to no member until someone approves it, and ages out in a
+  day; the tenant's hash-chained audit entries for replay views and attestations keep the
+  actor, by design.
+- *One rewrite path.* Every id replacement above goes through wave E's
+  `host/subjectFieldTombstone.ts` `tombstoneSubjectFields`. It gains a `{ list: 'key-prefix' }`
+  option for stores built without a tenant index whose keys start `${tenantId}::` (the seven
+  campaign-brief stores and the campaign version snapshots); each listed row is still re-checked
+  on `tenantId` before the swap.
+Tests: `test/census-wave-f.test.ts` (every new rewrite and delete, another member and
+another tenant untouched), the census, and `subject-eraser-manifest` (four new named
+erasers).
+
+**Census wave G (2026-11-28, 1a; user decisions the same day): baseline −34 (ceiling 34 → 0,
+after wave F). The baseline is EMPTY.** The last 34 stores were each traced to the line that
+erases them. Every first-party feature store is now classified, and a new one must be
+classified the day it lands.
+- *Twenty now declare their PII* in colon form with `maskGloballyByFieldName: false`:
+  - Fifteen their feature's eraser already reached: ambient-work-graph suggestions, brand
+    audit and font, builder-pair suggestions, cdp segment snapshots and visitor receipts,
+    cms page versions, conversation-tools approvals, dealer registrations, arena matches,
+    intent-ledger ledgers, job-search attestations, manual-test runs, model-router config
+    and strategy check-ins. Only fields the eraser actually clears are declared.
+  - `app-builder:sync-binding.boundBy`: its eraser compared the key exactly, so a
+    `user:`-form DSAR missed rows that store the bare id. It now matches every spelling.
+  - Two hashed erasure tombstones the feature's eraser writes on purpose:
+    `ambient-work-graph:pause.ownerPrincipal` and `consent:erasure-tombstone`
+    (`subjectHash`, `dsarHashes`). Pseudonymous data is personal data, so they are declared,
+    not reviewed.
+  - `chatwidget:day.members`: hashes of anonymous session keys. No DSAR key maps to them;
+    the 2-day age-out reclaims them. Recorded in `REVIEWED_EXEMPT`.
+- *Three are reviewed signal-free:* `commerce-connect:order` (an order between two tenants),
+  `marketplace:imported-skill` and `podcast-speaker-profile`. The person-field guard's
+  exemptions are now per store: `personality` (a speaker's character trait) and `persona`
+  (the imported agent's name) join wave F's `userCode`, each only for its own store, with
+  witnesses that the guard still reds on a person field beside it and in any other store.
+- *Twelve kept a member id nothing erased. Decision: replace it with `ERASED_USER_REF`, keep
+  the row* (the wave E rule). Each is a new named eraser in the manifest:
+  - `agent-deployment-policies.updatedBy` (`eraseAgentDeploymentPolicySubject`; the revision
+    is bumped, because callers compare it);
+  - `capability-firewall:rules` and `:platform-rules` (`eraseCapabilityFirewallSubject`);
+  - `connections:oauth-client` (`eraseOAuthClientSubject`; the sealed secret is untouched);
+  - `email:settings` (`eraseEmailSettingsSubject`; the org's sender mailbox stays);
+  - `production:plan` (`eraseProductionPlanSubject`);
+  - `publishing:seo` (`erasePublishingSeoSubject`);
+  - `service-desk:config` (`eraseIntakeConfigSubject`);
+  - `commerce:stock-movement.actor` (`eraseStockMovementSubject`; the ledger's deltas stay);
+  - `heartbeat-admin` and `managed-tier` (`eraseHeartbeatAdminSubject`,
+    `eraseManagedTierSubject`). Their routes recorded `req.tenantId` as `updatedBy`, which
+    for a superadmin can be a personal tenant. Decision: record the acting user's id.
+  - The four host-global rows (platform rules, OAuth clients, heartbeat, managed tier) have
+    no tenant. A user id is host-global, so any tenant's erasure of that user reaches them.
+- *`env:promotion.actor`: the documented exemption is overturned.* `environments/erasure.ts`
+  kept the promotion actor as the production-change audit trail and asked an operator to
+  decide. Decision: tombstone it, keep every row, so the ledger still says a promotion
+  happened, what it changed and when. The docstring carries a correction note.
+- *`production:vendor.contactEmail` leaves `RECORDED_DEBT` (ceiling 4 → 3).* The new
+  production eraser made the census credit the whole feature, vendors included, so this had
+  to be decided rather than parked. Decision: an email-keyed DSAR clears a vendor contact's
+  `contactEmail` (exact, case-folded) and keeps the vendor (`eraseVendorContactSubject`).
+- *Shared helper.* `host/subjectFieldTombstone.ts` gains `tombstoneListedRows`, the same CAS
+  rewrite for rows the caller lists itself (a tenant under another field name, a single-colon
+  key prefix, a host-global row). `tombstoneSubjectFields` now calls it.
+- *Stated limits:* a production plan's AI-suggested team members are named by display name
+  only, with no member id, so they are left as model output (user decision). Typed text that
+  survives as org or audit content is not declared: a strategy check-in `note`, an
+  intent-ledger `goal`, and a pending tool call's arguments. Heartbeat and managed-tier rows
+  saved before this change hold a tenant id until their next save. An email setting's
+  `senderAddress` is the org's mailbox and stays.
+Tests: `test/census-wave-g.test.ts` (every new rewrite, the revision bump, the host-global
+rows, the `user:`-form sync binding, the vendor email; another member and another tenant
+untouched), the census, and `subject-eraser-manifest` (eleven new named erasers).
+
+> **CORRECTED 2026-11-30 (1a, merging main into wave G; user decisions the same day).**
+> Wave G's twelve erasers above mostly did not survive, for two separate reasons.
+>
+> 1. **Duplicates.** The data catalog's CAT-9 and CAT-11 (ADR 1169/1170, `f2b8cf422d` and
+>    its siblings) landed on main first and already erase seven of the twelve:
+>    `eraseAgentDeploymentPolicySubject`, `eraseCapabilityFirewallSubject` (tenant row),
+>    `erasePublishingSeoSubject`, `eraseProductionSubject` (plan `updatedBy`, and a vendor's
+>    matching `contactEmail` with the vendor kept, which is the user's vendor decision),
+>    `eraseServiceDeskIntakeConfigSubject`, `scrubStockMovementActor` inside `eraseCommerce`,
+>    and the sync-binding key-form match. User decision: keep main's (one owner, with
+>    mirroring exporters) and drop wave G's copies. Wave G's census declarations stay, and
+>    `census-wave-g.test.ts` now pins the behaviour through main's erasers.
+> 2. **The host-global four were wrong, and the line "any tenant's erasure of that user
+>    reaches them" above is the error.** `eraseSubject` is tenant-scoped on purpose
+>    (`subjectErasure.ts`, WF-TWIN-3): the subject key is caller-supplied, so a workspace
+>    admin could name the superadmin and rewrite host configuration. My first question to
+>    the user left that rule out. Corrected user decision: no eraser for
+>    `capability-firewall:platform-rules`, `connections:oauth-client`, `heartbeat-admin` and
+>    `managed-tier`. Each is declared and recorded in `REVIEWED_EXEMPT` as host-global
+>    operator config, the call CAT-11 also made. The heartbeat and managed-tier routes still
+>    record the acting user's id rather than a tenant id. The test now asserts these rows
+>    are untouched.
+>
+> 3. **The promotion ledger stays as main keeps it.** CAT-9 (after the 2026-11-28 call)
+>    records `env:promotion` as retained on erasure by design: `actor` is the accountability
+>    record of who pushed config to production (GDPR Art. 17(3)(b)/(e)), and the subject
+>    export shows the rows. Wave G's tombstone broke CAT-9's test. User decision 2026-11-30:
+>    keep main's retention, which reverses the 2026-11-28 decision. `env:promotion` is
+>    declared and recorded in `REVIEWED_EXEMPT` with that reason; `environments/erasure.ts`
+>    and `environments-r2-honesty.test.ts` are main's again.
+>
+> What wave G still adds as erasure: `eraseEmailSettingsSubject` and its ADR 1170 export
+> mirror, `exportEmailSettingsSubject`. `tombstoneListedRows`
+> is withdrawn, since nothing calls it; main's `subjectActorReattribution.ts` is the helper
+> for lists the caller builds. The empty baseline, the per-store field exemptions and the
+> declarations are unchanged.

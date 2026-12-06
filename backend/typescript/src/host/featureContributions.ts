@@ -24,6 +24,20 @@
  * entry.
  */
 import type { BackendFeature } from '../features/types.js';
+import type { RunRecord } from '../types.js';
+import type { BundleScope } from './inMemorySurfaces.js';
+
+/** ADR 1151 correction (2026-12-02) — what a replay admission sees. `scope` is the
+ *  run's own surface-bundle scope, the one the node's live surface calls would get. */
+export interface ReplayAdmissionInput {
+  run: RunRecord;
+  nodeId: string;
+  typeId: string;
+  scope: BundleScope;
+}
+/** `admitted: false` carries the typed node failure the executor records. */
+export type ReplayAdmissionVerdict = { admitted: true } | { admitted: false; code: string; message: string };
+export type ReplayAdmission = (input: ReplayAdmissionInput) => Promise<ReplayAdmissionVerdict>;
 
 export interface FeatureHostContributions {
   /** `metadata.purpose` values of runs that execute headlessly on behalf of a
@@ -52,6 +66,13 @@ export interface FeatureHostContributions {
    *  on THIS feature's toggle and plan, and it refuses at call time unless the
    *  manifest says `pure`. */
   projectableComputeNodes?: ReadonlyArray<{ typeId: string; schemaCarrying?: true }>;
+  /** ADR 1151 correction (2026-12-02) — the pre-serve REPLAY ADMISSION, by exact
+   *  node typeId. "Current admission precedes source projection": before a replay
+   *  fork serves a side-effecting node's recorded terminal, the executor asks this
+   *  feature whether the node is still admitted NOW (ADR 0954 D4: an erased lead
+   *  must not replay a qualification). A refusal, a throw or a malformed answer
+   *  fails the node CLOSED with a typed error; it never serves, never runs live. */
+  replayAdmissions?: Readonly<Record<string, ReplayAdmission>>;
 }
 
 const purposes = new Map<string, string>();
@@ -63,6 +84,8 @@ const kbManaged = new Map<string, string>();
 const kbManagedOwner = new Map<string, string | null>();
 const projected = new Map<string, string>();
 const projectedSchemaCarrying = new Set<string>();
+const replayAdmissionOwners = new Map<string, string>();
+const replayAdmissionFns = new Map<string, ReplayAdmission>();
 let recorded = false;
 
 /** Round 3 — the shapes a declaration must have. Checked at record time. */
@@ -126,6 +149,12 @@ export function recordFeatureHostContributions(features: ReadonlyArray<Pick<Back
     const nodes = f.hostContributions.projectableComputeNodes ?? [];
     add(projected, 'projected compute node', f.id, nodes.map((n) => n.typeId), NODE_TYPE_ID);
     for (const n of nodes) if (n.schemaCarrying) projectedSchemaCarrying.add(n.typeId);
+    const admissions = f.hostContributions.replayAdmissions ?? {};
+    add(replayAdmissionOwners, 'replay admission', f.id, Object.keys(admissions), NODE_TYPE_ID);
+    for (const [typeId, fn] of Object.entries(admissions)) {
+      if (typeof fn !== 'function') throw new Error(`replay admission '${typeId}' declared by '${f.id}' is not a function (ADR 1151)`);
+      replayAdmissionFns.set(typeId, fn);
+    }
   }
 }
 
@@ -138,6 +167,12 @@ export const featureParticipantFacingPurposeOwners = (): Array<{ featureId: stri
 export const featureEnforcedPlanLimitKeys = (): string[] => [...planLimitKeys.keys()];
 export const featureSubjectErasers = (): string[] => [...erasers.keys()];
 export const featureSideEffectingNodeTypes = (): string[] => [...sideEffectingTypes.keys()];
+/** ADR 1151 correction — the replay admission a feature registered for this exact
+ *  typeId, if any (the executor calls it before serving a recorded terminal). */
+export const featureReplayAdmission = (typeId: string): ReplayAdmission | undefined => replayAdmissionFns.get(typeId);
+/** typeId → declaring feature, for tests and the census. */
+export const featureReplayAdmissionOwners = (): Array<{ typeId: string; featureId: string }> =>
+  [...replayAdmissionOwners].map(([typeId, featureId]) => ({ typeId, featureId }));
 
 /** Round 3 — feature-declared tenant-level KB namespaces (the host's are in kbService). */
 export const featureKbTenantNamespaces = (): string[] => [...kbNamespaces.keys()];

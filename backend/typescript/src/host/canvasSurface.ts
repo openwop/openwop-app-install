@@ -22,6 +22,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { chargedAdmission, insertRunWithStartContext } from './runInsert.js';
 import { createLogger } from '../observability/logger.js';
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
+import { registerAssetOwnerRefSource } from './assetOwnerRefSources.js';
+import { assetTokensInValue } from './assetServePath.js';
 import { snapshotRunVariables } from './variablesRuntime.js';
 import type { BundleScope } from './inMemorySurfaces.js';
 import type { Storage } from '../storage/storage.js';
@@ -33,6 +36,7 @@ import { fireBeforeCanvasStateWrite, fireAfterCanvasStateWrite, fireCanvasDelete
 import type { Subject } from './subject.js';
 import { subjectReadAllowed, subjectWriteAllowed, type SubjectCaller } from './subjectAccess.js';
 import { registerSubjectEraser } from './subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 import { ERASED, subjectKeyForms } from './subjectErasureRedaction.js';
 
 const log = createLogger('host.canvas');
@@ -110,6 +114,9 @@ const canvases = new DurableCollection<Canvas>(
   // never as "org-owned" (a stale marker must not become a leak).
   (c) => ({ canvasId: c.canvasId, canvasTypeId: c.canvasTypeId, ...(c.name ? { name: c.name } : {}), ...(c.projectId ? { projectId: c.projectId } : {}), ownerSubject: c.ownerSubject ?? null, orgId: c.orgId ?? null, version: c.version, updatedAt: c.updatedAt }),
 );
+declareCollection('canvas', { // ADR 1169 P2
+  owner: 'host', description: 'A canvas of any canvas type: type, name, project, owning subject, org, the full canvas state, version and metadata (including the producing user)', tenantKey: 'indexed', pii: ['ownerSubject', 'metadata'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until deleted; app-builder canvases have their own retention purger' }, references: [{ field: 'ownerSubject.id', target: 'projects:project', onDelete: 'cascade' }, { field: 'ownerSubject.id', target: 'roster', onDelete: 'keep' }],
+});
 
 // ── version history (ADR 0305 Phase E — the CMS ADR 0206 PageVersion pattern) ──
 // host.canvas owns snapshots (one owner for canvas persistence across canvas
@@ -147,6 +154,9 @@ const canvasVersions = new DurableCollection<CanvasVersion>(
   // delete off a phantom marker would evict a real snapshot).
   (v) => ({ versionId: v.versionId, canvasId: v.canvasId, version: v.version, capturedBy: v.capturedBy, capturedAt: v.capturedAt, seq: v.seq }),
 );
+declareCollection('canvas:version', { // ADR 1169 P2
+  owner: 'host', description: 'A snapshot of a canvas state at one version and the user who captured it', tenantKey: 'indexed', pii: ['capturedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the newest 50 per canvas are kept; deleted with the canvas' }, references: [{ field: 'canvasId', target: 'canvas', onDelete: 'cascade' }],
+});
 const versionRowId = (tenantId: string, canvasId: string, version: number): string =>
   `${tenantId}:${canvasId}:v${String(version).padStart(9, '0')}`;
 const MAX_CANVAS_VERSIONS = 50;
@@ -656,6 +666,9 @@ const _idemRows = new DurableCollection<IdemRow>(
   },
   (r) => r.tenantId ?? r.key.split('::')[0] ?? '',
 );
+declareCollection('canvas:idem', { // ADR 1169 P2
+  owner: 'host', description: 'The cached result of an idempotent canvas create or write (including the full canvas view), keyed by tenant and idempotency key', tenantKey: 'indexed', pii: ['result'], erasure: 'eraser', retention: { kind: 'operational', days: 14 }, references: [{ field: 'result', target: 'canvas', onDelete: 'keep' }],
+});
 async function idemGet<T>(key: string): Promise<T | undefined> {
   const row = await _idemRows.get(key);
   return row ? (row.result as T) : undefined;
@@ -819,6 +832,33 @@ export async function eraseSubjectCanvas(tenantId: string, subjectKey: string): 
       updatedAt: new Date().toISOString(),
     });
   }
+  // ADR 1169/1170 CAT-9 — the idempotency cache (`canvas:idem`) holds a COPY of
+  // each created canvas's view, and `idemCreate` serves that copy back on a
+  // same-key retry. The 14-day sweep reaches only the retry-window keys: the
+  // `ct:from-artifact:` reopen-dedup rows are exempt from it and live as long as
+  // their canvas. So the same two fields are scrubbed in every cached view.
+  for (const row of await _idemRows.listForTenantIndexed(tenantId)) {
+    if (row.tenantId !== tenantId) continue;
+    const next = redactIdemResultSubject(row.result, forms);
+    if (next) await _idemRows.put({ ...row, result: next });
+  }
+}
+
+/** The subject-erasure redaction of one cached canvas view (pure): its user-kind
+ *  `ownerSubject` and `metadata.producedBy`, the fields the canvas row loses.
+ *  `null` when the view names nobody in `forms`. */
+function redactIdemResultSubject(result: Json, forms: ReadonlySet<string>): Json | null {
+  const owner = result.ownerSubject as { kind?: unknown; id?: unknown } | undefined;
+  const ownerHit = Boolean(owner && typeof owner === 'object' && owner.kind === 'user' && typeof owner.id === 'string' && forms.has(owner.id));
+  const meta = result.metadata && typeof result.metadata === 'object' && !Array.isArray(result.metadata) ? (result.metadata as Record<string, unknown>) : null;
+  const pb = meta?.producedBy as { kind?: unknown; id?: unknown } | undefined;
+  const producedHit = Boolean(pb && typeof pb === 'object' && pb.kind === 'user' && typeof pb.id === 'string' && forms.has(pb.id));
+  if (!ownerHit && !producedHit) return null;
+  return {
+    ...result,
+    ...(ownerHit ? { ownerSubject: { kind: 'user', id: ERASED } } : {}),
+    ...(producedHit && meta ? { metadata: { ...meta, producedBy: { kind: 'user', id: ERASED } } as Json } : {}),
+  };
 }
 
 /** ADR 1160 D4 — place a tenant-shared canvas in an org. A compare-and-swap that
@@ -846,6 +886,19 @@ export async function claimCanvasOrg(tenantId: string, canvasId: string, orgId: 
   }
   return 'conflict';
 }
+
+/** ADR 1211 D6 — the backfill's `refs` source for canvases: every asset token a
+ *  canvas's state shows, with the canvas's org (the root when it predates ADR 1160's
+ *  stamp) and its owning project. Registered once, at module load. */
+registerAssetOwnerRefSource('canvases', async function* (tenantId) {
+  for (const c of await canvases.listForTenantIndexed(tenantId)) {
+    if (c.tenantId !== tenantId) continue;
+    const projectId = c.ownerSubject?.kind === 'project' ? c.ownerSubject.id : c.projectId;
+    for (const token of assetTokensInValue(c.state)) {
+      yield { token, orgId: c.orgId || tenantId, ...(projectId ? { ownerSubject: { kind: 'project', id: projectId } } : {}) };
+    }
+  }
+});
 
 /** ADR 1160 D4 — where each tenant-shared canvas of a tenant would go, WITHOUT
  *  writing: a one-org tenant's canvases to that org, a project-owned canvas to its
@@ -893,6 +946,7 @@ export async function applyCanvasOrgPlan(plan: CanvasOrgPlan, by: `system:${stri
  *  Called from the host-erasers boot step (host/hostSubjectErasers.ts). */
 export function registerCanvasErasure(): void {
   registerSubjectEraser(eraseSubjectCanvas);
+  registerSubjectExporter(exportSubjectCanvas, { mirrors: ['eraseSubjectCanvas'] });
 }
 
 function deepMerge(base: Json, patch: Json): Json {
@@ -1154,5 +1208,44 @@ export function createCanvasSurface(scope: BundleScope): CanvasSurface {
       };
       return out;
     },
+  };
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectCanvas`, matched the
+ * SAME way (`subjectKeyForms`, the tenant's version key prefix and canvases):
+ *  - `canvasVersionsCaptured`: the version snapshots the person captured, as
+ *    metadata only. The snapshot bytes are the canvas's content, which other
+ *    editors wrote too, and the eraser keeps them for the same reason;
+ *  - `canvasesOwned`: canvases the person owns (a user-kind owner), with their
+ *    state: a personal canvas is the person's own work;
+ *  - `canvasesProduced`: canvases an agent tool stamped as produced for the
+ *    person (`metadata.producedBy`) that they do not own, as a reference only.
+ * Read only.
+ */
+export async function exportSubjectCanvas(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const captured: unknown[] = [];
+  for (const v of await canvasVersions.listByPrefix(`${tenantId}:`)) {
+    if (v.tenantId !== tenantId || !forms.has(v.capturedBy)) continue;
+    captured.push({ versionId: v.versionId, canvasId: v.canvasId, version: v.version, capturedBy: v.capturedBy, capturedAt: v.capturedAt });
+  }
+  const owned: unknown[] = [];
+  const produced: unknown[] = [];
+  for (const c of await canvases.list()) {
+    if (c.tenantId !== tenantId) continue;
+    const ownerHit = Boolean(c.ownerSubject && c.ownerSubject.kind === 'user' && forms.has(c.ownerSubject.id));
+    const meta = c.metadata && typeof c.metadata === 'object' && !Array.isArray(c.metadata) ? (c.metadata as Record<string, unknown>) : null;
+    const pb = meta?.producedBy as { kind?: unknown; id?: unknown } | undefined;
+    const producedHit = Boolean(pb && typeof pb === 'object' && pb.kind === 'user' && typeof pb.id === 'string' && forms.has(pb.id));
+    const ref = { canvasId: c.canvasId, canvasTypeId: c.canvasTypeId, ...(c.name ? { name: c.name } : {}), ...(c.orgId ? { orgId: c.orgId } : {}), version: c.version, createdAt: c.createdAt, updatedAt: c.updatedAt };
+    if (ownerHit) owned.push({ ...ref, ownerSubject: c.ownerSubject, state: c.state, ...(producedHit ? { producedBy: pb } : {}) });
+    else if (producedHit) produced.push({ ...ref, producedBy: pb });
+  }
+  return {
+    ...(captured.length ? { canvasVersionsCaptured: captured } : {}),
+    ...(owned.length ? { canvasesOwned: owned } : {}),
+    ...(produced.length ? { canvasesProduced: produced } : {}),
   };
 }

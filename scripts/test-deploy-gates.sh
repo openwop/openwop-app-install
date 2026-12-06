@@ -12,6 +12,14 @@
 #   bash scripts/test-deploy-gates.sh
 
 set -uo pipefail
+# HERMETIC: this harness must not inherit the ambient deploy identity. MEASURED
+# 2026-11-28 — a train launched under the release environment
+# (`set -a; . ~/.config/openwop/release.env`) exported GOOGLE_APPLICATION_CREDENTIALS,
+# the new ADC branch in preflight took it, its client_email did not match the arm's
+# OPENWOP_DEPLOY_ACCOUNT, and the Gate 7 arm reported "expected 0, got 1" for a
+# reason that had nothing to do with the code under test. Arms that want a key set
+# it explicitly on the command line, so clearing it here changes nothing for them.
+unset GOOGLE_APPLICATION_CREDENTIALS CLOUDSDK_ACTIVE_CONFIG_NAME CLOUDSDK_CORE_PROJECT
 # ADR 0991 — the scripts under test publish to the real cross-machine release
 # bus by default; a test must never write to it.
 export OPENWOP_RELEASE_BUS=off
@@ -1419,15 +1427,26 @@ $F1")"
 # white-label adopter, 2026-09-06). The condition under test is "no gcloud on
 # PATH", so build exactly that: every executable the harness can see, minus
 # gcloud, in one directory — and prove gcloud is gone before running the arm.
+#
+# Built with NO per-file process: one `ln -s` per PATH directory, names taken with
+# parameter expansion. The first version forked `basename` and `ln` for every
+# executable on PATH (thousands under vitest, whose PATH carries node_modules/.bin):
+# MEASURED 2026-12-03, 8 s of a 60 s run on a quiet machine and 20 s at background
+# QoS, the largest single step in this harness, which the backend suite's copy
+# (deploy-gates-harness.test.ts) runs under full gate load. First PATH entry still
+# wins, exactly as before: a name already linked from an earlier directory is skipped.
 NOGCLOUD="$TMP/nogcloud"; mkdir -p "$NOGCLOUD"
 IFS=: read -r -a _path_dirs <<<"$PATH"
 for _d in "${_path_dirs[@]}"; do
   [ -d "$_d" ] || continue
+  _batch=()
   for _f in "$_d"/*; do
-    _n=$(basename "$_f")
+    [ -e "$_f" ] || [ -L "$_f" ] || continue
+    _n=${_f##*/}
     case "$_n" in gcloud*) continue ;; esac
-    [ -e "$NOGCLOUD/$_n" ] || ln -s "$_f" "$NOGCLOUD/$_n" 2>/dev/null || true
+    [ -e "$NOGCLOUD/$_n" ] || [ -L "$NOGCLOUD/$_n" ] || _batch+=("$_f")
   done
+  [ "${#_batch[@]}" -eq 0 ] || ln -s "${_batch[@]}" "$NOGCLOUD/" 2>/dev/null || true
 done
 if ( PATH="$NOGCLOUD" command -v gcloud >/dev/null 2>&1 ); then
   bad "no-gcloud PATH still resolves gcloud — the arm below would test nothing"
@@ -1689,7 +1708,8 @@ DS="$ROOT/scripts/deploy.sh"; PE="$ROOT/scripts/publish-evidence.sh"
 if grep -qE '^[[:space:]]+--publish-evidence\) DO_PUBLISH_EVIDENCE=1 ;;' "$DS" && grep -qE 'DO_PUBLISH_EVIDENCE=0' "$DS"; then
   ok "deploy.sh accepts --publish-evidence, and it defaults OFF (a load test is never implied)"
 else bad "deploy.sh: --publish-evidence is not parsed, or does not default off"; fi
-v_line=$(grep -nE 'bash "\$ROOT/scripts/verify-deploy\.sh"' "$DS" | head -1 | cut -d: -f1)
+# ADR 1198: verify runs inside deploy_post_ship_gate (verify → smoke → rollback).
+v_line=$(grep -nE '^[^#]*deploy_post_ship_gate "\$\{VERIFY_ARGS' "$DS" | head -1 | cut -d: -f1)
 p_line=$(grep -nE 'bash "\$ROOT/scripts/publish-evidence\.sh"' "$DS" | head -1 | cut -d: -f1)
 if [ -n "$v_line" ] && [ -n "$p_line" ] && [ "$p_line" -gt "$v_line" ]; then
   ok "deploy.sh publishes evidence only AFTER verify-deploy (never signs an unverified deploy)"
@@ -1883,8 +1903,11 @@ eqv "CLI previous-serving: unreadable input names nothing"    ""      "$(printf 
 # Structural, like the other deploy.sh assertions: the ORDER is the property.
 D="$ROOT/scripts/deploy.sh"
 ln() { grep -nE "$1" "$D" | head -1 | cut -d: -f1; }
-l_hold=$(ln 'deploy-timing.mjs" hour-wait'); l_prev=$(ln 'deploy-timing.mjs" previous-serving'); l_build=$(ln '^  if ! gcloud run deploy ')
-l_verify=$(ln 'scripts/verify-deploy.sh" "\$\{VERIFY_ARGS'); l_del=$(ln 'gcloud run revisions delete "\$PREV_REVISION"'); l_cert=$(ln '^[^#]*check-conformance-major2.sh')
+# The serving revision is read by rollback_record (deploy-rollback.sh, which calls
+# deploy-timing.mjs previous-serving) since the ADR 1169 × 1198 reconciliation.
+l_hold=$(ln 'deploy-timing.mjs" hour-wait'); l_prev=$(ln '^[[:space:]]*rollback_record backend \|\| exit 1'); l_build=$(ln '^  if ! gcloud run deploy ')
+grep -q 'deploy-timing.mjs" previous-serving' "$ROOT/scripts/lib/deploy-rollback.sh" && ok "rollback_record reads the serving revision with deploy-timing.mjs previous-serving" || bad "rollback_record no longer reads previous-serving"
+l_verify=$(ln 'deploy_post_ship_gate "\$\{VERIFY_ARGS'); l_del=$(ln 'gcloud run revisions delete "\$PREV_REVISION"'); l_cert=$(ln '^[^#]*check-conformance-major2.sh')
 if [ -n "$l_hold" ] && [ -n "$l_build" ] && [ -n "$l_cert" ] && [ "$l_cert" -lt "$l_hold" ] && [ "$l_hold" -lt "$l_build" ]; then
   ok "the top-of-hour hold sits AFTER certify and BEFORE the build (a built revision left at 0% keeps an instance)"
 else bad "deploy.sh: hold is not between certify and the build (certify=$l_cert hold=$l_hold build=$l_build)"; fi
@@ -2111,6 +2134,61 @@ MT() { ( PATH="$NOFETCH:$FGBIN:$PATH" FG_DIR="$FG" RELEASE_FREEZE_REPO=o/r OPENW
 check "merge-train: someone else's freeze → refuses" 1 "$(MT me)"
 [ ! -s "$FG/git-fetch" ] && ok "  ...without fetching first (no network, no ref moves)" || bad "  ...but it ran git fetch before refusing"
 grep -q 'Not gating a train that cannot merge' "$FG/mt" && ok "  ...before the gate, naming the freeze" || bad "  ...but not for the freeze: $(tail -2 "$FG/mt")"
+
+echo
+echo "== ADR 1169 F5/F6: deploy.sh wires the canary, the rollback, the role fence and the migration guard =="
+# Behaviour lives in scripts/test-healthy-deploys.mjs (fake gcloud, fake Monitoring,
+# fake tracegate, fake bus). What only deploy.sh's text can show is the WIRING and
+# its ORDER: a canary that runs before verify, a fence that is not immediately
+# before the shift, or a guard after the build would each pass every behaviour test.
+DSH="$ROOT/scripts/deploy.sh"
+dline() { grep -nE "$1" "$DSH" | grep -vE '^[0-9]+:[[:space:]]*#' | head -1 | cut -d: -f1; }
+shift_line=$(dline 'gcloud run services update-traffic "\$OPENWOP_DEPLOY_SERVICE" --to-revisions "\$CREATED=100"')
+fence_line=$(dline '^[[:space:]]*if ! deploy_role_check; then exit 1; fi')
+guard_line=$(dline 'migration-guard\.mjs" preflight')
+build_line=$(dline '^[^#]*gcloud run deploy "\$OPENWOP_DEPLOY_SERVICE"')
+# Reconciled with ADR 1198 (2026-12-02): verify runs inside deploy_post_ship_gate,
+# the canary inside deploy_canary_gate, and both roll back through ONE executor,
+# deploy-rollback.sh's rollback_run.
+verify_line=$(dline 'deploy_post_ship_gate "\$\{VERIFY_ARGS')
+watch_line=$(dline 'deploy_canary_gate --new-rev')
+RBL="$ROOT/scripts/lib/deploy-rollback.sh"
+retire_line=$(dline 'gcloud run revisions delete "\$PREV_REVISION"')
+setprod_line=$(grep -nE '^if \[ "\$DO_BACKEND" -eq 1 \]; then release_bus set-production --commit "\$SHA"' "$DSH" | head -1 | cut -d: -f1)
+if [ -n "$fence_line" ] && [ -n "$shift_line" ] && [ "$fence_line" -lt "$shift_line" ] \
+   && [ -z "$(sed -n "$((fence_line + 1)),$((shift_line - 1))p" "$DSH" | grep -vE '^[[:space:]]*(#|echo |$)')" ]; then
+  ok "the deployer-role fence runs IMMEDIATELY before the forward traffic shift (nothing but an echo between)"
+else bad "the role fence (line ${fence_line:-none}) is not immediately before the shift (line ${shift_line:-none})"; fi
+if [ -n "$guard_line" ] && [ -n "$build_line" ] && [ "$guard_line" -lt "$build_line" ]; then
+  ok "the migration guard runs BEFORE the backend build (a refusal ships nothing)"
+else bad "the migration guard (line ${guard_line:-none}) does not precede gcloud run deploy (line ${build_line:-none})"; fi
+if [ -n "$verify_line" ] && [ -n "$watch_line" ] && [ -n "$retire_line" ] && [ "$verify_line" -lt "$watch_line" ] && [ "$watch_line" -lt "$retire_line" ]; then
+  ok "the canary watches AFTER verify and BEFORE the previous revision may be retired"
+else bad "canary order wrong: verify ${verify_line:-none}, watch ${watch_line:-none}, retire ${retire_line:-none}"; fi
+if ! grep -nE '^[^#]*deploy-canary\.mjs" rollback' "$DSH" >/dev/null \
+   && sed -n '/^deploy_canary_gate()/,/^}/p' "$RBL" | grep -q 'rollback_run "\$reason"' \
+   && sed -n '/^deploy_post_ship_gate()/,/^}/p' "$RBL" | grep -q 'rollback_run "\$reason"'; then
+  ok "verify, smoke and the canary roll back through ONE executor (rollback_run), never deploy-canary.mjs"
+else bad "a second rollback path exists, or a gate does not call rollback_run"; fi
+if sed -n '/^rollback_backend()/,/^}/p' "$RBL" | grep -n 'rb_migrations_unchanged' | head -1 | cut -d: -f1 | {
+     read -r m; u=$(sed -n '/^rollback_backend()/,/^}/p' "$RBL" | grep -n 'update-traffic' | head -1 | cut -d: -f1); [ -n "$m" ] && [ -n "$u" ] && [ "$m" -lt "$u" ]; }; then
+  ok "the backend rollback checks the migrations BEFORE any update-traffic (so the canary cannot cross one either)"
+else bad "rollback_backend shifts traffic before (or without) the migration check"; fi
+first_record=$(dline '^[[:space:]]*rollback_record backend \|\| exit 1')
+if [ -n "$first_record" ] && [ -n "$guard_line" ] && [ "$first_record" -lt "$guard_line" ] \
+   && [ "$(grep -cE '^[[:space:]]*rollback_record backend \|\| exit 1' "$DSH")" = 2 ]; then
+  ok "the rollback target is recorded before the migration guard AND re-read right before the build"
+else bad "rollback_record backend: first ${first_record:-none} vs guard ${guard_line:-none}, count $(grep -cE '^[[:space:]]*rollback_record backend \|\| exit 1' "$DSH")"; fi
+grep -qE '^if \[ -z "\$\{OPENWOP_DEPLOY_AUTO_ROLLBACK:-\}" \] && \[ "\$DO_CANARY" -eq 1 \] && \[ "\$DO_BACKEND" -eq 1 \]; then' "$DSH" \
+  && ok "auto-rollback defaults ON exactly when the canary runs (unset + canary + backend)" || bad "the canary no longer turns the one rollback switch on by default"
+if [ -n "$setprod_line" ] && [ "$setprod_line" -gt "$watch_line" ]; then
+  ok "production is announced on the bus only after the canary"
+else bad "set-production (line ${setprod_line:-none}) is announced before the canary (line ${watch_line:-none})"; fi
+grep -qE -- '--no-canary\) DO_CANARY=0' "$DSH" && grep -qE -- '--no-migration-guard\) DO_MIGRATION_GUARD=0' "$DSH" \
+  && ok "--no-canary and --no-migration-guard parse (the user's manual deploys)" || bad "--no-canary / --no-migration-guard are not parsed"
+restore_hits=$(grep -nE 'sql backups restore' "$DSH" "$ROOT/scripts/migration-guard.mjs" "$ROOT/scripts/deploy-canary.mjs" \
+  | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(#|\*|//)' | grep -vE 'echo|console\.|`' || true)
+[ -z "$restore_hits" ] && ok "no script invokes a backup restore over production (it is only printed)" || bad "a backup restore is invoked: $restore_hits"
 
 # Restore for anything downstream.
 shell_ref TESTAAAA

@@ -13,6 +13,7 @@
  * hours, what rung 2 does (Q2 decided: escalate by default; re-route is opt-in)
  * and who the agency lead is for rung 3.
  */
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { ERASED, subjectKeyForms } from '../../../host/subjectErasureRedaction.js';
 import { currentErasureRequest } from '../../../host/subjectErasure.js';
@@ -50,11 +51,17 @@ export interface LeadSlaSettings {
 
 interface StoredSettings extends LeadSlaSettings { publicationPending?: { operation: string; digest: string; subjectHashes: string[] }; publicationDisabled?: boolean }
 const settingsStore = new DurableCollection<StoredSettings>('crm:lead-sla-settings', (s) => `${s.tenantId}::${s.orgId}`, undefined, (s) => s.tenantId);
+declareCollection('crm:lead-sla-settings', { // ADR 1169 P2
+  owner: 'crm', description: 'A client speed-to-lead settings: business hours, escalation mode, agency lead and who last changed them', tenantKey: 'indexed', pii: ['agencyLead', 'updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'a setting; kept until changed' },
+});
 type RungRow = { key: string; tenantId: string; orgId: string; contactId: string; routingEpoch: number; rung: 1 | 2 | 3; runId: string; outcome: string; at: string; nextRunId?: string; nextEpoch?: number; notice?: { recipientHash: string; outcome: string } };
 
 const rungs = new DurableCollection<RungRow>(
   'crm:lead-sla-rung', (r) => r.key, undefined, (r) => r.tenantId,
 );
+declareCollection('crm:lead-sla-rung', { // ADR 1169 P2
+  owner: 'crm', description: 'One speed-to-lead escalation rung fired for a lead routing round, with a hashed notice recipient', tenantKey: 'indexed', pii: ['notice'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no code deletes rungs; an erasure seals a rung whose notice went to the subject' },
+});
 
 const invalid = (field: string, message: string): OpenwopError => new OpenwopError('validation_error', message, 422, { field });
 
@@ -125,6 +132,34 @@ export async function saveSlaSettings(tenantId: string, orgId: string, input: un
 }
 
 function publicSettings({ publicationPending: _pending, publicationDisabled: _disabled, ...row }: StoredSettings): LeadSlaSettings { return row; }
+
+/** ADR 1170 P2 — the read half of `eraseSlaSettingsSubjects`, matched the SAME
+ * way: the escalation notices addressed to this person (by recipient hash; the
+ * lead is `other-participant`), and each client's speed-to-lead settings that
+ * name them as the agency lead or last editor, or stage their hash. The business
+ * hours are the client's configuration and are left out. Read only. */
+export async function slaSettingsSubjectsFor(tenantId: string, subjectKey: string): Promise<{
+  notices: Array<{ orgId: string; contactId: string; routingEpoch: number; rung: 1 | 2 | 3; outcome: string; noticeOutcome: string; at: string }>;
+  settings: Array<{ orgId: string; escalation: LeadSlaSettings['escalation']; agencyLead?: string; updatedBy: string; updatedAt: string; attribution?: 'pending' }>;
+}> {
+  if (!tenantId || !subjectKey) return { notices: [], settings: [] };
+  const forms = [...new Set([...subjectKeyForms(subjectKey).forms].flatMap(tombstoneKeyForms))];
+  const hashes = new Set(forms.map((form) => tombstoneId(tenantId, form)));
+  const matches = (subject: string): boolean => tombstoneKeyForms(subject).some((form) => forms.includes(form));
+  const notices = (await rungs.listByPrefix(`${tenantId}::`))
+    .filter((r) => r.tenantId === tenantId && !!r.notice && hashes.has(r.notice.recipientHash))
+    .sort((a, b) => a.at.localeCompare(b.at) || a.key.localeCompare(b.key))
+    .map((r) => ({ orgId: r.orgId, contactId: 'other-participant', routingEpoch: r.routingEpoch, rung: r.rung, outcome: r.outcome, noticeOutcome: r.notice?.outcome ?? '', at: r.at }));
+  const settings = [];
+  for (const row of await settingsStore.listByPrefix(`${tenantId}::`)) {
+    if (row.tenantId !== tenantId) continue;
+    const pending = !!row.publicationPending?.subjectHashes.some((hash) => hashes.has(hash));
+    const lead = !!row.agencyLead && matches(row.agencyLead);
+    if (!pending && !matches(row.updatedBy) && !lead) continue;
+    settings.push({ orgId: row.orgId, escalation: row.escalation, ...(lead && row.agencyLead ? { agencyLead: row.agencyLead } : {}), updatedBy: matches(row.updatedBy) ? row.updatedBy : 'other-participant', updatedAt: row.updatedAt, ...(pending ? { attribution: 'pending' as const } : {}) });
+  }
+  return { notices, settings: settings.sort((a, b) => a.orgId.localeCompare(b.orgId)) };
+}
 
 /** Reuse CRM's subject-erasure pass and staged-primary barrier. A delayed
  * settings writer cannot restore an erased agency lead or editor attribution. */

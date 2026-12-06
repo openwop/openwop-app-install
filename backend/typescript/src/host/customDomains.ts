@@ -18,6 +18,9 @@
 import { randomUUID } from 'node:crypto';
 import { resolveTxt as dnsResolveTxt } from 'node:dns/promises';
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
+import { ERASED } from './subjectErasureRedaction.js';
+import { rewriteRowsWithCas } from './subjectActorReattribution.js';
 import { OpenwopError } from '../types.js';
 import { createLogger } from '../observability/logger.js';
 import { createHash } from 'node:crypto';
@@ -53,6 +56,9 @@ export interface CustomDomain {
 }
 
 const domains = new DurableCollection<CustomDomain>('custom-domains:domain', (d) => d.hostname, undefined, (d) => d.tenantId);
+declareCollection('custom-domains:domain', { // ADR 1169 P2
+  owner: 'host', description: 'One custom hostname an org claimed: verification token, ownership status, edge certificate state and who added it', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until removed; an unverified claim is released after 14 days' },
+});
 
 // GC-CD-1 (grade-code) — cross-instance cache coherence: every mutation bumps a
 // shared version row; readers check it on a micro-TTL (5s) and rebuild the host
@@ -60,6 +66,9 @@ const domains = new DurableCollection<CustomDomain>('custom-domains:domain', (d)
 // the cost of one cheap point-read per 5s window.
 interface DomainsMeta { id: 'version'; tenantId: '__meta'; value: number }
 const domainsMeta = new DurableCollection<DomainsMeta>('custom-domains:meta', (m) => m.id, undefined, (m) => m.tenantId);
+declareCollection('custom-domains:meta', { // ADR 1169 P2
+  owner: 'host', description: 'The shared version counter bumped on every custom-domain change, so each instance rebuilds its hostname cache', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row, advanced in place and never deleted' },
+});
 async function bumpDomainsVersion(): Promise<void> {
   try {
     const cur = await domainsMeta.get('version');
@@ -148,6 +157,27 @@ export async function listDomains(tenantId: string, orgId: string): Promise<Cust
   return (await domains.listForTenantIndexed(tenantId))
     .filter((d) => d.orgId === orgId)
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+}
+
+/**
+ * ADR 1169/1170 CAT-10 — DSAR erasure: every domain the tenant claimed is KEPT
+ * (it routes live traffic); a `createdBy` naming the subject becomes `[erased]`,
+ * by compare-and-swap so a concurrent verification or edge-state write is never
+ * lost. `createdBy` feeds no routing, so the hostname cache needs no bump.
+ */
+export async function eraseCustomDomainSubject(tenantId: string, forms: ReadonlySet<string>): Promise<number> {
+  const rewrite = (d: CustomDomain): CustomDomain | null =>
+    (d.tenantId === tenantId && forms.has(d.createdBy) ? { ...d, createdBy: ERASED } : null);
+  return rewriteRowsWithCas(domains, (d) => d.hostname, (await domains.listForTenantIndexed(tenantId)).filter((d) => rewrite(d) !== null), rewrite, 'custom domain erasure');
+}
+
+/** ADR 1170 — the read twin of `eraseCustomDomainSubject`. Read only; never the
+ *  verification token. */
+export async function listCustomDomainsForSubjectExport(tenantId: string, forms: ReadonlySet<string>): Promise<unknown[]> {
+  return (await domains.listForTenantIndexed(tenantId))
+    .filter((d) => d.tenantId === tenantId && forms.has(d.createdBy))
+    .sort((a, b) => a.hostname.localeCompare(b.hostname))
+    .map((d) => ({ hostname: d.hostname, orgId: d.orgId, status: d.status, createdBy: d.createdBy, createdAt: d.createdAt }));
 }
 
 export async function addDomain(input: { tenantId: string; orgId: string; createdBy: string; hostname: unknown }): Promise<CustomDomain> {

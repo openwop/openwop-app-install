@@ -22,6 +22,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DurableCollection, keyableTenant as validTenant, registerTenantPurgeHook } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { scanPrefix } from './durable/durableStore.js';
 import { registerKvAgeOut } from './kvAgeOut.js';
 import { locateRepoSchemasV2Dir } from './_repoPath.js';
@@ -53,6 +54,9 @@ interface DeadLetterRow { k: string; kind: 'd'; tenantId: string; seq: 0; commit
 type LogRow = HeadRow | EventRow | IndexRow | DeadLetterRow;
 
 const rows = new DurableCollection<LogRow>(NAME, (r) => r.k);
+declareCollection('host-event-log', { // ADR 1169 P2
+  owner: 'host', description: 'The per-tenant replay log of durable host events: a head row, each event with its payload, an event-id index and dead letters', tenantKey: 'id-prefix', pii: ['event.payload'], erasure: 'tenant-only', retention: { kind: 'operational', days: 2 },
+});
 
 const pad = (seq: number): string => String(seq).padStart(16, '0');
 const headKey = (tenant: string): string => `${tenant}::h`;

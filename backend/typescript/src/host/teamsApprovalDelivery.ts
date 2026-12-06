@@ -23,8 +23,10 @@
 import type { Storage } from '../storage/storage.js';
 import type { NotificationRecord } from '../types.js';
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { registerSubjectEraser } from './subjectErasure.js';
 import { subjectKeyForms } from './subjectErasureRedaction.js';
+import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 import { brokeredFetch } from './brokeredEgress.js';
 
 /**
@@ -53,6 +55,9 @@ const prefs = new DurableCollection<TeamsApprovalDeliveryPref>(
   'approval:teams-delivery',
   (p) => `${p.tenantId}:${p.userId}`,
 );
+declareCollection('approval:teams-delivery', { // ADR 1169 P2
+  owner: 'host', description: 'One user choice to receive approval cards in Microsoft Teams: the user, their Microsoft 365 connection and the target chat id', tenantKey: 'id-prefix', pii: ['userId', 'chatId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the user clears it' },
+});
 
 export async function getTeamsDeliveryPref(tenantId: string, userId: string): Promise<TeamsApprovalDeliveryPref | null> {
   return prefs.get(`${tenantId}:${userId}`);
@@ -89,6 +94,24 @@ export async function eraseTeamsDeliveryForSubject(tenantId: string, subjectKey:
 /** ADR 0464 — called from `registerHostSubjectErasers()`. */
 export function registerTeamsDeliveryErasure(): void {
   registerSubjectEraser(async function eraseTeamsDelivery(tenantId, subjectKey) { await eraseTeamsDeliveryForSubject(tenantId, subjectKey); });
+  registerSubjectExporter(exportTeamsDeliverySubject, { mirrors: ['eraseTeamsDelivery'] });
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseTeamsDelivery`, read the SAME
+ * way (a point read of `${tenantId}:${form}` for each of `subjectKeyForms`).
+ *  - `teamsApprovalDelivery`: the person's choice to get approval cards in
+ *    Microsoft Teams: the Teams chat id, the connection it is sent through, when.
+ * Read only.
+ */
+export async function exportTeamsDeliverySubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const out: unknown[] = [];
+  for (const form of subjectKeyForms(subjectKey).forms) {
+    const p = await prefs.get(`${tenantId}:${form}`);
+    if (p && p.tenantId === tenantId && p.userId === form) out.push({ userId: p.userId, chatId: p.chatId, connectionId: p.connectionId, createdAt: p.createdAt });
+  }
+  return out.length ? { teamsApprovalDelivery: out } : {};
 }
 
 /** The Graph chatMessage body carrying one adaptive card (Microsoft's wire

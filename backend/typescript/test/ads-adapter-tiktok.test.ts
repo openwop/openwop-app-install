@@ -155,7 +155,7 @@ describe('TikTok Ads dispatch adapter (ADR 0167 Phase 3)', () => {
 
   it('uploads a media asset via /file/image/ad/upload/ and threads image_ids into the ad (ADR 0223 media leg)', async () => {
     const base64 = Buffer.from('tiktok-img').toString('base64');
-    const { token } = await storeMediaAsset('tt', { contentBase64: base64, contentType: 'image/png' });
+    const { token } = await storeMediaAsset('tt', { owner: { orgId: 'tt' }, contentBase64: base64, contentType: 'image/png' });
     const out = await adapter('tr-1').publishAd({ ...args('tbrief-MEDIA'), mediaAssetId: token });
     expect(out.outcome).toBe('published');
 
@@ -228,7 +228,7 @@ describe('TikTok Ads dispatch adapter (ADR 0167 Phase 3)', () => {
       expect(hits.find((hit) => hit.path.includes('/campaign/create/'))?.body.budget).toBe(5);
       hits = []; platformRequests.length = 0; currencyReads.length = 0;
       fixtureCurrency.value = 'USD';
-      const { token } = await storeMediaAsset('tt', { contentBase64: Buffer.from('png').toString('base64'), contentType: 'image/png' });
+      const { token } = await storeMediaAsset('tt', { owner: { orgId: 'tt' }, contentBase64: Buffer.from('png').toString('base64'), contentType: 'image/png' });
       expect(await adapter('tr-1').publishAd({ ...args('brief-currency-inexact'), mediaAssetId: token, dailyBudgetMinor: Number.MAX_SAFE_INTEGER })).toEqual({ outcome: 'failed', error: 'budget_not_representable' });
       expect(hits).toHaveLength(0);
       expect(platformRequests).toHaveLength(1);

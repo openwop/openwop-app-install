@@ -20,12 +20,16 @@
  * line), so the store is EXEMPT from subject erasure and goes with tenant teardown.
  */
 import { DurableCollection } from '../host/hostExtPersistence.js';
+import { declareCollection } from '../host/dataCatalog.js';
 import { RELAY_CHANNELS, type RelayChannel } from './types.js';
 import { OpenwopError } from '../types.js';
 
 interface RelayChannelSwitchRow { tenantId: string; disabledChannels: RelayChannel[]; updatedAt: string }
 
 const switches = new DurableCollection<RelayChannelSwitchRow>('messaging:relay-channel-switch', (r) => r.tenantId, undefined, (r) => r.tenantId);
+declareCollection('messaging:relay-channel-switch', { // ADR 1169 P2
+  owner: 'host', description: 'The relay channels a workspace admin switched off', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per workspace, kept until changed' },
+});
 
 /** The channels switched off in this workspace (none by default). */
 export async function disabledRelayChannels(tenantId: string): Promise<RelayChannel[]> {

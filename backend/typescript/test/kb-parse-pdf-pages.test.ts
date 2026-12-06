@@ -18,7 +18,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import PDFDocument from 'pdfkit';
-import { joinPdfPages } from '../src/features/kb/parsers/pdfPages.js';
+import { joinPdfPages } from '../src/host/fileText/pdfPages.js';
 import { createCollection, ingestDocument, getDocument, searchDetailed, tenantRetrieve, upsertDocument, KB_MAINTENANCE_CALLER } from '../src/features/kb/kbService.js';
 import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { initInMemorySurfaces } from '../src/host/inMemorySurfaces.js';

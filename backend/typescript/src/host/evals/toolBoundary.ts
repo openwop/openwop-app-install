@@ -30,11 +30,13 @@
  * `agentEvalRun.ts`) read them; no route, export or promote path does.
  */
 import { DurableCollection } from '../hostExtPersistence.js';
+import { declareCollection } from '../dataCatalog.js';
 import { stripSecretsFromPersisted } from '../../byok/ephemeralRunSecrets.js';
 import { sanitizeFreeTextDeep } from '../../byok/textRedaction.js';
 import { registerKvAgeOut } from '../kvAgeOut.js';
 import { registerRetentionPurger, purgeRowsByAge } from '../retentionPurger.js';
 import { registerSubjectEraser } from '../subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../subjectExport.js';
 import { subjectKeyForms } from '../subjectErasureRedaction.js';
 import { createLogger } from '../../observability/logger.js';
 import type { ExecuteAgentTool } from '../agentDispatch.js';
@@ -71,10 +73,16 @@ export interface BoundaryRow {
 }
 
 const settings = new DurableCollection<CaptureSetting>('agent:eval-capture', (r) => r.key, undefined, (r) => r.tenantId);
+declareCollection('agent:eval-capture', { // ADR 1169 P2
+  owner: 'host', description: 'Whether tool-boundary capture is on for one agent of a tenant, and who switched it', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one switch per agent, kept until changed' },
+});
 // Review (kvAgeOut warning) — NO tenant index: every read is a `${tenantId}:` prefix
 // scan, and teardown reads the row's own `tenantId`. An index nobody reads only
 // doubled each capture write and stranded markers on the kvAgeOut lane.
 const rows = new DurableCollection<AnyRow>('agent:tool-boundary', (r) => r.key);
+declareCollection('agent:tool-boundary', { // ADR 1169 P2
+  owner: 'host', description: 'One captured agent tool call of a run (tool, sanitized input and truncated result), an as-executed eval-trial call, a fixture frozen from one, or a per-run counter', tenantKey: 'id-prefix', pii: ['input', 'result', 'content', 'entries'], erasure: 'eraser', retention: { kind: 'operational', days: 30 }, references: [{ field: 'runId', target: 'run', onDelete: 'cascade' }],
+});
 /**
  * EVD-6 — the per-run call counter, a CAS-incremented row beside the run's calls.
  * Its key sits under the run's prefix (`${tenant}:${runId}:#cap`), so every path
@@ -137,6 +145,9 @@ export interface BoundaryRunIndex {
 export type CaptureLane = 'chat' | 'run';
 export const PREVIEW_CHARS = 120;
 const runIndex = new DurableCollection<BoundaryRunIndex>('agent:tool-boundary-run', (r) => r.key);
+declareCollection('agent:tool-boundary-run', { // ADR 1169 P2
+  owner: 'host', description: 'The index row of one captured (agent, run): call count, last time, lane and a short preview of the first call', tenantKey: 'id-prefix', pii: ['inputPreview'], erasure: 'eraser', retention: { kind: 'operational', days: 30 }, references: [{ field: 'runId', target: 'run', onDelete: 'cascade' }],
+});
 const indexKey = (tenantId: string, agentId: string, runId: string): string => `${tenantId}:${agentStorageId(agentId)}:${runId}`;
 
 // ADR 0763 — one agent, two spellings: roster rows keep the legacy `feature.*`
@@ -430,6 +441,47 @@ export async function eraseSubjectToolBoundary(tenantId: string, subjectKey: str
   }
 }
 
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectToolBoundary`, matched the
+ * SAME way (this tenant's rows and row tenant; ≥ 4-char content forms over the same
+ * JSON the eraser tests; `subjectKeyForms` on the capture switch's `updatedBy`):
+ *  - `capturedToolCallsMentioningThem`: each captured call, as-executed call or
+ *    frozen fixture the eraser deletes because it mentions them (or is frozen from
+ *    one that does): kind, run, agent, tool and when.
+ *  - `toolCaptureSwitches`: each agent's capture switch they set last.
+ * The row's identity, not the tool input or result: that is run content, which
+ * can hold other people's data. Read only.
+ */
+export async function exportSubjectToolBoundary(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const contentForms = [...forms].filter((f) => f.length >= 4);
+  const mentions = (v: unknown): boolean => { const text = JSON.stringify(v); return contentForms.some((f) => text.includes(f)); };
+  const all = (await rows.listByPrefix(`${tenantId}:`)).filter((r) => r.tenantId === tenantId).sort((a, b) => a.key.localeCompare(b.key));
+  const calls: unknown[] = [];
+  const erasedSources = new Set<string>();
+  for (const r of all) {
+    if (kindOf(r) !== 'exact') continue;
+    const x = r as ExactRow;
+    if (mentions([x.input, x.content])) { erasedSources.add(r.runId); calls.push({ kind: 'as-executed', runId: x.runId, agentId: x.agentId, tool: x.tool, updatedAt: x.updatedAt }); }
+  }
+  for (const r of all) {
+    if (kindOf(r) !== 'frozen') continue;
+    const f = r as FrozenRow;
+    if (erasedSources.has(f.runId) || mentions(f.entries)) calls.push({ kind: 'frozen-fixture', runId: f.runId, evalRunId: f.evalRunId, taskId: f.taskId, updatedAt: f.updatedAt });
+  }
+  for (const r of all) {
+    if (!isCallRow(r)) continue;
+    if (mentions([r.input, r.result])) calls.push({ kind: 'captured', runId: r.runId, agentId: r.agentId, tool: r.tool, seq: r.seq, updatedAt: r.updatedAt });
+  }
+  const switches = (await settings.listByPrefix(`${tenantId}:`))
+    .filter((x) => x.tenantId === tenantId && x.updatedBy !== undefined && forms.has(x.updatedBy))
+    .sort((a, b) => a.key.localeCompare(b.key))
+    .map((x) => ({ agentId: x.agentId, enabled: x.enabled, updatedBy: x.updatedBy, updatedAt: x.updatedAt }));
+  return { ...(calls.length ? { capturedToolCallsMentioningThem: calls } : {}), ...(switches.length ? { toolCaptureSwitches: switches } : {}) };
+}
+
 export function registerToolBoundaryErasure(): void {
   registerSubjectEraser(eraseSubjectToolBoundary);
+  registerSubjectExporter(exportSubjectToolBoundary, { mirrors: ['eraseSubjectToolBoundary'] }); // ADR 1170 P2
 }

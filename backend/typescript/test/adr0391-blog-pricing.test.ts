@@ -235,7 +235,7 @@ describe('blog projection — readingMinutes + coverImageToken', () => {
     const withCover = await makePage(owner, orgId, { title: 'Has Cover', kind: 'post', sections: [{ type: 'hero', data: { heading: 'Has Cover' } }] }, true);
     await makePage(owner, orgId, { title: 'No Cover', kind: 'post', sections: [{ type: 'hero', data: { heading: 'No Cover' } }] }, true);
 
-    const { token: serveToken } = await storeMediaAsset(org!.tenantId, { contentBase64: Buffer.from('png').toString('base64'), contentType: 'image/png' });
+    const { token: serveToken } = await storeMediaAsset(org!.tenantId, { owner: { orgId: org!.tenantId }, contentBase64: Buffer.from('png').toString('base64'), contentType: 'image/png' });
     const put = await owner.put(`/host/openwop-app/publishing/orgs/${encodeURIComponent(orgId)}/pages/${withCover.pageId}/seo`, { ogImageToken: serveToken });
     expect(put.status, JSON.stringify(put.body)).toBe(200);
 

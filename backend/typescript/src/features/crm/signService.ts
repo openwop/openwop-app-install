@@ -550,7 +550,7 @@ async function finalizeCertificate(req: SignRequest, targetMarkdown: string, bas
     const bytes = await renderMarkdownToPdf(md, { title: `Certificate — ${req.title}` });
     const { put: mediaPut } = await import('../media/mediaStorage.js');
     const { createAsset } = await import('../media/mediaService.js');
-    const stored = await mediaPut(req.tenantId, { contentBase64: bytes.toString('base64'), contentType: 'application/pdf' });
+    const stored = await mediaPut(req.tenantId, { contentBase64: bytes.toString('base64'), contentType: 'application/pdf', owner: { orgId: req.orgId } }); // ADR 1211 D4 — the library row's org
     await createAsset({
       tenantId: req.tenantId, orgId: req.orgId, name: `certificate-${req.signRequestId}.pdf`,
       contentType: 'application/pdf', sizeBytes: stored.sizeBytes, storageRef: stored.storageRef, serveToken: stored.serveToken,

@@ -78,10 +78,10 @@ export interface BrandConfig {
    *  and the app shell's `/`. An in-app path; see `appHomePath()` for what is
    *  accepted. Build-time only. */
   appHomePath: string;
-  /** Show the public site's grouped menu in the site-tier product header
-   *  (`SiteShell`), for a white-label whose signed-in desk is a `site` route
-   *  (DeckTalk's `/app/*`). Off by default. Build-time only; see
-   *  `sitePublicMenu()`. */
+  /** RETIRED by ADR 1213 D1: no effect. Both public shells now render the one
+   *  site header with its grouped menu. The key stays readable so a build that
+   *  still sets `VITE_BRAND_SITE_PUBLIC_MENU` (or copies the example env file) is
+   *  not refused as an unknown brand variable. */
   sitePublicMenu: boolean;
 }
 
@@ -108,6 +108,7 @@ export function appHomePath(raw: string | undefined): string {
 }
 
 /**
+ * RETIRED by ADR 1213 (no effect; kept so the key stays a known variable).
  * `VITE_BRAND_SITE_PUBLIC_MENU` as a boolean: on only for exactly `true` or `1`
  * (surrounding whitespace ignored). Anything else, unset included, is off, so a
  * stock build and every adopter that does not set it are unchanged.
@@ -126,6 +127,7 @@ export function sitePublicMenu(raw: string | undefined): boolean {
 export const STOCK_OPENWOP_MARK_SRC = '/OpenWOP.svg';
 export const STOCK_OPENWOP_IDENTITY = {
   productName: 'OpenWOP',
+  assistantName: 'OpenWOP',
   homeUrl: 'https://openwop.dev/',
 } as const;
 

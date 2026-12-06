@@ -5,7 +5,7 @@
  * approval / clarification / … suspension left `node.suspended` alone.
  *
  * Pinned here:
- *  - the per-kind PROJECTION validates against BOTH majors' vendored
+ *  - the per-kind PROJECTION validates against the package's v2
  *    `suspend-request.schema.json`, for every kind this host can raise
  *    (enumerated from the projector's total map over `InterruptRecord['kind']`);
  *  - the full event ORDER on the real executor + event log for the single,
@@ -44,16 +44,16 @@ import type { WorkflowDefinition } from '../src/executor/types.js';
 import type { EventRecord, InterruptRecord, RunRecord } from '../src/types.js';
 import { installRejectedGateRouter } from './support/rejectedGateRouter.js';
 
-// ── schema validators, one per major, from the PACKAGE ──────────────────────
-function validatorFor(major: 1 | 2): (payload: unknown) => { ok: boolean; errors: string } {
+// ── the v2 schema validator, from the PACKAGE ─────────────────────────────────
+// RFC 0266 §D: the v1 leg (flat `suspend-request.schema.json`) is gone — the
+// package no longer ships it and this host's v1 wire answers 410 (ADR 0812).
+function validatorV2(): (payload: unknown) => { ok: boolean; errors: string } {
   const ajv = new Ajv2020({ strict: false, allErrors: true });
-  const p = major === 1 ? '' : 'v2/';
-  for (const dep of ['credential-reference.schema.json', ...(major === 2 ? ['ids.schema.json', 'interrupt-form.schema.json'] : [])]) ajv.addSchema(corpusSchema(`${p}${dep}`) as object);
-  const validate = ajv.compile(corpusSchema(`${p}suspend-request.schema.json`) as object);
+  for (const dep of ['credential-reference.schema.json', 'ids.schema.json', 'interrupt-form.schema.json']) ajv.addSchema(corpusSchema(dep) as object);
+  const validate = ajv.compile(corpusSchema('suspend-request.schema.json') as object);
   return (payload) => ({ ok: validate(payload) as boolean, errors: JSON.stringify(validate.errors ?? []) });
 }
-const V1 = validatorFor(1);
-const V2 = validatorFor(2);
+const V2 = validatorV2();
 
 /** Representative host data per kind — what this host's nodes actually raise. */
 const HOST_DATA: Record<InterruptRecord['kind'], unknown> = {
@@ -69,19 +69,18 @@ const HOST_DATA: Record<InterruptRecord['kind'], unknown> = {
   credential: { provider: 'slack', scopes: ['chat:write'], reason: 'missing', connectUrl: 'https://h/connect', __resumeKey: 'n', __resumeStyle: 'reinvoke' },
 };
 
-describe('loop row 3, P2 — interrupt.md §Events — every host kind projects onto a valid InterruptPayload on BOTH majors', () => {
+describe('loop row 3, P2 — interrupt.md §Events — every host kind projects onto a valid v2 InterruptPayload', () => {
   it('the representative table covers every kind the projector maps (a new kind must be added here)', () => {
     expect(Object.keys(HOST_DATA).sort()).toEqual([...PROJECTED_HOST_KINDS].sort());
   });
   for (const kind of PROJECTED_HOST_KINDS) {
-    it(`${kind}: valid on v1 and v2`, () => {
+    it(`${kind}: valid on v2`, () => {
       const payload = buildInterruptRequestedPayload({
         runId: 'r', nodeId: 'n', kind, data: HOST_DATA[kind],
-        ...(kind === 'credential' ? { resumeSchema: (corpusSchema('v2/suspend-request.schema.json') as { allOf: Array<{ then?: { properties?: { resumeSchema?: { const?: Record<string, unknown> } } } }> }).allOf.find((b) => b.then?.properties?.resumeSchema?.const)!.then!.properties!.resumeSchema!.const! } : {}),
+        ...(kind === 'credential' ? { resumeSchema: (corpusSchema('suspend-request.schema.json') as { allOf: Array<{ then?: { properties?: { resumeSchema?: { const?: Record<string, unknown> } } } }> }).allOf.find((b) => b.then?.properties?.resumeSchema?.const)!.then!.properties!.resumeSchema!.const! } : {}),
         preview: { artifactId: 'run-event:r:n', artifactType: 'openwop-app.gate-preview' },
       });
-      const v1 = V1(payload); const v2 = V2(payload);
-      expect(v1.ok, `v1: ${v1.errors}`).toBe(true);
+      const v2 = V2(payload);
       expect(v2.ok, `v2: ${v2.errors}`).toBe(true);
       expect(JSON.stringify(payload), 'engine routing keys never reach the wire').not.toMatch(/__resume/);
     });
@@ -236,7 +235,8 @@ describe('loop row 3, P2 — interrupt.md §Events — the full order on the rea
     ]);
     const [req] = await requests(runId);
     expect(req!.payload).toMatchObject({ kind: 'clarification', data: { questions: [{ id: 'gate', question: 'Which region?' }] } });
-    expect(V1(req!.payload).ok && V2(req!.payload).ok).toBe(true);
+    const v2 = V2(req!.payload);
+    expect(v2.ok, `v2: ${v2.errors}`).toBe(true);
   });
 });
 

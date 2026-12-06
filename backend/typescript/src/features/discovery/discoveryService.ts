@@ -19,10 +19,30 @@
  */
 import { randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { cleanString } from '../../host/boundedStrings.js';
 import { bucketOf } from '../../host/variantAssignment.js';
-import { ensureProductEmbeddingsFresh, queryProductEmbeddings } from './productEmbeddingIndex.js';
+import { ensureProductEmbeddingsFresh, queryProductEmbeddingMatches } from './productEmbeddingIndex.js';
+
+/** Issue 6217 (ADR 1110 P2 correction) — the least cosine similarity a product found only
+ *  by semantic recall needs to join a search. MEASURED on both seeded catalogs with the
+ *  local embedder (every catalog token and product name as a query): 98 % of unrelated
+ *  pairs score exactly 0 and the weakest real match scores 0.12, so 0.05 drops every
+ *  zero-score product and keeps a one-word match in a ~400-word description. Unrelated
+ *  pairs that share a hash bucket score up to 0.57; no floor separates those without
+ *  dropping real matches. `OPENWOP_DISCOVERY_SEMANTIC_MIN_SCORE` overrides it (a cosine,
+ *  -1..1), for a deployment whose embedder scores differently. */
+export const DEFAULT_SEMANTIC_EXTRA_MIN_SCORE = 0.05;
+let warnedFloor = false;
+export function semanticExtraMinScore(): number {
+  const raw = process.env.OPENWOP_DISCOVERY_SEMANTIC_MIN_SCORE;
+  if (raw === undefined || raw.trim() === '') return DEFAULT_SEMANTIC_EXTRA_MIN_SCORE;
+  const v = Number(raw);
+  if (Number.isFinite(v) && v >= -1 && v <= 1) return v;
+  if (!warnedFloor) { warnedFloor = true; log.warn('OPENWOP_DISCOVERY_SEMANTIC_MIN_SCORE is not a cosine in -1..1 — using the default', { value: raw, default: DEFAULT_SEMANTIC_EXTRA_MIN_SCORE }); }
+  return DEFAULT_SEMANTIC_EXTRA_MIN_SCORE;
+}
 
 /** Reciprocal-Rank Fusion of the lexical order + a semantic id ranking (ADR 0275 Part B).
  *  RRF combines RANKS (not scores) so the two rankers never double-count; the stable
@@ -41,6 +61,10 @@ function rrfFuse(lexical: Product[], semanticIds: string[], semanticOnly: Produc
 import { getProducts, listProductsPage, isPubliclyListed, type Product, type ProductPageQuery } from '../commerce/commerceService.js';
 import { listProductFieldDefs } from '../commerce/productFields.js';
 import { createLogger } from '../../observability/logger.js';
+import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
+import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
+import { reattributeSubjectActors, exportRowsNamingSubject } from '../../host/subjectActorReattribution.js';
 
 const log = createLogger('discovery');
 
@@ -79,6 +103,9 @@ export interface Collection {
   createdBy: string; createdAt: string; updatedAt: string;
 }
 const collections = new DurableCollection<Collection>('discovery:collection', (c) => c.collectionId, undefined, (c) => c.tenantId);
+declareCollection('discovery:collection', { // ADR 1169 P2
+  owner: 'discovery', description: 'A storefront collection of an org: name, slug, manual product ids or a dynamic facet rule, taxonomy parent, active flag and the creating user or agent', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'merchant configuration kept until a user deletes the collection' }, references: [{ field: 'productIds', target: 'commerce:product', onDelete: 'unlink' }, { field: 'parentId', target: 'discovery:collection', onDelete: 'keep' }, { field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }],
+});
 
 const slugify = (s: string): string => s.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'collection';
 
@@ -300,6 +327,9 @@ export interface MerchRule {
   createdBy: string; createdAt: string; updatedAt: string;
 }
 const merchRules = new DurableCollection<MerchRule>('discovery:merch-rule', (r) => r.ruleId, undefined, (r) => r.tenantId);
+declareCollection('discovery:merch-rule', { // ADR 1169 P2
+  owner: 'discovery', description: 'A merchandising rule of an org: name, scope, pin, boost, bury and hide actions, holdout, active and proposed flags and the creating user or agent', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'merchant configuration kept until a user deletes the rule; a rule whose pinned products are all deleted is deactivated, not deleted' }, references: [{ field: 'actions.productId', target: 'commerce:product', onDelete: 'unlink' }, { field: 'scope', target: 'discovery:collection', onDelete: 'keep' }, { field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }],
+});
 
 export async function listMerchRules(tenantId: string, orgId: string): Promise<MerchRule[]> {
   return (await merchRules.listForTenantIndexed(tenantId)).filter((r) => r.orgId === orgId).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
@@ -514,14 +544,20 @@ export async function searchProducts(input: {
   } catch (err) {
     log.warn('product embedding refresh failed — searching lexical-only', { tenantId, orgId, error: err instanceof Error ? err.message : String(err) });
   }
-    const semanticIds = await queryProductEmbeddings(tenantId, orgId, input.q, 96);
+    const semantic = await queryProductEmbeddingMatches(tenantId, orgId, input.q, 96);
+    const semanticIds = semantic.map((m) => m.productId);
     if (semanticIds.length > 0) {
       // ADR 1110 P2 — over the whole listed catalog (no collection scope), a product only
       // semantic recall found joins the set: lexical search reads names, tags, categories
       // and variant names, and recall is what still finds a product by its description.
       // Inside a collection the set stays the collection's (fusion never widens a scope).
+      // Issue 6217 — only a recall match at or above the floor joins. The vector store
+      // returns its top K whatever the score, so without the floor every unrelated listed
+      // product joined after the real matches and counted in `total`.
       const have = new Set(base.map((p) => p.productId));
-      const extra = input.collectionId ? [] : (await getProducts(tenantId, orgId, semanticIds.filter((id) => !have.has(id)))).filter(isPubliclyListed);
+      const floor = semanticExtraMinScore();
+      const extraIds = semantic.filter((m) => !have.has(m.productId) && m.score >= floor).map((m) => m.productId);
+      const extra = input.collectionId ? [] : (await getProducts(tenantId, orgId, extraIds)).filter(isPubliclyListed);
       base = rrfFuse(base, semanticIds, extra);
     }
   }
@@ -585,3 +621,33 @@ export async function __resetDiscovery(): Promise<void> {
   await collections.__clear();
   await merchRules.__clear();
 }
+
+// ── CAT-11 (ADR 1169/1170) — subject erasure and access export ──────────────
+// Collections and merch rules are the org's storefront configuration: erasure
+// RE-ATTRIBUTES `createdBy` to `ERASED_USER_REF` and keeps the rows. An agent
+// creator (`agent`, `agent:<id>`) is not a person and never matches a key form.
+const DISCOVERY_ACTOR_FIELDS = ['createdBy'] as const;
+
+export async function eraseDiscoverySubject(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
+  if (!tenantId || !subjectKey) return { rowsTouched: 0 };
+  const { forms } = subjectKeyForms(subjectKey);
+  const cols = (await collections.listForTenantIndexed(tenantId)).filter((c) => c.tenantId === tenantId);
+  const rules = (await merchRules.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId);
+  const a = await reattributeSubjectActors(collections, (c) => c.collectionId, cols, DISCOVERY_ACTOR_FIELDS, forms, 'discovery:collection');
+  const b = await reattributeSubjectActors(merchRules, (r) => r.ruleId, rules, DISCOVERY_ACTOR_FIELDS, forms, 'discovery:merch-rule');
+  return { rowsTouched: a + b };
+}
+registerSubjectEraser(eraseDiscoverySubject);
+
+/** ADR 1170 — the mirror of `eraseDiscoverySubject`: the collections and merch
+ *  rules the person created (id, org, name, when). Read only. */
+export async function exportDiscoverySubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const cols = exportRowsNamingSubject((await collections.listForTenantIndexed(tenantId)).filter((c) => c.tenantId === tenantId), DISCOVERY_ACTOR_FIELDS, forms,
+    (c) => ({ collectionId: c.collectionId, orgId: c.orgId, name: c.name, createdBy: c.createdBy, createdAt: c.createdAt, updatedAt: c.updatedAt }));
+  const rules = exportRowsNamingSubject((await merchRules.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId), DISCOVERY_ACTOR_FIELDS, forms,
+    (r) => ({ ruleId: r.ruleId, orgId: r.orgId, name: r.name, createdBy: r.createdBy, createdAt: r.createdAt, updatedAt: r.updatedAt }));
+  return { ...(cols.length ? { discoveryCollections: cols } : {}), ...(rules.length ? { discoveryMerchRules: rules } : {}) };
+}
+registerSubjectExporter(exportDiscoverySubject, { mirrors: ['eraseDiscoverySubject'] });

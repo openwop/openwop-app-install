@@ -1,0 +1,4 @@
+{
+  "$comment": "Read only by the vendored tracegate-ci (scripts/vendor/tracegate-ci/VENDORED.md) and the tracegate-ci package. openwop-app runs its own scripts/tracegate.mjs. The broker uses the default scope, machine: one broker per Mac shared by every repo (ADR 1028, 2026-12-02). The ledger-scope pin of 2026-12-01 kept the old socket stable through the 720b219 re-vendor; it would keep this repo off the shared broker under 0.11.0.",
+  "broker": { "scope": "machine" }
+}

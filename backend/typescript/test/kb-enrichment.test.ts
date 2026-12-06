@@ -30,6 +30,7 @@ import { __setByokTextForTest, type DescribedHeadlessDispatch } from '../src/hos
 import { DurableCollection, initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { initInMemorySurfaces, buildHostSurfaceBundle } from '../src/host/inMemorySurfaces.js';
 import { openStorage } from '../src/storage/index.js';
+import { localEmbedderId } from '../src/host/vector/embedderIdentity.js';
 
 const rawDocuments = new DurableCollection<KnowledgeDocument>('kb:document', d => `${d.tenantId}:${d.orgId}:${d.documentId}`);
 async function cachedPrefixesForCollection(t: string, col: string) {
@@ -97,7 +98,7 @@ describe('ADR 0904 D7 — LLM contextual enrichment', () => {
     expect(r.hits.length).toBe(2);
     for (const h of r.hits) expect(h.text).not.toMatch(/zanzibar/i); // stored/returned text stays raw
     const dense = await buildHostSurfaceBundle({ tenantId: t }).db.vector.query({
-      namespace: collectionNamespace({ orgId: 'o', collectionId: col }), vector: new Array(256).fill(0.01), topK: 5,
+      namespace: collectionNamespace({ orgId: 'o', collectionId: col }), vector: new Array(256).fill(0.01), topK: 5, embedderId: localEmbedderId(256),
     });
     const matches = dense.matches as Array<{ metadata?: unknown }>;
     expect(matches).toHaveLength(2);

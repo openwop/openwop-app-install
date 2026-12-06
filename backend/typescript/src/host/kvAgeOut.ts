@@ -152,6 +152,16 @@ export interface KvAgeOutRegistration {
    * the case the warn is for.
    */
   hostGlobal?: boolean;
+  /**
+   * ADR 1169 RI-10 review — the per-registration tenant extractor the CONS-4
+   * note above names as the proper cure. Consulted only while a hold exists and
+   * only for a row with no `tenantId` field (a row that carries one is
+   * attributed from it). Returns the row's tenant, or `null` when it cannot be
+   * derived — and a registration that supplies this FAILS CLOSED: an
+   * underivable row is kept for that tick (counted as `heldSkipped`), never
+   * swept on the id-shape fallback. Reads go through the sweep's own `storage`.
+   */
+  resolveTenant?: (row: Record<string, unknown>, id: string, storage: Storage) => Promise<string | null>;
 }
 
 const registrations = new Map<string, KvAgeOutRegistration>();
@@ -261,6 +271,10 @@ export async function __runKvAgeOutOnce(storage: Storage, now: Date = new Date()
             const rowTenant = tenantOfRow(parsed);
             if (rowTenant !== null) {
               if (held.has(rowTenant)) { heldSkipped += 1; continue; }
+            } else if (reg.resolveTenant) {
+              // Fail closed: an underivable tenant (or a failed lookup) keeps the row.
+              const derivedTenant = await reg.resolveTenant(parsed, id, storage).catch(() => null);
+              if (derivedTenant === null || held.has(derivedTenant)) { heldSkipped += 1; continue; }
             } else if (heldTenantForId(id, held) !== null) {
               heldSkipped += 1;
               continue;

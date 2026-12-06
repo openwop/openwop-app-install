@@ -60,7 +60,7 @@ afterAll(() => { registerCreativeReviewApproval(null); });
 /** A distinct asset per call (unique bytes ⇒ no dedup). */
 async function asset(opts: { lineage?: unknown; grounding?: unknown; marketing?: unknown } = {}): Promise<MediaAsset> {
   const b64 = Buffer.concat([Buffer.from(PNG, 'base64'), Buffer.from(`#${++n}`)]).toString('base64');
-  const s = await mediaStorage.put(T, { contentBase64: b64, contentType: 'image/png' });
+  const s = await mediaStorage.put(T, { owner: { orgId: T }, contentBase64: b64, contentType: 'image/png' });
   return createAsset({ tenantId: T, orgId: ORG, name: 'a.png', contentType: 'image/png', sizeBytes: s.sizeBytes, storageRef: s.storageRef, serveToken: s.serveToken, uploadedBy: 'u', contentHash: createHash('sha256').update(Buffer.from(b64, 'base64')).digest('hex'), ...opts });
 }
 const grounded = (fidelity?: { verdictId: string; outcome: 'pass' | 'fail' | 'needs_review' }) => ({
@@ -168,9 +168,9 @@ describe('assertCreativePublishable', () => {
   });
 
   it('AI bytes that are not a library asset cannot be checked ⇒ refused; plain scratch bytes are untouched', async () => {
-    const ai = await storeMediaAsset(T, { contentBase64: PNG, contentType: 'image/png', aiOrigin: { provider: 'mock', op: 'generate' } });
+    const ai = await storeMediaAsset(T, { owner: { orgId: T }, contentBase64: PNG, contentType: 'image/png', aiOrigin: { provider: 'mock', op: 'generate' } });
     expect(await gate(ai.token)).toMatchObject({ ok: false, code: 'fidelity_unverified' });
-    const plain = await storeMediaAsset(T, { contentBase64: PNG, contentType: 'image/png' });
+    const plain = await storeMediaAsset(T, { owner: { orgId: T }, contentBase64: PNG, contentType: 'image/png' });
     expect(await gate(plain.token)).toMatchObject({ ok: true });
   });
 

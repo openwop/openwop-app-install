@@ -33,9 +33,12 @@ vi.mock('../../brand/BrandProvider.js', () => ({
   useBrand: () => ({ productName: 'Acme', logoSrc: '/mark.svg', markSrcDark: '', footerText: '' }),
 }));
 vi.mock('../../brand/BrandLogo.js', () => ({ BrandLogo: () => <svg aria-hidden="true" /> }));
-vi.mock('../../auth/SignInButton.js', () => ({ SignInButton: () => <button type="button">Sign in</button> }));
-vi.mock('../../ui/ThemeToggle.js', () => ({ ThemeToggle: () => <button type="button">Theme</button> }));
-vi.mock('../../i18n/LanguageSwitcher.js', () => ({ LanguageSwitcher: () => <select aria-label="Language" /> }));
+// The shared site header and footer (ADR 1213) are covered by
+// SiteShell.publicMenu.test.tsx; here the header is just the frame for the nav slot.
+vi.mock('../PublicShell.js', () => ({
+  SiteHeader: ({ nav }: { nav?: import('react').ReactNode }) => <div className="public-shell-header__inner">{nav}</div>,
+  SiteFooter: () => null,
+}));
 
 const { SiteShell } = await import('../SiteShell.js');
 
@@ -64,12 +67,14 @@ describe('SiteShell mobile navigation', () => {
     expect(Array.from(panel?.querySelectorAll('a') ?? []).map((link) => link.getAttribute('href')))
       .toEqual(['/circles', '/leaderboard']);
     const firstPanelLink = panel?.querySelector<HTMLElement>('a');
-    const language = panel?.querySelector<HTMLElement>('select');
+    // ADR 1213 D2 — the language select left this panel for the header menu.
+    expect(panel?.querySelector('select')).toBeNull();
+    const lastPanelLink = Array.from(panel?.querySelectorAll<HTMLElement>('a') ?? []).at(-1);
     expect(document.activeElement).toBe(firstPanelLink);
     fireEvent.keyDown(document, { key: 'Tab', shiftKey: true });
     expect(document.activeElement).toBe(more);
     fireEvent.keyDown(document, { key: 'Tab', shiftKey: true });
-    expect(document.activeElement).toBe(language);
+    expect(document.activeElement).toBe(lastPanelLink);
     fireEvent.keyDown(document, { key: 'Tab' });
     expect(document.activeElement).toBe(more);
     fireEvent.keyDown(document, { key: 'Tab' });

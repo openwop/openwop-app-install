@@ -88,7 +88,7 @@ export function validateRemoteGateResult({ requestBytes, resultBytes, gateLog,
   }
   const evidence = json(evidenceBytes, 'Hyvemind evidence');
   assert.equal(evidence.tool, 'hyvemind', 'evidence tool');
-  assert.equal(evidence.version, '0.2.0', 'evidence version');
+  assert.equal(evidence.version, '0.5.0', 'evidence version');
   assert.equal(evidence.head, request.commit, 'evidence is for another commit');
   assert.equal(evidence.treeBefore, request.tree, 'evidence initial tree');
   assert.equal(evidence.treeAfter, request.tree, 'evidence final tree');

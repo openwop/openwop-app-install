@@ -204,3 +204,65 @@ export async function readmitSubject(orgId: string, subjectKey: string, attestat
   if (!res.ok) throw await asError(res, 'readmitSubject');
   return (await res.json()) as ReadmitResult;
 }
+
+/**
+ * ADR 1170 — the admin export door: everything the subject exporters hold about
+ * this key in this workspace, saved as one JSON file. Answering it completes an
+ * open access request in the ADR 1178 log. `complete` is false when one or more
+ * stores failed to answer: the file is still saved, but it is not the whole
+ * record and the page must say so.
+ */
+export interface SubjectExportOutcome { complete: boolean; rowCount: number; failed: number }
+
+export async function exportSubjectData(orgId: string, subjectKey: string): Promise<SubjectExportOutcome> {
+  const res = await fetch(`${base(orgId)}/subjects/${encodeURIComponent(subjectKey)}/export`, fetchOpts({ headers: authedHeaders({ accept: 'application/json' }) }));
+  if (!res.ok) throw await asError(res, 'exportSubjectData');
+  const blob = await res.blob();
+  let outcome: SubjectExportOutcome = { complete: false, rowCount: 0, failed: 0 };
+  try {
+    const body = JSON.parse(await blob.text()) as { ok?: unknown; rowCount?: unknown; failed?: unknown };
+    outcome = { complete: body.ok === true, rowCount: typeof body.rowCount === 'number' ? body.rowCount : 0, failed: typeof body.failed === 'number' ? body.failed : 0 };
+  } catch { /* saved as sent; reported as not complete */ }
+  const name = /filename="([^"]+)"/.exec(res.headers.get('content-disposition') ?? '')?.[1] ?? 'subject-export.json';
+  const url = URL.createObjectURL(blob);
+  try {
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  } finally {
+    // Deferred: a revoke in the same task as the click cancels the download in some browsers.
+    setTimeout(() => URL.revokeObjectURL(url), 0);
+  }
+  return outcome;
+}
+
+/** ADR 1178 — one data-subject request in the workspace's log. `subjectKey` is
+ *  present only while the request is open; a closed one keeps only its hash. */
+export interface DsarRequestRow {
+  id: string;
+  kind: 'access' | 'erasure';
+  channel: 'self' | 'admin' | 'email';
+  subjectHash: string;
+  subjectKey?: string;
+  receivedAt: string;
+  dueAt: string;
+  status: 'open' | 'completed' | 'partial';
+  completedAt?: string;
+  outcome?: { rows?: number; failed?: number };
+  urgency: 'ok' | 'due-soon' | 'overdue' | 'closed';
+}
+
+export async function listDsarRequests(orgId: string): Promise<DsarRequestRow[]> {
+  const res = await fetch(`${base(orgId)}/dsar-requests`, fetchOpts({ headers: authedHeaders() }));
+  return (await asJson<{ requests: DsarRequestRow[] }>(res, 'listDsarRequests')).requests;
+}
+
+/** Log a request that arrived outside the app (email, post). `receivedAt` is an
+ *  ISO date; the 30-day due date counts from it. */
+export async function logDsarRequest(orgId: string, input: { kind: 'access' | 'erasure'; subjectKey: string; receivedAt?: string }): Promise<Omit<DsarRequestRow, 'urgency'>> {
+  const res = await fetch(`${base(orgId)}/dsar-requests`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify(input) }));
+  return (await asJson<{ request: Omit<DsarRequestRow, 'urgency'> }>(res, 'logDsarRequest')).request;
+}

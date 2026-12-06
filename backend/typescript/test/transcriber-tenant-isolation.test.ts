@@ -65,7 +65,7 @@ const post = (body: unknown) => fetch(`${BASE}${SEAM}`, { method: 'POST', header
 describe('RFC 0055 media-asset-url-tenant-scoped — callTranscriber tenant binding', () => {
   it('rejects a foreign tenant\'s asset url (no cross-tenant transcript)', async () => {
     // Mint an asset OWNED BY a different tenant than the request will carry.
-    const victim = await storeMediaAsset('tenant-victim-7f3a', {
+    const victim = await storeMediaAsset('tenant-victim-7f3a', { owner: { orgId: 'tenant-victim-7f3a' },
       contentBase64: Buffer.from('not-real-audio').toString('base64'),
       contentType: 'audio/mpeg',
     });
@@ -89,7 +89,7 @@ describe('RFC 0055 media-asset-url-tenant-scoped — callTranscriber tenant bind
   });
 
   it('transcribes the caller\'s OWN tenant\'s asset (positive control for the refusal above)', async () => {
-    const own = await storeMediaAsset(REQUEST_TENANT, {
+    const own = await storeMediaAsset(REQUEST_TENANT, { owner: { orgId: REQUEST_TENANT },
       contentBase64: Buffer.from('not-real-audio').toString('base64'),
       contentType: 'audio/mpeg',
     });

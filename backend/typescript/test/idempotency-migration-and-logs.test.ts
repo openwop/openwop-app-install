@@ -33,7 +33,7 @@ import { createHash } from 'node:crypto';
 import { applyMigrations, LATEST_SCHEMA_VERSION } from '../src/storage/sqlite/schema.js';
 import { legacyDbAtVersion } from './_legacyDbFixture.js';
 import { openStorage } from '../src/storage/index.js';
-import { canonicalRequestDigest, redactKey } from '../src/host/idempotentResponse.js';
+import { canonicalRequestDigest, redactKey, RUNS_IDEMPOTENT_ENDPOINT } from '../src/host/idempotentResponse.js';
 
 function tableExists(db: Database.Database, name: string): boolean {
   return !!db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name = ?`).get(name);
@@ -146,7 +146,7 @@ describe('ADR 0549 P2 — forward migration onto a real pre-ledger database', ()
       `INSERT INTO idempotent_response
          (tenant_id, endpoint_id, idempotency_key, request_digest, state, created_at, updated_at)
        VALUES (?,?,?,?,'pending',?,?)`,
-    ).run('t', 'POST:/v1/runs', 'k', 'd', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+    ).run('t', RUNS_IDEMPOTENT_ENDPOINT, 'k', 'd', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
 
     db.prepare(`UPDATE __schema_version SET version = 36 WHERE id = 1`).run();
     applyMigrations(db); // replay
@@ -209,18 +209,18 @@ describe('ADR 0549 P2 — the key and digest never reach a log in plaintext', ()
     }
 
     const s = await openStorage(':memory:');
-    const digest = canonicalRequestDigest(secretBody, 'POST:/v1/runs');
+    const digest = canonicalRequestDigest(secretBody, RUNS_IDEMPOTENT_ENDPOINT);
     const now = new Date().toISOString();
     const c = await s.claimIdempotentResponse({
-      tenantId: 't', endpoint: 'POST:/v1/runs', key, requestDigest: digest, createdAt: now, leaseMs: 90_000,
+      tenantId: 't', endpoint: RUNS_IDEMPOTENT_ENDPOINT, key, requestDigest: digest, createdAt: now, leaseMs: 90_000,
     });
     if (c.outcome !== 'claimed') throw new Error(`expected claimed, got ${c.outcome}`);
     await s.completeIdempotentResponse({
-      tenantId: 't', endpoint: 'POST:/v1/runs', key, responseStatus: 201,
+      tenantId: 't', endpoint: RUNS_IDEMPOTENT_ENDPOINT, key, responseStatus: 201,
       responseBody: '{"runId":"canary"}', updatedAt: now, claimToken: c.claimToken,
     });
     await s.releaseIdempotentResponse({
-      tenantId: 't', endpoint: 'POST:/v1/runs', key, claimToken: c.claimToken,
+      tenantId: 't', endpoint: RUNS_IDEMPOTENT_ENDPOINT, key, claimToken: c.claimToken,
     });
 
     const all = captured.join('\n');

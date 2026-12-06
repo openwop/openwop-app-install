@@ -17,10 +17,12 @@
  */
 
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { subjectScope, personSubject, type Subject } from './subject.js';
 import type { SubjectKnowledgeBinding } from './agentKnowledgeComposition.js';
 import { registerSubjectEraser } from './subjectErasure.js';
 import { subjectKeyForms } from './subjectErasureRedaction.js';
+import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 
 interface StoredBinding {
   /** Collection key `${tenantId}:${kind}:${id}` — bounds reads to one subject. */
@@ -32,6 +34,9 @@ interface StoredBinding {
 }
 
 const store = new DurableCollection<StoredBinding>('subject-knowledge', (r) => r.key);
+declareCollection('subject-knowledge', { // ADR 1169 P2
+  owner: 'host', description: 'Which knowledge-base collections and retrieval tuning one subject (a user, agent or project) has bound', tenantKey: 'id-prefix', pii: ['scope', 'key'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the binding is cleared or its subject is deleted' }, references: [{ field: 'scope', target: 'projects:project', onDelete: 'cascade' }, { field: 'collectionIds', target: 'kb:collection', onDelete: 'keep' }],
+});
 const keyOf = (tenantId: string, subject: Subject): string => `${tenantId}:${subjectScope(subject)}`;
 
 /** The subject's knowledge binding (empty when none). */
@@ -86,4 +91,25 @@ export async function eraseSubjectKnowledge(tenantId: string, subjectKey: string
  *  reference). Called from the host-erasers boot step (host/hostSubjectErasers.ts). */
 export function registerSubjectKnowledgeErasure(): void {
   registerSubjectEraser(eraseSubjectKnowledge);
+  registerSubjectExporter(exportSubjectKnowledge, { mirrors: ['eraseSubjectKnowledge'] });
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectKnowledge`, read the
+ * SAME way (a point read of the person's `user:` scope for the raw key and the
+ * re-wrapped scoped key).
+ *  - `knowledgeBindings`: the knowledge-base collections the person bound and
+ *    their retrieval tuning. The collections themselves are shareable and not
+ *    returned. Read only.
+ */
+export async function exportSubjectKnowledge(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { raw, scope } = subjectKeyForms(subjectKey);
+  const ids = new Set([raw, ...(scope.startsWith('user:') ? [scope] : [])]);
+  const out: unknown[] = [];
+  for (const id of ids) {
+    const row = await store.get(keyOf(tenantId, personSubject(id)));
+    if (row && row.tenantId === tenantId) out.push({ scope: row.scope, collectionIds: row.collectionIds, ...(row.retrieval ? { retrieval: row.retrieval } : {}) });
+  }
+  return out.length ? { knowledgeBindings: out } : {};
 }

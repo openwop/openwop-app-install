@@ -35,7 +35,7 @@ const cookieFor = (userId: string, personal: string): string =>
 const read = async (token: string, cookie?: string): Promise<number> =>
   (await fetch(`${BASE}/host/openwop-app/assets/${token}`, cookie ? { headers: { cookie } } : {})).status;
 const libraryAsset = async (orgId: string): Promise<string> => {
-  const stored = await storeMediaAsset(ws, { contentBase64: PNG, contentType: 'image/png' });
+  const stored = await storeMediaAsset(ws, { owner: { orgId: ws }, contentBase64: PNG, contentType: 'image/png' });
   await createAsset({ tenantId: ws, orgId, name: 'x.png', contentType: 'image/png', sizeBytes: stored.bytes, storageRef: stored.token, serveToken: stored.token, uploadedBy: 'u1' });
   return stored.token;
 };
@@ -76,7 +76,7 @@ describe('ADR 1122 P1c — an org-owned library asset needs access in its org', 
   it('a root-owned asset and a non-library token stay at the tenant floor', async () => {
     process.env.OPENWOP_ASSET_ACCESS = 'enforce';
     const root = await libraryAsset(ws);
-    const loose = (await storeMediaAsset(ws, { contentBase64: PNG, contentType: 'image/png' })).token;
+    const loose = (await storeMediaAsset(ws, { owner: { orgId: ws }, contentBase64: PNG, contentType: 'image/png' })).token;
     expect(await read(root, cookies.memberA)).toBe(200);
     expect(await read(loose, cookies.memberA)).toBe(200);
   });

@@ -15,6 +15,7 @@
  * success-with-empty.
  */
 import type { BundleScope } from '../../host/inMemorySurfaces.js';
+import { ownerFromRun } from '../../host/assetOwnerOfRun.js';
 import { surfaceStr as str, surfaceOptStr as optStr, type FeatureSurface } from '../../host/featureSurfaces.js';
 import { createMeshAsset, projectMeshAsset } from './meshAssets.js';
 import { exportCad, isCadExportFormat } from './cadExport.js';
@@ -119,7 +120,7 @@ export function buildCadSurface(scope: BundleScope): FeatureSurface {
       if (args.model === null || typeof args.model !== 'object' || Array.isArray(args.model)) {
         throw new OpenwopError('validation_error', '`model` must be a canvas.cad payload object.', 400, { field: 'model' });
       }
-      const result = await exportCad(tenantId, args.model as Record<string, unknown>, format);
+      const result = await exportCad(tenantId, args.model as Record<string, unknown>, format, await ownerFromRun(tenantId, scope.runId)); // ADR 1211 D4
       return { ...result };
     },
   };

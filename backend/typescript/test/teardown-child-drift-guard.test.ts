@@ -23,6 +23,7 @@
 import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
 import { applyMigrations } from '../src/storage/sqlite/schema.js';
+import { isTenantBulkTable } from '../src/storage/auditTenant.js';
 
 /** Child tables the teardown DELETEs via a run_id parent key. */
 const CASCADED_BY_RUN_ID = new Set([
@@ -52,7 +53,11 @@ describe('GEN-5 — teardown child-cascade drift guard', () => {
   it('every run_id/session_id-keyed table (no tenant_id) is cascaded or explicitly allow-listed', () => {
     const uncovered: string[] = [];
     for (const t of tables) {
-      const tenantKeyed = has(t, 'tenant_id');
+      // Introspection covers a `tenant_id` table only if the bulk operations
+      // address it by that column. The run children (ADR 1165) and the ISO-9
+      // parent-tenant tables (ADR 1185) carry an unindexed copy and are
+      // excluded (`isTenantBulkTable`), so they still need a parent cascade.
+      const tenantKeyed = has(t, 'tenant_id') && isTenantBulkTable(t);
       if (tenantKeyed) continue; // introspection covers it
       if (has(t, 'run_id') && !CASCADED_BY_RUN_ID.has(t) && !ALLOWLIST.has(t)) uncovered.push(`${t} (run_id)`);
       if (has(t, 'session_id') && !CASCADED_BY_SESSION_ID.has(t) && !ALLOWLIST.has(t)) uncovered.push(`${t} (session_id)`);

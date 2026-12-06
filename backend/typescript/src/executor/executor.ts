@@ -79,12 +79,12 @@ import type {
   NodeOutcome,
   WorkflowDefinition,
 } from './types.js';
-import type { RunRecord } from '../types.js';
+import type { EventRecord, RunRecord } from '../types.js';
 import type { ProviderPolicyResolver } from '../host/index.js';
 import { createAiProvidersAdapter, AiProviderError } from '../aiProviders/aiProvidersHost.js';
 import { createSandboxRunner } from '../host/sandboxAdapter.js';
 import { classifyTerminalFailure } from '../observability/errorRecovery.js';
-import { isSideEffectingNode, indexSourceOutcomes, ExecutionOrdinals, type SourceOutcomeIndex } from './sideEffects.js';
+import { isSideEffectingNode, indexSourceOutcomes, sourceTerminalAt, ExecutionOrdinals, type SourceOutcomeIndex } from './sideEffects.js';
 import {
   classifyRunTrigger,
   classifyWorkflowKind,
@@ -100,7 +100,8 @@ import { dispatchPackNodeIsolated } from '../host/packIsolationDispatch.js';
 import { recordForwardObligation, unwindTerminatedRun } from '../host/compensationRuntime.js';
 import { compensationTriggerFor, type TerminalCause, type CompensationTrigger } from '../host/compensationUnwind.js';
 import { createLogger } from '../observability/logger.js';
-import { buildHostSurfaceBundle, writeMemoryEntryRedacted, MEMORY_DEMO_REF } from '../host/inMemorySurfaces.js';
+import { buildHostSurfaceBundle, writeMemoryEntryRedacted, MEMORY_DEMO_REF, type BundleScope } from '../host/inMemorySurfaces.js';
+import { featureReplayAdmission } from '../host/featureContributions.js';
 import { runNamespacedBundle } from '../host/runSurfaceNamespace.js';
 import { chainIdOfDefinition } from '../host/hostEventDispatcher.js';
 import { getInstanceId } from '../host/instanceId.js';
@@ -840,7 +841,9 @@ async function runOneNodeBody(input: {
   // ADR 0998 — the RUN lane: every vector/search/nosql/blob name a node passes is
   // moved under `wf:`, so a workflow can never name a host feature's index (a
   // member's private memory, an org's KB, another member's chat search).
-  const surfaces = runNamespacedBundle(buildHostSurfaceBundle({
+  // Named so a replay admission (ADR 1151 correction) sees exactly the scope this
+  // node's own surface calls get.
+  const bundleScope: BundleScope = {
     tenantId: run.tenantId,
     ...(run.scopeId ? { scopeId: run.scopeId } : {}),
     runId: run.runId,
@@ -869,7 +872,8 @@ async function runOneNodeBody(input: {
     // launched under (re-checked against the allowlist at every call).
     ...(bundlePlanExempt ? { planExempt: true } : {}),
     ...(bundlePlanExempt && bundlePlanExemptPersonalTenant ? { planExemptPersonalTenant: bundlePlanExemptPersonalTenant } : {}),
-  }));
+  };
+  const surfaces = runNamespacedBundle(buildHostSurfaceBundle(bundleScope));
 
   // Fixture-shape input resolution. When the workflow definition's
   // `nodes[i].inputs[port]` carries a reference shape (e.g.,
@@ -1246,17 +1250,55 @@ async function runOneNodeBody(input: {
   // ADR 0341 (GC-FORK-2) — a side-effecting node must never FIRE during a
   // replay fork: reproduce the source run's recorded outcome for this
   // attempt (P3a fidelity — the Nth attempt reproduces the Nth outcome), or
-  // fail CLOSED when the source never reached it. Pure/LLM nodes keep full
-  // live re-execution (LLM calls are invocation-log-served), preserving the
-  // spec's re-execute semantics and the RFC 0041 §B divergence machinery.
+  // fail CLOSED when the source never reached it. Unsuppressed nodes retain
+  // live re-execution and conditional refusal comparison. A selected pack
+  // module's explicit side-effect role is binding, including AI (ADR 1151).
+  // ADR 1151 / ADR 0826 — current admission also precedes source projection.
+  // A historical success is not permission to use a denied current owner.
+  //
+  // ADR 0555 P1 — WHERE this node runs. Decided here and nowhere else; the
+  // refuse arm is a typed node failure, never a quiet fallback to in-process.
+  const isolationPlan = resolveIsolationPlan({ mode: isolationMode(), origin: module.packOrigin });
+  // ADR 0826 D5 — the revocation kill switch, enforced HERE because this is the
+  // one site BOTH placements pass through (the isolated lane never calls
+  // `module.execute`, so a check in the loader's wrapper would miss exactly the
+  // untrusted population — /architect A1). The module stays imported (Node cannot
+  // unload it); nothing reaches it.
+  // CORRECTED 2026-12-01 (ADR 1151 integration review): this comment used to say
+  // a replay-SERVED outcome "is unaffected, exactly as after a restart". Both
+  // halves were wrong against ADR 0826 §Replay ("revocation deliberately breaks
+  // replay of runs that used the version", ADR 0555): a warm revocation and the
+  // cold loader stub (`module.executionRefusal`) now both refuse BEFORE serving.
+  const revokedOrigin = module.packOrigin && isPackRevoked(module.packOrigin.packName, module.packOrigin.packVersion)
+    ? module.packOrigin : null;
+  const executionRefusal = revokedOrigin
+    ? { code: 'pack_revoked', message: `Pack '${revokedOrigin.packName}@${revokedOrigin.packVersion}' is revoked on this host and will not execute (ADR 0826 D5).` }
+    : module.executionRefusal ?? (isolationPlan.kind === 'refuse'
+      ? { code: isolationPlan.code, message: isolationPlan.message } : null);
   let replayServed: NodeOutcome | null = null;
-  if (input.sourceOutcomes && isSideEffectingNode(nodeRef.typeId, module)) {
+  // Executor-owned fact: set only from an actual matching source terminal.
+  // It is not a flag a pack or workflow can return to suppress comparison.
+  // An OPTIMISATION, not a guard (ADR 1151 sabotage table): a served terminal IS
+  // the same-n source terminal, so the comparison below would be same-kind anyway;
+  // skipping it avoids draining the source log.
+  let matchedSourceTerminal = false;
+  if (input.sourceOutcomes && !executionRefusal && isSideEffectingNode(nodeRef.typeId, module)) {
     // ADR 0772 D2 — keyed on `(sourceRunId, nodeId, n)` (replay.md §Suppression
     // rule 2), never on the per-body retry attempt: that counter restarts on
     // every resume and at a fork's first live execution.
     const n = executionOrdinal ?? input.attempt ?? 1;
     const recorded = input.sourceOutcomes.get(nodeRef.nodeId)?.get(n);
-    if (recorded?.kind === 'completed') {
+    // ADR 1151 correction (2026-12-02) — "current admission precedes source
+    // projection" also binds a FEATURE's current state: a node whose owning
+    // feature registered a replay admission (ADR 0954 D4: an erased lead) is asked
+    // BEFORE any recorded terminal is served. Anything but an explicit admit fails
+    // the node closed with a typed error: never served, never run live.
+    const admissionRefusal = await replayAdmissionRefusal({ run, nodeId: nodeRef.nodeId, typeId: nodeRef.typeId, scope: bundleScope });
+    if (admissionRefusal) {
+      replayServed = { status: 'failure', error: admissionRefusal };
+      recordReplayServed('admission-refused');
+    } else if (recorded?.kind === 'completed') {
+      matchedSourceTerminal = true;
       replayServed = { status: 'success', outputs: recorded.outputs ?? {} };
       recordReplayServed('recorded-success');
       // ADR 0964 D1 — reproduce run state the live execution wrote outside its
@@ -1270,6 +1312,7 @@ async function runOneNodeBody(input: {
         }
       }
     } else if (recorded?.kind === 'failed' && recorded.error) {
+      matchedSourceTerminal = true;
       replayServed = { status: 'failure', error: recorded.error };
       recordReplayServed('recorded-failure');
     } else {
@@ -1304,18 +1347,6 @@ async function runOneNodeBody(input: {
     // ADR 1002 D4 — where a replay fork's agent tools read recorded results.
     ...(input.replayInvocationsFromRunId ? { replaySourceRunId: input.replayInvocationsFromRunId } : {}),
   };
-  // ADR 0555 P1 — WHERE this node runs. Decided here and nowhere else; the
-  // refuse arm is a typed node failure, never a quiet fallback to in-process.
-  const isolationPlan = resolveIsolationPlan({ mode: isolationMode(), origin: module.packOrigin });
-  // ADR 0826 D5 — the revocation kill switch, enforced HERE because this is the
-  // one site BOTH placements pass through (the isolated lane never calls
-  // `module.execute`, so a check in the loader's wrapper would miss exactly the
-  // untrusted population — /architect A1). The module stays imported (Node cannot
-  // unload it); nothing reaches it. A replay-SERVED outcome executes no code and
-  // is unaffected, exactly as after a restart, when the loader stubs the pack.
-  const revokedOrigin = module.packOrigin && isPackRevoked(module.packOrigin.packName, module.packOrigin.packVersion)
-    ? module.packOrigin
-    : null;
   try {
     // ADR 0531 — establish the run-scoped effect context around EVERY node
     // execution (live and replay alike, so an absent context unambiguously
@@ -1335,7 +1366,7 @@ async function runOneNodeBody(input: {
     // Suspends by throwing a `SuspendSignal` (the catch below records it like any
     // other interrupt); a decline/expiry is a typed `CredentialGateError`. Never on
     // a replay-served outcome, which reproduces what the original run recorded.
-    const oauthDeclaration = replayServed || revokedOrigin ? null : nodeOAuthDeclarationOf(nodeRef.config);
+    const oauthDeclaration = replayServed || executionRefusal ? null : nodeOAuthDeclarationOf(nodeRef.config);
     if (oauthDeclaration) {
       await runCredentialGate({
         runId: run.runId,
@@ -1347,12 +1378,8 @@ async function runOneNodeBody(input: {
         emit: (type, payload) => ctx.emit(type, payload),
       });
     }
-    outcome = replayServed ?? (
-      revokedOrigin
-        ? { status: 'failure', error: { code: 'pack_revoked', message: `Pack '${revokedOrigin.packName}@${revokedOrigin.packVersion}' is revoked on this host and will not execute (ADR 0826 D5).` } }
-        : isolationPlan.kind === 'refuse'
-        ? { status: 'failure', error: { code: isolationPlan.code, message: isolationPlan.message } }
-        : isolationPlan.kind === 'isolate'
+    outcome = executionRefusal ? { status: 'failure', error: executionRefusal } : replayServed ?? (
+      isolationPlan.kind === 'isolate'
           ? await dispatchPackNodeIsolated({
               ctx,
               module,
@@ -1471,7 +1498,7 @@ async function runOneNodeBody(input: {
   }
 
   async function checkReplayDivergence(replayKind: 'valid' | 'refusal'): Promise<DivergenceResult> {
-    if (!phase4Enabled || !isReplayFork || run.parentRunId === undefined) {
+    if (matchedSourceTerminal || !phase4Enabled || !isReplayFork || run.parentRunId === undefined) {
       return { diverged: false };
     }
     // Refusal-divergence only applies to LLM-emitting nodes. Non-LLM
@@ -1481,31 +1508,19 @@ async function runOneNodeBody(input: {
     if (!isLlmNodeTypeId(nodeRef.typeId)) {
       return { diverged: false };
     }
-    // Look up the source run's events at the same nodeId. Two cases:
-    //   - source has `envelope.refusal` for nodeId → originalKind = 'refusal'
-    //   - source has `node.completed` for nodeId AND this node is an
-    //     LLM-family node → originalKind = 'valid' (LLM nodes that
-    //     terminate `completed` did so by accepting an envelope per
-    //     `core.ai.*` / `core.llm.*` semantics; the `envelope.refusal`
-    //     path throws AiProviderError and surfaces as `node.failed`).
-    //   - neither → undefined (this LLM node didn't dispatch in the
-    //     source run; nothing to compare against; conservative no-divergence).
+    // Compare the SAME execution n used by source suppression. An unpaired
+    // refusal marker is not a terminal, and another execution's completion is
+    // not evidence for this one. Keep the matched terminal's provenance.
     try {
-      const sourceEvents = await storage.listEvents(run.parentRunId);
-      const refusalForNode = sourceEvents.find(
-        (e) => e.type === 'envelope.refusal' && e.nodeId === nodeRef.nodeId,
-      );
-      const completionForNode = sourceEvents.find(
-        (e) => e.type === 'node.completed' && e.nodeId === nodeRef.nodeId,
-      );
-      const sourceKind: 'valid' | 'refusal' | undefined = refusalForNode
-        ? 'refusal'
-        : completionForNode
-          ? 'valid'
-          : undefined;
-      if (sourceKind === undefined) return { diverged: false }; // can't tell — no envelope event in source
+      const sourceEvents = await drainRunEvents(storage, run.parentRunId);
+      const sentinel = sourceTerminalAt(sourceEvents, nodeRef.nodeId, executionOrdinal ?? input.attempt ?? 1);
+      const payload = sentinel?.payload;
+      const error = payload && typeof payload === 'object' && !Array.isArray(payload) && 'error' in payload ? payload.error : undefined;
+      const sourceKind = sentinel?.type === 'node.completed' ? 'valid'
+        : sentinel?.type === 'node.failed' && error && typeof error === 'object' && 'code' in error && error.code === 'envelope_refusal'
+          ? 'refusal' : undefined;
+      if (sourceKind === undefined) return { diverged: false }; // unrelated failure/open/orphan: no envelope evidence
       if (sourceKind === replayKind) return { diverged: false }; // same kind — no divergence
-      const sentinel = refusalForNode ?? completionForNode;
       const result: DivergenceResult = {
         diverged: true,
         originalKind: sourceKind,
@@ -1879,6 +1894,8 @@ export function executeRun(
   rawDefinition: WorkflowDefinition,
   options: ExecuteRunOptions = {},
 ): Promise<ExecuteRunResult> {
+  // ADR 1189 (ISO-5) — the run's database transactions carry the run's tenant
+  // (`app.tenant_id`), whichever request or daemon launched it.
   return runUnderWorkerContract(async () => {
     try {
       return await executeRunInner(storage, run, rawDefinition, options);
@@ -1898,7 +1915,7 @@ export function executeRun(
       }
       throw err;
     }
-  });
+  }, { tenantId: run.tenantId });
 }
 
 /** How long a RESUME waits for the execution it succeeds to return (ADR 0740). */
@@ -3159,10 +3176,14 @@ async function executeRunBody(input: ExecuteRunBodyInput): Promise<ExecuteRunRes
    * can run without external input.
    */
   while (true) {
+    // ADR 0585 correction: a known former owner cannot decide a deadline terminal.
+    if (hasLostDispatchLease(run.runId)) return await abandonLostLease();
     // RFC 0058 — trip the wall-clock bound before scheduling more work.
     if (deadlineTripped || isRunDurationBreached(Date.now(), runDeadlineAt)) return await breachRunDuration();
 
     await renewDispatchLeaseIfDue();
+    // Renewal itself may have discovered loss; do not enter another await.
+    if (hasLostDispatchLease(run.runId)) return await abandonLostLease();
 
     // ADR 0632 — the PAUSE drain point. A pause request (in-process, or the
     // durable copy on the run row when another instance took the request)
@@ -3170,6 +3191,9 @@ async function executeRunBody(input: ExecuteRunBodyInput): Promise<ExecuteRunRes
     // flight the run transitions to `paused` with its ready set recorded, and
     // this process returns — resume re-enters through `executeRun`.
     const pauseReq = runPauseRequest(run.runId) ?? await readPersistedPauseRequest(storage, run.runId);
+    // Renewal/persisted-pause reads yielded: recheck before pause or terminal
+    // disposition writes, including a drained task that stopped on lease loss.
+    if (hasLostDispatchLease(run.runId)) return await abandonLostLease();
     // ADR 0772 D4 (`RRWF-8`) — and no retry backoff pending. A node waiting on
     // its retry timer is still `running` (popped, never re-queued), so pausing
     // then persisted it `running` and nothing ever re-popped it after `:resume`:
@@ -3256,6 +3280,9 @@ async function executeRunBody(input: ExecuteRunBodyInput): Promise<ExecuteRunRes
       if (timer) clearTimeout(timer);
       if (beat) clearTimeout(beat);
       armRetrySignal(); // consumed-or-not, re-arm for the next wait
+      // The wait may have completed because the active node lost its lease.
+      // That known loss outranks a concurrently observed duration timeout.
+      if (hasLostDispatchLease(run.runId)) return await abandonLostLease();
       if (timedOut) return await breachRunDuration();
       continue;
     }
@@ -3276,8 +3303,8 @@ async function executeRunBody(input: ExecuteRunBodyInput): Promise<ExecuteRunRes
 
 /** Every event of `runId`, oldest first — the adapters cap `listEvents` at
  *  1000/page, so this drains in batches. */
-async function drainRunEvents(storage: Storage, runId: string): Promise<{ type: string; nodeId?: string; payload: unknown }[]> {
-  const out: { type: string; nodeId?: string; payload: unknown }[] = [];
+async function drainRunEvents(storage: Storage, runId: string): Promise<EventRecord[]> {
+  const out: EventRecord[] = [];
   let fromSeq = -1;
   for (;;) {
     const batch = await storage.listEvents(runId, { fromSeq, limit: 1000 });
@@ -3823,4 +3850,25 @@ function scrubResumeValue(value: unknown, dataKeys: readonly string[] | undefine
     out[k] = dataKeys.includes(k) ? stripKnownRunSecrets(v) : sanitizeFreeTextDeep(stripSecretsFromPersisted(v));
   }
   return out;
+}
+
+/**
+ * ADR 1151 correction (2026-12-02) — the pre-serve replay admission. `null` means
+ * admitted (or no feature registered one for this typeId). A refusal, a throw, or
+ * an answer that is not exactly `{ admitted: true }` / a typed refusal fails the
+ * node CLOSED: the caller records the returned error as the node's failure.
+ */
+export async function replayAdmissionRefusal(input: { run: RunRecord; nodeId: string; typeId: string; scope: BundleScope }): Promise<{ code: string; message: string } | null> {
+  const admission = featureReplayAdmission(input.typeId);
+  if (!admission) return null;
+  let verdict: unknown;
+  try {
+    verdict = await admission(input);
+  } catch (err) {
+    return { code: 'replay_admission_failed', message: `Replay admission for '${input.typeId}' failed: ${err instanceof Error ? err.message : String(err)}` };
+  }
+  if (verdict && typeof verdict === 'object' && (verdict as { admitted?: unknown }).admitted === true) return null;
+  const v = verdict as { admitted?: unknown; code?: unknown; message?: unknown } | null | undefined;
+  if (v && v.admitted === false && typeof v.code === 'string' && v.code && typeof v.message === 'string') return { code: v.code, message: v.message };
+  return { code: 'replay_admission_failed', message: `Replay admission for '${input.typeId}' gave no valid answer; the replay fails closed.` };
 }

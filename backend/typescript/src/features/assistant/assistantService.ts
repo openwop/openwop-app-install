@@ -16,6 +16,7 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { DurableCollection, hostExtStorage } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { createCard, deleteCard, getBoard, getCard, getPersonalBoard, type KanbanCard } from '../../host/kanbanService.js';
 import { deadlineProximityOf, priorityScore, scoreToCardPriority, PRIORITY_PROFILES } from './prioritization.js';
 import { createLogger } from '../../observability/logger.js';
@@ -275,10 +276,25 @@ export function isCommitmentRow(parsed: unknown): Commitment | null {
 // precedent — the erasure seam must not widen six public surfaces). Those two
 // declarations MUST stay identical; `test/assistant-erasure.test.ts` asserts it.
 const commitments = new DurableCollection<Commitment>('assistant:commitment', (c) => c.commitmentId, isCommitmentRow, (c) => c.tenantId);
+declareCollection('assistant:commitment', { // ADR 1169 P2
+  owner: 'assistant', description: 'A commitment the executive assistant extracted or recorded: owner, description, due date, status, extraction confidence, the source it came from and the kanban card it projects to', tenantKey: 'indexed', pii: ['owner', 'description', 'source'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the commitment' },
+});
 const decisions = new DurableCollection<Decision>('assistant:decision', (d) => d.decisionId, undefined, (d) => d.tenantId);
+declareCollection('assistant:decision', { // ADR 1169 P2
+  owner: 'assistant', description: 'A recorded decision: statement, who decided, rationale, the source it came from and the decision it supersedes', tenantKey: 'indexed', pii: ['decidedBy', 'statement', 'rationale', 'source'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the product has no delete path; removed by tenant teardown' },
+});
 const meetings = new DurableCollection<Meeting>('assistant:meeting', (m) => m.meetingId, undefined, (m) => m.tenantId);
+declareCollection('assistant:meeting', { // ADR 1169 P2
+  owner: 'assistant', description: 'A meeting the assistant tracks: calendar event id, title, times, attendees, prep brief and transcript links, and the decisions and commitments it produced', tenantKey: 'indexed', pii: ['attendees', 'title', 'transcriptKbDocId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the product has no delete path; removed by tenant teardown' },
+});
 const stakeholders = new DurableCollection<StakeholderProfile>('assistant:stakeholder', (s) => s.stakeholderId, undefined, (s) => s.tenantId);
+declareCollection('assistant:stakeholder', { // ADR 1169 P2
+  owner: 'assistant', description: 'A stakeholder profile: the person, importance, intended contact cadence, last meaningful contact and notes', tenantKey: 'indexed', pii: ['person', 'notes'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the product has no delete path; removed by subject erasure or tenant teardown' },
+});
 const pendingActions = new DurableCollection<PendingAction>('assistant:pending-action', (a) => a.actionId, undefined, (a) => a.tenantId);
+declareCollection('assistant:pending-action', { // ADR 1169 P2
+  owner: 'assistant', description: 'An outbound action the assistant drafted for approval: kind, payload, draft text, status, risk, reason, sources, recipient change, its approval and the users who edited or approved it', tenantKey: 'indexed', pii: ['payload', 'draft', 'recipientDiff', 'approvedByUserId', 'editedByUserId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept as the record of what was drafted and how it was decided; never deleted' },
+});
 
 // ─── commitment secondary indexes (ADR 0029, pulled forward with T2) ────────
 //
@@ -307,7 +323,13 @@ interface CommitmentIndexRow {
 }
 
 const commitmentsByTenant = new DurableCollection<CommitmentIndexRow>('assistant:commitment:by-tenant', (r) => r.ixId);
+declareCollection('assistant:commitment:by-tenant', { // ADR 1169 P2
+  owner: 'assistant', description: 'The per-tenant index row of one commitment', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept while its commitment exists; deleted with it' }, references: [{ field: 'commitmentId', target: 'assistant:commitment', onDelete: 'cascade' }],
+});
 const commitmentsByStatus = new DurableCollection<CommitmentIndexRow>('assistant:commitment:by-status', (r) => r.ixId);
+declareCollection('assistant:commitment:by-status', { // ADR 1169 P2
+  owner: 'assistant', description: 'The per-tenant, per-status index row of one commitment', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'moved on each status change; deleted with its commitment' }, references: [{ field: 'commitmentId', target: 'assistant:commitment', onDelete: 'cascade' }],
+});
 
 const tenantIxIdOf = (tenantId: string, commitmentId: string): string => `${tenantId}:${commitmentId}`;
 const statusIxIdOf = (tenantId: string, status: CommitmentStatus, commitmentId: string): string =>

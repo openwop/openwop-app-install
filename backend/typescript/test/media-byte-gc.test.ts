@@ -36,7 +36,7 @@ afterAll(async () => { await new Promise<void>((res) => server.close(() => res()
 const PNG = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').toString('base64');
 
 async function storedWithRow(name: string): Promise<{ storageRef: string; assetId: string }> {
-  const stored = await mediaStorage.put(T, { contentBase64: PNG + Buffer.from(name).toString('base64'), contentType: 'image/png' });
+  const stored = await mediaStorage.put(T, { owner: { orgId: T }, contentBase64: PNG + Buffer.from(name).toString('base64'), contentType: 'image/png' });
   const asset = await createAsset({
     tenantId: T, orgId: ORG, name, contentType: 'image/png',
     sizeBytes: stored.sizeBytes, storageRef: stored.storageRef, serveToken: stored.serveToken, uploadedBy: 'u-1',
@@ -47,8 +47,8 @@ async function storedWithRow(name: string): Promise<{ storageRef: string; assetI
 describe('ADR 0579 — the orphan sweep', () => {
   it('reclaims an ORPHAN past grace; live bytes and fresh orphans survive', async () => {
     const live = await storedWithRow('live.png');
-    const freshOrphan = await mediaStorage.put(T, { contentBase64: PNG + 'ZnJlc2g=', contentType: 'image/png' });
-    const oldOrphan = await mediaStorage.put(T, { contentBase64: PNG + 'b2xk', contentType: 'image/png' });
+    const freshOrphan = await mediaStorage.put(T, { owner: { orgId: T }, contentBase64: PNG + 'ZnJlc2g=', contentType: 'image/png' });
+    const oldOrphan = await mediaStorage.put(T, { owner: { orgId: T }, contentBase64: PNG + 'b2xk', contentType: 'image/png' });
 
     // Sweep "now": the old orphan is only reclaimable once past grace — simulate
     // by sweeping at now + 8 days (the seam takes `now`; no clock mocking).
@@ -73,7 +73,7 @@ describe('ADR 0579 — the orphan sweep', () => {
     // environments-purger lesson repeating).
     process.env.OPENWOP_MEDIA_ORPHAN_GRACE_MS = '0';
     try {
-      const orphan = await mediaStorage.put(T, { contentBase64: PNG + 'cGlp', contentType: 'image/png' });
+      const orphan = await mediaStorage.put(T, { owner: { orgId: T }, contentBase64: PNG + 'cGlp', contentType: 'image/png' });
       const pii = await purgeRetained(T, 'confidential-pii', '2099-01-01T00:00:00.000Z');
       expect(pii.find((r) => r.feature === 'media')?.deleted ?? 0).toBe(0);
       expect((await mediaStorage.listRefs(T)).map((r) => r.storageRef)).toContain(orphan.storageRef); // survived the WRONG classification

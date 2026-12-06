@@ -25,6 +25,7 @@
  */
 
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 
 /** A pending claim older than this is treated as crash-abandoned and may be
  *  reclaimed by a retry. Bounds the window in which a crashed exchange wedges a
@@ -46,6 +47,9 @@ const claims = new DurableCollection<ExchangeClaim>(
   'chat:exchange-idem',
   (c) => `${c.tenantId}:${c.conversationId}:${c.exchangeKey}`,
 );
+declareCollection('chat:exchange-idem', { // ADR 1169 P2
+  owner: 'host', description: 'The idempotency claim of one chat exchange: the client exchange key, pending or committed, and the turn indexes it produced', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'no time limit; deleted with its conversation' }, references: [{ field: 'conversationId', target: 'chat:conversation', onDelete: 'cascade' }],
+});
 
 export type ClaimOutcome =
   | { outcome: 'claimed' }

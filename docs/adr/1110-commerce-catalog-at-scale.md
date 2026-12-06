@@ -316,6 +316,21 @@ recall without the description-only products (1).
   catalog (no collection scope), discovery adds products that only recall found, scored on
   their recall rank alone, so a description match still reaches the storefront search where
   the vector store runs. Inside a collection the set stays the collection's.
+
+  > **CORRECTED 2026-11-27 (#6217, `TST-OAT-2`): those products had no relevance floor.**
+  > Neither vector backend applies a score threshold, so every recall id outside the
+  > lexical set joined, and a query listed up to 96 unrelated products after its matches
+  > and counted them in `total` (reproduced on `2258d2aedb`: 'jacket' returned all six
+  > products of an org with one jacket). A semantic-only product now joins only at a
+  > cosine of at least `DEFAULT_SEMANTIC_EXTRA_MIN_SCORE` = 0.05, which
+  > `OPENWOP_DISCOVERY_SEMANTIC_MIN_SCORE` overrides. MEASURED with the local embedder on
+  > both seeded catalogs (every catalog token and product name as a query, 3,656 pairs):
+  > 98 % of the 3,274 unrelated pairs score exactly 0 and the weakest positive real match 0.12.
+  > Unrelated pairs that share a hash bucket score up to 0.57, and no floor removes those
+  > without dropping real matches; that is a property of the hashed embedder, not of the
+  > floor. The floor applies only to semantic-only products: the RRF ranking of lexical
+  > matches is unchanged. Witness: `test/product-semantic-recall.test.ts` (the issue's
+  > fixture, plus the env override).
 - **A page that ends at the slice's last row returns no cursor**, so a caller never pages
   into an empty page (found by the route test).
 - **The ADR 1098 reader census matched the old reader names only**, so files reading through

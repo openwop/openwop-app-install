@@ -24,6 +24,10 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { bootPlanningApp, makeClient, enableToggle, uniqEmail } from './planningHarness.js';
 import { boundParamConflicts } from '../src/host/chainParamBinding.js';
 
+/** `POST /host/openwop-app/workflows/from-chain` answers `{ workflowId, … }` (routes/workflows.ts); the
+ *  other two arms are the fallbacks this test reads, absent on this host. */
+interface FromChainBody { workflowId: string }
+
 let BASE = '';
 let close: () => Promise<void>;
 const H = '/host/openwop-app';
@@ -39,14 +43,14 @@ async function boundCopy() {
   const tenantId = `org:cc5-${Date.now()}`;
   const owner = makeClient(() => BASE);
   expect((await owner.post(`${H}/test/login`, { email: uniqEmail('cc5'), tenantId })).status).toBe(201);
-  const inst = await owner.post(`${H}/workflows/from-chain`, { chainId: CHAIN, params: { briefId: 'brief-KT' } });
+  const inst = await owner.post<FromChainBody>(`${H}/workflows/from-chain`, { chainId: CHAIN, params: { briefId: 'brief-KT' } });
   expect(inst.status, JSON.stringify(inst.body)).toBe(201);
-  const workflowId = (inst.body.workflowId ?? inst.body.workflow?.workflowId ?? inst.body.id) as string;
+  const workflowId = inst.body.workflowId;
   expect(typeof workflowId).toBe('string');
   return { owner, workflowId };
 }
 const run = (c: ReturnType<typeof makeClient>, workflowId: string, inputs: Record<string, unknown>) =>
-  c.post('/runs', { workflowId, inputs, metadata: { launch: 'draft' } });
+  c.post<{ details?: Record<string, unknown> }>('/runs', { workflowId, inputs, metadata: { launch: 'draft' } });
 
 describe('CC-CHAIN-5 — run inputs vs a chain-bound parameter', () => {
   it('a different briefId is refused at run creation, naming the parameter and both values', async () => {

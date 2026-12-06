@@ -44,6 +44,13 @@ describe('stripAdopter — the rewrite', () => {
     expect(out).not.toContain('/src/adopter/');
   });
 
+  it('also points the adopter chrome glob (knownPathCollisions) at a directory that cannot exist', () => {
+    const code = "import.meta.glob('/src/adopter/chrome/knownPathCollisions.ts', { eager: true })";
+    const out = stripAdopter(code, '/r/src/chrome/features.tsx');
+    expect(out).toBe(`import.meta.glob('${NO_ADOPTER_DIR}knownPathCollisions.ts', { eager: true })`);
+    expect(out).not.toContain('/src/adopter/');
+  });
+
   it('rewrites every adopter literal in a module, whatever the quote', () => {
     const code = 'import.meta.glob("/src/adopter/features/*/a.ts"); import.meta.glob(`/src/adopter/features/*/b.ts`);';
     expect(stripAdopter(code, '/r/src/x.ts')).not.toContain('/src/adopter/');

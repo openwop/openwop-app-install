@@ -1,8 +1,8 @@
 {
   "name": "core.openwop.connections.meta-ads",
-  "version": "1.2.1",
+  "version": "1.4.1",
   "kind": "connection",
-  "description": "Meta (Facebook/Instagram) Ads connection pack — OAuth2 provider for the Meta Marketing API. Reach is `openapi`: the manifest declares the global Meta OAuth hosts and points at the Marketing API reference, consumed by the core.openwop.http nodes. Carries NO secret; the operator supplies the app id/secret host-side. An available provider (the parallel ad platform to google-ads); one of the three ad platforms Campaign Studio syncs.",
+  "description": "Meta (Facebook/Instagram) Ads connection pack \u2014 OAuth2 provider for the Meta Marketing API. Reach is `openapi`: the manifest declares the global Meta OAuth hosts and points at the Marketing API reference, consumed by the core.openwop.http nodes. Carries NO secret; the operator supplies the app id/secret host-side. An available provider (the parallel ad platform to google-ads); one of the three ad platforms Campaign Studio syncs. Its `social.publish` group (ADR 0953 D2) lets Campaign Studio post to a client's Facebook Page; it is consented separately, so an ads-only connection never gains publish rights. Signs in through Meta (ADR 1204): the host swaps the code for a long-lived user token, records only the permissions the person granted, and expires the connection at the earlier of the token's and the data-access window's end.",
   "license": "Apache-2.0",
   "engines": {
     "openwop": ">=1.0.0 <3.0.0"
@@ -13,11 +13,11 @@
     "category": "marketing",
     "auth": {
       "kind": "oauth2",
-      "authFlow": "manual",
+      "authFlow": "pkce",
       "scopeModel": "groups",
       "endpoints": {
-        "authorize": "https://www.facebook.com/v25.0/dialog/oauth",
-        "token": "https://graph.facebook.com/v25.0/oauth/access_token"
+        "authorize": "https://www.facebook.com/v27.0/dialog/oauth",
+        "token": "https://graph.facebook.com/v27.0/oauth/access_token"
       },
       "scopes": {
         "read": [
@@ -44,6 +44,15 @@
             "label": "Manage product catalogs",
             "scopes": [
               "catalog_management"
+            ]
+          },
+          {
+            "key": "social.publish",
+            "label": "Post to your Facebook Pages",
+            "scopes": [
+              "pages_manage_posts",
+              "pages_read_engagement",
+              "pages_show_list"
             ]
           }
         ]

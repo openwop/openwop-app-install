@@ -28,10 +28,13 @@
  */
 
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { createLogger } from '../observability/logger.js';
 import type { Storage } from '../storage/storage.js';
 import type { RunRecord } from '../types.js';
-import { listEvalSets, type WorkflowEvalSet } from './workflowEvalSets.js';
+import { listEvalSets, onEvalSetDeleted, type WorkflowEvalSet } from './workflowEvalSets.js';
+import { onWorkflowDeleted, onWorkflowForked } from './workflowsRegistry.js';
+import { moveKeyedRows } from './forkRepoint.js';
 import { collectRunEvidence, evaluateAssertions, type EvalJudge } from './workflowEvalRunner.js';
 import { tenantEvalJudge } from './workflowEvalJudge.js';
 import { resolveOne } from './featureToggles/service.js';
@@ -101,12 +104,18 @@ const buckets = new DurableCollection<OnlineEvalBucket>(
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('workflow:eval-online', { // ADR 1169 P2
+  owner: 'host', description: 'The online eval counts of one eval set on one UTC day of production runs: evaluated, passed, failed, judged and skipped, with up to ten failing run ids', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'count-capped: the newest 35 day rows per eval set are kept, older ones deleted' }, references: [{ field: 'evalSetId', target: 'workflow:eval-set', onDelete: 'cascade' }, { field: 'workflowId', target: 'wfreg', onDelete: 'cascade' }],
+});
 const judgeCaps = new DurableCollection<JudgeCapRow>(
   'workflow:eval-online-judgecap',
   (r) => r.key,
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('workflow:eval-online-judgecap', { // ADR 1169 P2
+  owner: 'host', description: 'The number of LLM judge runs one tenant used on one UTC day, enforcing the daily judge cap', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 1 },
+});
 
 const bucketKey = (tenantId: string, workflowId: string, evalSetId: string, day: string): string =>
   `${tenantId}:${encodeURIComponent(workflowId)}:${evalSetId}:${day}`;
@@ -319,3 +328,35 @@ export async function listOnlineBuckets(tenantId: string, workflowId: string, ev
   return (await buckets.listByPrefix(setBucketPrefix(tenantId, workflowId, evalSetId)))
     .sort((a, b) => a.day.localeCompare(b.day));
 }
+
+/* ── cascades ───────────────────────────────────────────────────────────── */
+
+// Grade-data (catalog batch 7): the day buckets outlived their eval set and their
+// workflow. Nothing deleted them, so a deleted eval set's counts stayed in the
+// store forever, and a later eval set reusing the id would have read them back.
+onEvalSetDeleted(async (tenantId, workflowId, evalSetId) => {
+  for (const r of await buckets.listByPrefix(setBucketPrefix(tenantId, workflowId, evalSetId))) await buckets.delete(r.key);
+});
+
+// Grade-workflows (ADR 1182): the buckets must follow their eval sets on a fork.
+// The `workflow:eval-set` hook re-keys the sets to the fork's id, so the
+// eval-set delete cascade above then lists buckets under the FORK id. Buckets
+// left under the old id would be the exact orphan that cascade exists to stop.
+// Mirrors the eval-set hook: same tenant-scoped prefix, same row filter, same
+// insert-if-absent-then-delete move.
+onWorkflowForked('workflow:eval-online', async (tenantId, from, to) => {
+  const rows = (await buckets.listByPrefix(`${tenantId}:${encodeURIComponent(from)}:`))
+    .filter((r) => r.workflowId === from && r.tenantId === tenantId);
+  return moveKeyedRows(buckets, rows, (r) => r.key, (r) => ({
+    ...r,
+    workflowId: to,
+    key: bucketKey(tenantId, to, r.evalSetId, r.day),
+  }));
+});
+
+onWorkflowDeleted(async (workflowId, tenantIds) => {
+  const rows = tenantIds && tenantIds.length > 0
+    ? (await Promise.all(tenantIds.map((t) => buckets.listByPrefix(`${t}:${encodeURIComponent(workflowId)}:`)))).flat()
+    : await buckets.list();
+  for (const r of rows) if (r.workflowId === workflowId) await buckets.delete(r.key);
+});

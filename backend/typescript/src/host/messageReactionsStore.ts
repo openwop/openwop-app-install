@@ -19,8 +19,10 @@
  * pagination lands, reactions page with the message window since messageId is
  * in the key).
  */
+import { declareCollection } from './dataCatalog.js';
 import { DurableCollection } from './hostExtPersistence.js';
 import { registerSubjectEraser } from './subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 import { subjectKeyForms } from './subjectErasureRedaction.js';
 
 /** The curated reaction vocabulary (ADR 0195 D3) — bounded server-side so the
@@ -48,6 +50,11 @@ const reactions = new DurableCollection<MessageReaction>(
   'chat:message-reactions',
   (r) => `${r.tenantId}:${r.conversationId}:${r.messageId}:${r.subjectRef}:${r.emoji}`,
 );
+declareCollection('chat:message-reactions', { // ADR 1169 P2
+  owner: 'host', description: 'One emoji reaction by one person on one chat message', tenantKey: 'id-prefix', pii: ['subjectRef'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept with the conversation; removed when the reactor is erased' },
+  references: [{ field: 'conversationId', target: 'chat:conversation', onDelete: 'cascade' }],
+});
+
 
 /** Idempotent add — re-reacting with the same emoji is a no-op overwrite. */
 export async function addReaction(r: Omit<MessageReaction, 'reactedAt'>): Promise<void> {
@@ -123,4 +130,13 @@ export async function eraseSubjectReactions(tenantId: string, subjectKey: string
  *  reference). Called from the host-erasers boot step (host/hostSubjectErasers.ts). */
 export function registerReactionsErasure(): void {
   registerSubjectEraser(eraseSubjectReactions);
+  registerSubjectExporter(exportSubjectReactions, { mirrors: ['eraseSubjectReactions'] });
+}
+
+/** ADR 1170 — the subject's own reactions: exactly the rows the eraser deletes. */
+export async function exportSubjectReactions(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const rows = (await reactions.listByPrefix(`${tenantId}:`)).filter((r) => forms.has(r.subjectRef));
+  return rows.length ? { messageReactions: rows } : {};
 }

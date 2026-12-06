@@ -32,6 +32,10 @@ export interface StorageKeySpec {
   readonly cls: DataClass;
   /** Human note for STORAGE.md / audits. */
   readonly note: string;
+  /** ADR 1171 — a `content`/`ref` key that the sign-out sweep must KEEP, with
+   *  the reason. Only for data with no server copy, where removing it on
+   *  sign-out would destroy it; such keys must be subject-scoped and stamped. */
+  readonly keepOnSignOut?: string;
 }
 
 /**
@@ -55,8 +59,8 @@ export const STORAGE_KEYS = {
 
   chatSession: { key: 'openwop-app.chat.session', area: 'local', cls: 'content', note: 'current chat thread (cold-start cache)' },
   chatSessionsIndex: { key: 'openwop-app.chat.sessions-index', area: 'local', cls: 'content', note: 'session header index for History drawer' },
-  promptsUser: { key: 'openwop-app.prompts.user', area: 'local', cls: 'content', note: 'user-authored prompts' },
-  builderWorkflows: { key: 'openwop-app.builder.workflows', area: 'local', cls: 'content', note: 'draft workflows' },
+  promptsUser: { key: 'openwop-app.prompts.user', area: 'local', cls: 'content', note: 'user-authored prompts', keepOnSignOut: 'browser-only: no server copy; subject-scoped and stamped (ADR 0434)' },
+  builderWorkflows: { key: 'openwop-app.builder.workflows', area: 'local', cls: 'content', note: 'draft workflows', keepOnSignOut: 'browser-only on an in-memory host; subject-scoped and stamped (ADR 0434)' },
 
   networkRecorder: { key: 'openwop.networkRecorder.v1', area: 'session', cls: 'diag', note: 'credential-redacted traffic mirror; tab-scoped; prod-default-off' },
   lastSuccessAt: { key: 'openwop-app.lastSuccessAt', area: 'local', cls: 'diag', note: 'cold-start warm-window hint (timestamp)' },
@@ -367,4 +371,82 @@ export function __resetStorageSubjectForTest(): void {
   currentSubject = null;
   subjectResolved = false;
   subjectListeners.clear();
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ADR 1171 — dynamic key PREFIXES, and the sign-out sweep.
+//
+// `STORAGE_KEYS` lists static keys. Many keys are built at runtime from a prefix
+// plus an id (a draft per conversation, an autosave per agent). They are
+// declared here with their class, so the sweep below can find them and the
+// ratchet (`__tests__/signOutSweep.test.ts`) can hold the number of modules
+// that touch storage directly.
+//
+// On sign-out (explicit, or a server refusal: account disabled, erased, session
+// revoked, signed out everywhere; NOT an expired session) every `content` and
+// `ref` key is removed: the static ones, their subject-scoped copies
+// (`<key>:<uid>`, ADR 0434), and every key under a `content`/`ref` prefix.
+// Kept: `pref` and `diag` (a theme or a density belongs to the device, not the
+// person), and anything marked `keepOnSignOut` because it has no server copy
+// (user prompts, builder drafts, unsent drafts). Everything swept has a durable
+// copy on the server (chat threads, the session index, the provider choice),
+// so the next sign-in reloads it.
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface StoragePrefixSpec {
+  readonly prefix: string;
+  readonly area: StorageArea;
+  readonly cls: DataClass;
+  readonly owner: string;
+  readonly note: string;
+  /** Same meaning as on `StorageKeySpec`: no server copy, so a sign-out keeps it. */
+  readonly keepOnSignOut?: string;
+}
+
+export const STORAGE_PREFIXES = {
+  chatDraft: { prefix: 'openwop-app.chat.draft:', area: 'local', cls: 'content', owner: 'chat/ChatSidebar.tsx', note: 'unsent composer text per tenant and conversation', keepOnSignOut: 'browser-only draft; scoped by tenant and conversation' },
+  chatTabDeck: { prefix: 'openwop-app.chat.tabdeck:', area: 'local', cls: 'content', owner: 'chat/tabDeck', note: 'open chat tabs per subject (ADR 0140 P6)', keepOnSignOut: 'browser-only working set; subject-stamped (ADR 0140 P6)' },
+  agentDrafts: { prefix: 'owp.draft.', area: 'local', cls: 'content', owner: 'agents/AgentInstructionsPanel.tsx', note: 'unsaved agent description and prompt text', keepOnSignOut: 'browser-only draft; scoped by agent' },
+  formDrafts: { prefix: 'owp-form-draft:', area: 'local', cls: 'content', owner: 'features/forms/render/PublicFormRenderer.tsx', note: 'unsubmitted public form answers', keepOnSignOut: 'browser-only draft of an anonymous visitor, scoped by form and visit' },
+  terminalTabs: { prefix: 'claude-code:tab:', area: 'local', cls: 'ref', owner: 'features/claude-code/terminalTabStore.ts', note: 'terminal tab → session id' },
+  pendingReel: { prefix: 'openwop:creative-briefs:pending-reel:', area: 'session', cls: 'ref', owner: 'features/creative-briefs/pendingReel.ts', note: 'brief → in-flight reel run id' },
+  builderMigrationFlags: { prefix: 'openwop-app.builder.workflows.migration.', area: 'local', cls: 'pref', owner: 'builder/persistence/localStore.ts', note: 'one-time migration markers' },
+  chatPanelState: { prefix: 'openwop-app.chat.', area: 'local', cls: 'pref', owner: 'chat/', note: 'per-tenant panel open state and active tab (content keys under it are declared above and win)' },
+  voiceAgentFor: { prefix: 'owp.voice.agentFor:', area: 'local', cls: 'ref', owner: 'chat/voice/VoiceAgentPicker.tsx', note: 'the agent or board a conversation\'s voice session last talked to (grade-code UI-4: conversation ids and roster/board ids are the person\'s, swept on sign-out)' },
+  teamLedgerSeen: { prefix: 'team-ledger:seen:', area: 'local', cls: 'pref', owner: 'features/projects/teamLedgerClient.ts', note: 'last-seen marker per project' },
+} as const satisfies Record<string, StoragePrefixSpec>;
+
+const SWEPT: ReadonlySet<DataClass> = new Set<DataClass>(['content', 'ref']);
+
+/** Is `key` (in `area`) personal data that a sign-out must remove? A static
+ *  `content`/`ref` key or its subject-scoped copy, or a key under a swept prefix.
+ *  The most specific declaration wins, so `openwop-app.chat.draft:` (content)
+ *  beats `openwop-app.chat.` (pref). */
+export function isSweptOnSignOut(key: string, area: StorageArea): boolean {
+  for (const spec of Object.values(STORAGE_KEYS) as StorageKeySpec[]) {
+    if (spec.area === area && (key === spec.key || key.startsWith(`${spec.key}:`))) return SWEPT.has(spec.cls) && !spec.keepOnSignOut;
+  }
+  let best: StoragePrefixSpec | null = null;
+  for (const p of Object.values(STORAGE_PREFIXES) as StoragePrefixSpec[]) {
+    if (p.area === area && key.startsWith(p.prefix) && (!best || p.prefix.length > best.prefix.length)) best = p;
+  }
+  return best ? SWEPT.has(best.cls) && !best.keepOnSignOut : false;
+}
+
+/** Remove every personal key from both storage areas. Never throws; returns how
+ *  many keys it removed. Called on sign-out (`auth/SignInButton.tsx`) and on a
+ *  server refusal other than an expired session (`auth/hardSignOut.ts`). */
+export function sweepPersonalStorage(): number {
+  if (typeof window === 'undefined') return 0;
+  let removed = 0;
+  for (const area of ['local', 'session'] as const) {
+    let store: Storage;
+    try { store = area === 'local' ? window.localStorage : window.sessionStorage; } catch { continue; }
+    try {
+      const keys: string[] = [];
+      for (let i = 0; i < store.length; i += 1) { const k = store.key(i); if (k !== null) keys.push(k); }
+      for (const k of keys) if (isSweptOnSignOut(k, area)) { store.removeItem(k); removed += 1; }
+    } catch { /* storage disabled mid-sweep — nothing more can be removed */ }
+  }
+  return removed;
 }

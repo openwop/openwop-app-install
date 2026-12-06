@@ -146,11 +146,11 @@ describe('6. phone header', () => {
   });
 
   it('under 480px shows the menu slot and keeps the wordmark whole, after the 620px block', () => {
-    const block = css.indexOf('@media (max-width: 479px) {\n  .public-shell:not(.site-shell) .public-shell-signin { display: none; }');
+    const block = css.indexOf('@media (max-width: 479px) {\n  .public-shell .public-shell-signin { display: none; }');
     expect(block).toBeGreaterThan(0);
     expect(block).toBeGreaterThan(css.indexOf('@media (max-width: 620px) {\n  .public-shell-demochip'));
     const body = css.slice(block, css.indexOf('\n}\n', block));
-    expect(body).toContain('.public-shell:not(.site-shell) .public-menu__signin { display: flex; }');
+    expect(body).toContain('.public-shell .public-menu__signin { display: flex; }');
     expect(body).toContain('.public-shell-brand .app-gate-product { overflow: visible; text-overflow: clip; }');
     expect(rule('.public-menu__signin')).toContain('display: none;');
   });

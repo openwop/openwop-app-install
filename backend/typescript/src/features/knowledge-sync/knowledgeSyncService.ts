@@ -21,10 +21,13 @@
  */
 import { randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import type { Storage } from '../../storage/storage.js';
 import { OpenwopError } from '../../types.js';
 import { getConnection } from '../connections/connectionsService.js';
 import { createLogger } from '../../observability/logger.js';
+import type { SubjectExportSections } from '../../host/subjectExport.js';
+import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 // WF-KB-3 / KSWF-1 — the sanctioned chain+scheduler-job seam this feature now
 // rides (replacing the retired knowledgeSyncDaemon), isomorphic to gmailSyncService.
 import { getChain, expandChain } from '../../host/workflowChainPackLoader.js';
@@ -35,7 +38,8 @@ import { lifecycleOf, withHostLifecycle, withLifecycle } from '../../host/workfl
 import { registerJob, updateJob, deleteJob, getJob, type ScheduledJob, type ScheduleSkipReason } from '../../host/schedulingService.js';
 import { deleteDocument, getCollection } from '../kb/kbService.js';
 import { PREAUTHORIZED_CALLER, type SubjectCaller } from '../../host/subjectAccess.js';
-import { assertNoRetentionHold, RetentionHoldError } from '../../host/retentionHold.js';
+import { assertNoRetentionHold, getRetentionHold, RetentionHoldError } from '../../host/retentionHold.js';
+import { registerDefaultWindowSweep, type PurgeOutcome } from '../../host/retentionPurger.js';
 import { holdsOrgScope } from './knowledgeSyncAccess.js';
 
 const log = createLogger('features.knowledgeSync.service');
@@ -263,8 +267,14 @@ export interface SyncFileState {
 
 // Tenant-prefixed id ⇒ `listForTenant` is a bounded scan (ADR 0015 / hostExtPersistence).
 const sources = new DurableCollection<SyncSource>('knowledge-sync:source', (s) => `${s.tenantId}:${s.id}`);
+declareCollection('knowledge-sync:source', { // ADR 1169 P2
+  owner: 'knowledge-sync', description: 'A folder sync binding of an org: the connection and provider folder, the target KB collection, cadence, media opt-in, status and pause reason, its scheduler job, the last run summary and error, and the creating user every pass must act as', tenantKey: 'id-prefix', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user removes the sync source' }, references: [{ field: 'connectionId', target: 'connections:connection', onDelete: 'keep' }, { field: 'collectionId', target: 'kb:collection', onDelete: 'keep' }, { field: 'jobId', target: 'scheduler:job', onDelete: 'keep' }, { field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }],
+});
 // Source-prefixed id ⇒ `listByPrefix('<sourceId>:')` is bounded to one source.
 const fileStates = new DurableCollection<SyncFileState>('knowledge-sync:filestate', (f) => `${f.sourceId}:${f.externalFileId}`);
+declareCollection('knowledge-sync:filestate', { // ADR 1169 P2
+  owner: 'knowledge-sync', description: 'The diff cursor of one provider file in a sync source: the KB document it maps to and the provider revision last ingested', tenantKey: 'field', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept while the file stays in the folder; deleted with its source' }, references: [{ field: 'sourceId', target: 'knowledge-sync:source', onDelete: 'cascade' }, { field: 'documentId', target: 'kb:document', onDelete: 'keep' }],
+});
 
 function newId(): string {
   return `sync-${randomUUID()}`;
@@ -1046,6 +1056,9 @@ export async function eraseKnowledgeSyncSubject(tenantId: string, subjectKey: st
   // The tombstone is not a subject. Without this, a DSAR whose key happened to be
   // the sentinel would re-pause every already-erased source in the tenant.
   if (subjectKey === ERASED_CREATOR) return;
+  // CAT-11 — `createdBy` may hold any `user:`-tagged spelling of the same id.
+  const { forms } = subjectKeyForms(subjectKey);
+  const isSubject = (v: string | undefined): boolean => v !== undefined && v !== ERASED_CREATOR && forms.has(v);
   const now = new Date().toISOString();
   let disowned = 0;
   let paused = 0;
@@ -1053,7 +1066,7 @@ export async function eraseKnowledgeSyncSubject(tenantId: string, subjectKey: st
     // Belt-and-braces on the prefix scan: the key is `<tenantId>:<id>`, and the
     // row's own field is the authority (`getSyncSource` makes the same check).
     if (s.tenantId !== tenantId) continue;
-    if (s.createdBy !== subjectKey) continue;
+    if (!isSubject(s.createdBy)) continue;
     // Does this source's credential belong to a PERSON? Unknown ⇒ yes ⇒ pause.
     let bindsAPerson = true;
     try {
@@ -1067,7 +1080,7 @@ export async function eraseKnowledgeSyncSubject(tenantId: string, subjectKey: st
     // its pre-prune check sees the tombstoned `createdBy` and stops destroying.
     let pausedNow = false;
     const out = await mutateSource(tenantId, s.id, (cur) => {
-      if (cur.createdBy !== subjectKey) return null;
+      if (!isSubject(cur.createdBy)) return null;
       const pause = bindsAPerson && cur.status !== 'paused';
       // The TOMBSTONE is unconditional — that is the erasure, and it applies to a
       // tenant-level binding exactly as much as to a personal one.
@@ -1088,6 +1101,34 @@ export async function eraseKnowledgeSyncSubject(tenantId: string, subjectKey: st
     if (pausedNow) paused += 1;
   }
   if (disowned > 0) log.info('knowledge_sync_subject_erased', { tenantId, disowned, paused });
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseKnowledgeSyncSubject`, matched
+ * the SAME way (this tenant's sources, `createdBy` equal to a key form; the
+ * tombstone is never a subject):
+ *  - `knowledgeSyncSources`: each folder sync the person set up: provider, the
+ *    external folder and its name, the target collection, the connection it reads
+ *    through, cadence, media opt-out, status and when.
+ * Left out: the provider's last error text and run summary, and the per-file
+ * cursors (no subject field). Read only.
+ */
+export async function exportKnowledgeSyncSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey || subjectKey === ERASED_CREATOR) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const out = (await sources.listByPrefix(`${tenantId}:`))
+    .filter((s) => s.tenantId === tenantId && s.createdBy !== undefined && s.createdBy !== ERASED_CREATOR && forms.has(s.createdBy))
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
+    .map((s) => ({
+      id: s.id, orgId: s.orgId, provider: s.provider, externalFolderId: s.externalFolderId,
+      ...(s.folderName !== undefined ? { folderName: s.folderName } : {}),
+      collectionId: s.collectionId, connectionId: s.connectionId, cadence: s.cadence,
+      ...(s.includeMedia === false ? { includeMedia: false } : {}),
+      status: s.status, ...(s.pausedReason !== undefined ? { pausedReason: s.pausedReason } : {}),
+      ...(s.lastSyncedAt !== undefined ? { lastSyncedAt: s.lastSyncedAt } : {}),
+      createdBy: s.createdBy, createdAt: s.createdAt, updatedAt: s.updatedAt,
+    }));
+  return out.length ? { knowledgeSyncSources: out } : {};
 }
 
 /**
@@ -1461,6 +1502,13 @@ export async function deleteFileState(sourceId: string, externalFileId: string):
  * parent. `deleteSyncSource` cascades, so that set should be empty outside a crash
  * mid-delete; this batch does not sweep for it, and no detector for it is possible
  * from the row alone.
+ *
+ * > ADR 1169 RI-12 correction: the cascade does leave orphans (a pass that outlived
+ * > its lease writes cursors after the post-delete sweep; a document delete that fails
+ * > in that sweep keeps its cursor with no row left to retry from), and a detector IS
+ * > possible: a cursor whose `sourceId` names no source. {@link sweepOrphanSyncCursors}
+ * > removes those that carry a `tenantId`. A legacy tenant-less orphan is still the
+ * > residual: its tenant's legal hold cannot be read, so it is left in place.
  */
 export async function purgeTenantSyncCursors(tenantId: string): Promise<number> {
   if (!tenantId) return 0; // fail closed — never a global purge
@@ -1473,6 +1521,35 @@ export async function purgeTenantSyncCursors(tenantId: string): Promise<number> 
   }
   return deleted;
 }
+
+/**
+ * ADR 1169 RI-12 — the retention daemon's default-on sweep for ORPHAN cursors: a cursor
+ * whose `sourceId` names no `SyncSource` in any tenant. The cascade in
+ * `deleteSyncSource` leaves them when a pass that outlived its lease writes cursors after
+ * the post-delete sweep, or when a document delete fails in that sweep (the cursor is
+ * kept, and there is no row left to retry from). Each carries a provider file id,
+ * revision and KB document id with no route back to anything.
+ *
+ * The cursors are listed BEFORE the sources: a cursor is written only by a pass over a
+ * source that already exists, so every cursor in the listing belongs to a source old
+ * enough to be in the later one. Only cursors that carry a `tenantId` (so its legal hold
+ * can be read, ADR 0951 D3) are removed. The synced KB document itself is not touched: it
+ * stays an ordinary document of its collection, deletable there. Compare-and-delete.
+ */
+export async function sweepOrphanSyncCursors(_nowMs: number = Date.now()): Promise<PurgeOutcome> {
+  let deleted = 0; let failed = 0;
+  const cursors = await fileStates.list();
+  const live = new Set((await sources.list()).map((s) => s.id));
+  const held = new Map<string, boolean>();
+  for (const fs of cursors) {
+    if (live.has(fs.sourceId) || !fs.tenantId) continue;
+    if (!held.has(fs.tenantId)) held.set(fs.tenantId, (await getRetentionHold(fs.tenantId)) !== null);
+    if (held.get(fs.tenantId)) continue;
+    try { if (await fileStates.compareAndDelete(fs)) deleted += 1; } catch { failed += 1; }
+  }
+  return { deleted, failed };
+}
+registerDefaultWindowSweep({ feature: 'knowledge-sync-orphan-cursors', sweep: sweepOrphanSyncCursors });
 
 /**
  * Win the single-runner claim for one PASS over `source`.

@@ -1,0 +1,27 @@
+# Backend test files that fail under machine load and pass alone — the HAND list.
+#
+# BEING RETIRED (ADR 1231): the gate now writes its own quarantine from the
+# evidence (scripts/lib/quarantine.mjs; `node scripts/lib/quarantine.mjs status`),
+# and ci.sh reads that set as well as this file. Do not add entries here: a file
+# that flakes twice in 14 days joins the serial lane by itself. Remove an entry
+# once `quarantine.mjs status` marks it "retireable" (5 clean full-load runs).
+#
+# scripts/ci.sh EXCLUDES these from the parallel backend vitest run (via
+# OPENWOP_VITEST_EXCLUDE_LIST, read by backend/typescript/vitest.config.ts) and
+# runs them right after it in their own vitest invocation with ONE worker and no
+# file parallelism. They stay inside the gate, stay under Tracegate, and a red
+# one still fails the gate. A plain `vitest run` (no env) runs them as usual.
+#
+# MEASURED 2026-12-02 (release manager, Tracegate red packets since 2026-11-28):
+# each file below red a merge train under load and passed when re-run alone at
+# the same tree. deploy-gates-harness alone accounted for 13 of 30 red packets.
+#
+# Format: one path per line, relative to backend/typescript. `#` starts a
+# comment. Every entry must exist: ci.sh fails the gate on a stale entry, so a
+# rename cannot quietly put a file back in the parallel lane under a new name.
+# Add a file only with a red packet showing it passed alone, and say why here.
+
+# Runs scripts/test-deploy-gates.sh (a bash harness that spawns processes and
+# does git work) under a 240 s execFileSync timeout; a starved worker overruns
+# it (`spawnSync bash ETIMEDOUT`) with every case passing alone. 13 of 30 packets.
+test/deploy-gates-harness.test.ts

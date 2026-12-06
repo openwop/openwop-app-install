@@ -60,6 +60,8 @@ export interface PendingApproval {
     campaignId: string; templateId: string; templateVersion: number; contentHash: string;
     senderAddress: string; audienceHash: string; audienceLabel: string; templateName: string;
     subject: string; body: string; format?: 'text' | 'markdown'; estimatedRecipients?: number;
+    /** ADR 1154 D8 — approving this review also sends the campaign. */
+    sendOnApproval?: true;
   };
   /** ADR 0948 P1b — the exact funnel content this decision publishes. */
   funnelPublish?: { funnelId: string; funnelName: string; slug: string; digest: string; stepCount: number; runId?: string };

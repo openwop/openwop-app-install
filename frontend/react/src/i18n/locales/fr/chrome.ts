@@ -38,6 +38,9 @@ export const messages = {
   // ADR 1056 — the grouped footer's bottom bar.
   footerUtilityNavLabel: 'Liens complémentaires du pied de page',
   footerCopyright: '© {{year}} {{name}}',
+  // #6288 — the legal row PublicShell keeps under a feature-declared footer.
+  footerLegalNavLabel: 'Mentions légales',
+  footerPrivacyChoices: 'Choix de confidentialité',
   navDocs: 'Documentation',
   navBlog: 'Blog',
   navPricing: 'Tarifs',

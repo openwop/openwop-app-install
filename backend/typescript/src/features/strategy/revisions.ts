@@ -17,8 +17,10 @@
  * Revisions are a best-effort trail, not a ledger — acceptable by design.
  */
 import { createHash } from 'node:crypto';
-import { ERASED_USER_REF } from '../../host/subjectErasureRedaction.js';
+import { ERASED_USER_REF, freeTextMentionForms } from '../../host/subjectErasureRedaction.js';
+import { redactStrategyText, strategyTextMentions } from './erasureText.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import type { Strategy } from './types.js';
 
 export interface StrategyRevision {
@@ -42,6 +44,9 @@ const revisions = new DurableCollection<StrategyRevision>(
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('strategy:revision', { // ADR 1169 P2
+  owner: 'strategy', description: 'A full snapshot of a strategy after a content change, with its content hash and the acting principal', tenantKey: 'indexed', pii: ['actor', 'snapshot'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the newest 50 per strategy are kept; deleted when the strategy is hard-deleted' }, references: [{ field: 'strategyId', target: 'strategy:record', onDelete: 'cascade' }],
+});
 
 export const STRATEGY_REVISION_CAP = 50;
 
@@ -103,6 +108,7 @@ export async function deleteStrategyRevisions(tenantId: string, strategyId: stri
  * `contentHash` is deliberately left alone: it is a dedupe key, not a ledger.
  */
 export async function eraseRevisionSubject(tenantId: string, forms: ReadonlySet<string>): Promise<void> {
+  const mention = freeTextMentionForms(forms);
   for (const r of await revisions.list()) {
     if (r.tenantId !== tenantId) continue;
     const next = { ...r };
@@ -110,7 +116,12 @@ export async function eraseRevisionSubject(tenantId: string, forms: ReadonlySet<
     if (forms.has(r.actor)) { next.actor = ERASED_USER_REF; touched = true; }
     const snap = r.snapshot;
     if (snap) {
-      const nextSnap = { ...snap };
+      // ADR 1169/1170 CAT-9 — the snapshot is a full COPY of the strategy, so its
+      // summary / rationale / accountableExecutive get the same redaction as the
+      // row (`erasureText.ts`). `contentHash` is left as written: it is a dedupe
+      // key over the pre-erasure content, not a claim about this snapshot.
+      if (strategyTextMentions(snap, mention)) touched = true;
+      const nextSnap = { ...redactStrategyText(snap, mention) };
       if (forms.has(nextSnap.createdBy)) { nextSnap.createdBy = ERASED_USER_REF; touched = true; }
       if (nextSnap.ownerUserId !== undefined && forms.has(nextSnap.ownerUserId)) { nextSnap.ownerUserId = ERASED_USER_REF; touched = true; }
       nextSnap.initiatives = nextSnap.initiatives.map((i) => {
@@ -122,4 +133,17 @@ export async function eraseRevisionSubject(tenantId: string, forms: ReadonlySet<
     }
     if (touched) await revisions.put(next);
   }
+}
+
+/** ADR 1170 P2 — the read twin of `eraseRevisionSubject` (same tenant, same
+ *  fields, same `forms` match): the revisions it would redact. Read only. */
+export async function listRevisionsForSubjectExport(tenantId: string, forms: ReadonlySet<string>): Promise<StrategyRevision[]> {
+  return (await revisions.list()).filter((r) => {
+    if (r.tenantId !== tenantId) return false;
+    if (forms.has(r.actor)) return true;
+    const snap = r.snapshot;
+    return !!snap && (forms.has(snap.createdBy) || strategyTextMentions(snap, freeTextMentionForms(forms))
+      || (snap.ownerUserId !== undefined && forms.has(snap.ownerUserId))
+      || snap.initiatives.some((i) => i.ownerUserId !== undefined && forms.has(i.ownerUserId)));
+  });
 }

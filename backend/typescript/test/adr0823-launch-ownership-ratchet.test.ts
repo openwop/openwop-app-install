@@ -66,6 +66,7 @@ const HOST_DIRECT_CATALOG_READS: Record<string, [number, string]> = {
   'features/creative-briefs/routes.ts': [1, 'fixed host id (CREATIVE_BRIEFS_REEL_ID)'],
   // ADR 0903 D7 — agentTools.ts no longer reads the Challenge Factory definition
   // (it read the chain's pinned AI defaults, which are gone), so its entry shrank away.
+  'host/orphanScan.ts': [1, 'wfreg EXISTENCE check for the orphan scan (ADR 1181): returns only whether the id resolves, never the definition, and executes nothing'],
   'host/workflowComposeTool.ts': [1, 'id-COLLISION check on a draft being composed; executes nothing (row 16 author lane)'],
 };
 /** ADR 1031 P2 — plus each feature package's rows (`ratchetTables.json`, `adr0823.directCatalogReads`). */

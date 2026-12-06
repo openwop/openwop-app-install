@@ -135,6 +135,26 @@ describe('ADR 1154 D9 — the guided flow on the campaign page', () => {
     expect(screen.getByRole('link', { name: 'Overview' }).getAttribute('href')).toBe('/campaign-studio/campaigns/cmp_a');
   });
 
+  it('launch: creative briefs open their own page when that feature is on, and carry no link when it is off', async () => {
+    const before = CAMPAIGN.channels;
+    CAMPAIGN.channels = ['creative_briefs', 'social_posts'];
+    try {
+      h.visible.add('creative-briefs');
+      open();
+      expect((await screen.findByRole('link', { name: 'Open Creative Briefs' })).getAttribute('href')).toBe('/creative-briefs');
+      expect(screen.getAllByRole('link', { name: 'Open Documents' }).map((a) => a.getAttribute('href'))).toEqual(['/documents']);
+      cleanup();
+      h.visible.clear();
+      open();
+      expect((await screen.findByRole('link', { name: 'Open Documents' })).getAttribute('href')).toBe('/documents');
+      expect(screen.queryByRole('link', { name: 'Open Creative Briefs' })).toBeNull();
+      // The channel row is still there; it just has nowhere to send the user.
+      expect(screen.getAllByText('Creative briefs').length).toBeGreaterThan(0);
+    } finally {
+      CAMPAIGN.channels = before;
+    }
+  });
+
   it('a failed progress read is a failure with a retry, never a rail', async () => {
     h.visible.add('campaigns'); h.visible.add('campaigns.guided');
     h.getCampaignProgress.mockRejectedValueOnce(new Error('unavailable'));

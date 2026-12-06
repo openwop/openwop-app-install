@@ -14,6 +14,7 @@
  * (the edit kept `createdBy`, so the retry still finds it).
  */
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { subjectKeyForms, ERASED } from '../../host/subjectErasureRedaction.js';
 import { createLogger } from '../../observability/logger.js';
 import { metrics, storedMetricKey, __metricsForErasure } from './metricStore.js';
@@ -42,6 +43,29 @@ export async function eraseSubjectBiMetrics(tenantId: string, subjectKey: string
   if (failed.length) throw new Error(`bi erasure: ${failed.length} metric(s) kept changing; createdBy not re-attributed (${failed.join(', ')})`);
 }
 
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectBiMetrics`, matched the
+ * SAME way (this tenant's stored metrics, `subjectKeyForms` on `createdBy`):
+ *  - `biMetricsCreated`: each metric definition the person created: its id, org,
+ *    title, description, entity type, aggregate and when. The filters and field
+ *    choices are the org's configuration, not the person's data, and are left out.
+ * Read only.
+ */
+export async function exportSubjectBiMetrics(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const forms = subjectKeyForms(subjectKey).forms;
+  const out = (await __metricsForErasure(tenantId))
+    .filter((m) => m.tenantId === tenantId && forms.has(m.createdBy))
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.metricId.localeCompare(b.metricId))
+    .map((m) => ({
+      metricId: m.metricId, ...(m.orgId ? { orgId: m.orgId } : {}), title: m.title,
+      ...(m.description !== undefined ? { description: m.description } : {}),
+      entityType: m.entityType, aggregate: m.aggregate, createdBy: m.createdBy, createdAt: m.createdAt, updatedAt: m.updatedAt,
+    }));
+  return out.length ? { biMetricsCreated: out } : {};
+}
+
 export function registerBiErasure(): void {
   registerSubjectEraser(eraseSubjectBiMetrics);
+  registerSubjectExporter(exportSubjectBiMetrics, { mirrors: ['eraseSubjectBiMetrics'] }); // ADR 1170 P2
 }

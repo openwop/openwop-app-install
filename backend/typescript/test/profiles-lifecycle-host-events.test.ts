@@ -157,7 +157,7 @@ describe('host.profiles.profile.updated — diff-based, from the owner writers',
 
 describe('media writers — emit AFTER promoteToDurable; the unwind is silent', () => {
   it('a live asset: setAvatarToken emits updated {avatar} + crossed 0→15 (no band) … then clearAvatar emits updated only', async () => {
-    const asset = await storeMediaAsset(T, { contentBase64: PNG_1x1, contentType: 'image/png', ttlSeconds: 7 * 24 * 60 * 60 });
+    const asset = await storeMediaAsset(T, { owner: { orgId: T }, contentBase64: PNG_1x1, contentType: 'image/png', ttlSeconds: 7 * 24 * 60 * 60 });
     await setAvatarToken(T, U, asset.token);
     await drain();
     expect(ofType(PROFILE_UPDATED_EVENT).map((e) => e.payload.fields)).toEqual([['avatarAssetToken']]);
@@ -181,7 +181,7 @@ describe('media writers — emit AFTER promoteToDurable; the unwind is silent', 
   });
 
   it('portfolio add/remove emit updated {portfolioAssetTokens}; the idempotent re-add and a missing remove are silent', async () => {
-    const asset = await storeMediaAsset(T, { contentBase64: PNG_1x1, contentType: 'image/png', ttlSeconds: 7 * 24 * 60 * 60 });
+    const asset = await storeMediaAsset(T, { owner: { orgId: T }, contentBase64: PNG_1x1, contentType: 'image/png', ttlSeconds: 7 * 24 * 60 * 60 });
     await addPortfolioToken(T, U, asset.token);
     await addPortfolioToken(T, U, asset.token); // 'unchanged'
     expect(await removePortfolioToken(T, U, 'ma:never-there')).toBeNull(); // 'abort'

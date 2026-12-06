@@ -156,3 +156,83 @@ through the existing CMS/email pages).
 | Phase | Status | Evidence |
 |---|---|---|
 | 1 | ✅ Done | `cms.createDraftPage` + `email.createDraftCampaign` surface methods (tenant from scope, `createdBy = runId`, draft-only, delegating to the existing `createPage`/`createTemplate`+`createCampaign`). `emailService.createTemplate`/`createCampaign` gained optional deterministic `templateId`/`campaignId` idempotent short-circuits (mirroring `createPage`'s `pageId`). `publish-landing-page` + `publish-email-sequence` `role:"action"` nodes in `feature.campaign-channels.nodes` (draft→entity mappers, org resolved from the brief, deterministic `runId:nodeId` idem keys). Strategist tool-allowlist + prompt updated. **`campaign-channels-publish.test.ts` 12/12** (mappers, fail-closed, end-to-end mapper→real-surface, draft/unsent invariant, replay idempotency, tenant isolation, invalid-stage rejection); `campaign-channels.test.ts` export assertion updated. tsc clean; full backend suite 3580 pass (only the 2 env-only WASI reds, unrelated). `/architect` (GO-with-fixes — all applied) · `/code-review`. |
+
+### Proposed correction — 2026-11-22: replay classification is not a cross-run page key
+
+> **Rescue note — 2026-12-01 (what actually landed).** This correction was written by Codex
+> on 2026-11-22, before main's CMS2WF-6 rework (`cb0ed3527a`, 2026-11-23; publish-landing-page
+> 1.1.0), and landed afterwards as a rescue. Main's page key is kept: the landing page is keyed
+> on node + brief + approved content (`publishIdemBase`), so a `:fork` re-run reuses its draft
+> page and a changed draft gets a new one. The **per-run pageId described below did not land**.
+> What did land from this correction: the landing writer is declared `side-effect` +
+> `side-effectful` (so the generated floor and replay classify it), `cms.createDraftPage`
+> calls the ADR 0531 effect guard before its first durable write, and a known host
+> `LeaseLostError` is preserved unchanged (R2 below, ADR 0585). The pack shipped as
+> `feature.campaign-channels.nodes` 1.21.1, not the 1.19.3 named below.
+> Codex's `campaign-channels-landing-replay.test.ts` asserted the selected-role replay decision's (openwop-app#6519) served-from-source
+> replay classification (B9; David approved it, now landing as that PR) and per-run page ids, so it is
+> held with B9 in the rescue refs (`refs/rescue/codex/a5c5feaf16`) rather than landed here.
+
+The original replay/fork table above is retained as history, but its cross-run
+claim and `role:"action"` prescription are contradicted by Accepted RFC 0140,
+ADR 0341/0572/1151 and the actual executor. `runId:nodeId` deduplicates a retry
+within one run. A fork has another runId. No accepted contract requires a branch
+tail with changed landing content to overwrite or reuse the source's editable page.
+
+The bounded source proposal keeps the publisher's per-run/node pageId, declares
+the actual landing writer `side-effect` + `side-effectful` in its owning pack,
+and uses the existing selected-module runtime floor/normal generated floor. A
+`mode:replay` fork serves the genuine source node's recorded terminal output
+(or fails `replay_source_missing`), with no publisher body or CMS write. A branch
+cut before the publisher executes live under its own runId; a branch cut after
+the publisher inherits its completed prefix and does not publish again.
+
+This is coupled with `cms.createDraftPage` calling the existing ADR 0531 effect
+guard after the unchanged translator refusal and before its first durable write.
+The internal `cms-write` label, existing storage-kind seam row and sender inventory
+are one same-owner correction; the label is not a new wire enum or capability.
+The node rethrows only the known `replay_source_missing` refusal so its loader
+retains that existing typed error; other errors remain `publish_failed`.
+The generic feature-surface gate still owns access/toggles, not replay admission.
+Other CMS write methods and document publishers are outside this bounded audit.
+
+The old direct-call `it.fails` pin is replaced on its merits, not suppressed: two
+independent successful calls retain distinct changed-intent pages. A new genuine
+app/in-memory-SQLite/normal-packloader/:fork/executor fixture separately pins
+recorded replay, missing-source refusal, branch tail, inherited prefix and the
+unclassified-caller backstop. The missing-source source genuinely fails in a
+PURE prerequisite before it reaches the publisher; replay executes the now-
+passing prerequisite against current code, then refuses the absent publisher
+terminal. No hand-built terminal or fixture-assigned `sideEffecting` flag can
+satisfy it. All cases and causal witnesses are UNRUN.
+
+The preview outer pack/default pin 1.19.3 is prospective and UNRESERVED. Fresh
+registry/version-slot review, normal floor and steward generation, exact generated
+diff review, types/native/causal/full gate and served-regression qualification
+remain required before any implementation/release claim. This note does not change
+the historical ADR status or claim a published version is available.
+
+#### R2 source correction — 2026-11-22: retain trusted lease control
+
+The preceding proposed known-replay-error rule also needs the existing host
+lease-loss control signal. The pack transports only the current no-code CMS
+candidate; the normal host loader validates the original LeaseLostError class,
+matching current run and existing loss flag before preserving it unchanged.
+A forged name/shape is not trusted; ENOENT and ordinary host errors retain their
+failure boundary. ADR 0585's dated correction records the required known-loss
+priority before scheduler terminal/pause/deadline handling. No per-run page key,
+mode contract, authorization, generated trust or unreserved version rule changes.
+All real lease/causal tests remain prospective and do not prove isolated-worker
+class transport or real multi-instance reclaim.
+
+##### R2 isolated-parent source addendum — 2026-11-22
+
+The proposed in-process original-object path above is complemented by the
+existing isolated parent reading only the current host run's known-loss flag at
+four dispatch boundaries (ADR 0585 correction). That parent creates a host
+LeaseLostError of kind dispatch; it does not trust or reconstruct worker class
+text, and does not count an escaped effect. The worker ABI and CMS authorization
+are unchanged. The controlled-adapter source tests do not qualify a real child,
+pending host-call settlement, natural reclaim or every supported deployment mode.
+All new behavior remains a reviewable source proposal with native execution0;
+normal floor/steward generation and the unreserved release boundary still apply.

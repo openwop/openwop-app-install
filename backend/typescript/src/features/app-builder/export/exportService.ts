@@ -12,7 +12,7 @@
 import JSZip from 'jszip';
 import { createHash } from 'node:crypto';
 import { OpenwopError } from '../../../types.js';
-import { storeMediaAsset } from '../../../host/inMemorySurfaces.js';
+import { storeMediaAsset, type MediaOwner } from '../../../host/inMemorySurfaces.js';
 import { refuseCredential } from '../../../host/boundedStrings.js';
 import { generate, EXPORT_TARGETS, type ExportTarget, type AppModel, type ComponentNode } from './generators.js';
 import { preflightExport, type PreflightNote } from './preflight.js';
@@ -133,7 +133,8 @@ export function generateScrubbed(state: unknown, target: ExportTarget): { app: A
  * capability token (served by `/assets/:token`) + a warnings list (unmapped
  * components etc.). Fails closed on the file/size caps.
  */
-export async function exportCanvas(tenantId: string, state: unknown, target: ExportTarget, opts?: { strict?: boolean }): Promise<ExportResult> {
+/** ADR 1211 D4 — `owner` is the source canvas's org and project, or the run's owner. */
+export async function exportCanvas(tenantId: string, state: unknown, target: ExportTarget, owner: MediaOwner, opts?: { strict?: boolean }): Promise<ExportResult> {
   const { app, files, warnings, preflight } = generateScrubbed(state, target);
   // ADR 0348 6b — explicit strict mode: refuse to generate output that drops
   // declared design semantics (the default stays warn-and-generate).
@@ -144,7 +145,7 @@ export async function exportCanvas(tenantId: string, state: unknown, target: Exp
   for (const f of files) zip.file(f.path, f.content);
   const contentBase64 = await zip.generateAsync({ type: 'base64' });
   const hash = createHash('sha256').update(Buffer.from(contentBase64, 'base64')).digest('hex');
-  const stored = await storeMediaAsset(tenantId, { contentBase64, contentType: 'application/zip', ttlSeconds: EXPORT_TTL_SECONDS });
+  const stored = await storeMediaAsset(tenantId, { contentBase64, contentType: 'application/zip', ttlSeconds: EXPORT_TTL_SECONDS, owner });
   return {
     assetToken: stored.token,
     serveUrl: stored.url,

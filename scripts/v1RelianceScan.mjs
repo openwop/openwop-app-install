@@ -138,13 +138,27 @@ export function scanSites(root, dir, pattern, includes, excludes = []) {
   return out;
 }
 
-/** Lines under `dirs` carrying `KEEP_MARKER` that also spell `/v1/` — the ratcheted KEEP set. */
+/**
+ * `/v1` as a whole path segment: followed by `/`, a quote, `$`, whitespace or
+ * the end of the line, never by a word character (`/v10`, `/v1beta` are not it).
+ */
+export const KEPT_V1_SPELLING = /\/v1(?!\w)/;
+
+/**
+ * Lines under `dirs` carrying `KEEP_MARKER` that also spell `/v1` — the ratcheted
+ * KEEP set.
+ *
+ * ADR 1194 (accepted answer 8): this used to match only `/v1/`, so a marked line
+ * spelling `'/v1'` (the OAuth redirect twin) or `` `/v1${VENDOR_ROOT}` `` (the A2A
+ * inbound path) was skipped by the scan AND invisible to the ratchet. Every KEEP
+ * line that spells `/v1` now counts.
+ */
 export function keptLines(root, dirs, includes) {
   const out = [];
   for (const dir of dirs) {
     if (!existsSync(join(root, dir))) continue;
     const lines = gitGrepLines(root, 'F', KEEP_MARKER, dir, includes);
-    for (const line of lines) if (line && /\/v1\//.test(line.replace(/^[^:]+:\d+:/, ''))) out.push(line.replace(/:\d+:.*/, ''));
+    for (const line of lines) if (line && KEPT_V1_SPELLING.test(line.replace(/^[^:]+:\d+:/, ''))) out.push(line.replace(/:\d+:.*/, ''));
   }
   return out;
 }

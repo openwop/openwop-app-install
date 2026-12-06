@@ -33,7 +33,7 @@ import type {
 import { assertSiteRouteContracts } from './siteRouteContract.js';
 import {
   MessageSquareIcon, BotIcon, WorkflowIcon, PlayIcon, ColumnsIcon, UserIcon,
-  DatabaseIcon, FileTextIcon, PackageIcon,
+  DatabaseIcon, FileTextIcon, PackageIcon, ListIcon,
   BoxesIcon, TerminalIcon, SettingsIcon, HistoryIcon, WrenchIcon,
   FlagIcon, SparklesIcon, ZapIcon, ActivityIcon,
 } from '../ui/icons/index.js';
@@ -115,6 +115,8 @@ const AuditLogPage = lazy(() => import('../settings/AuditLogPage.js').then((m) =
 const HeartbeatSettingsPage = lazy(() => import('../settings/HeartbeatSettingsPage.js').then((m) => ({ default: m.HeartbeatSettingsPage })));
 const FreeTierSettingsPage = lazy(() => import('../settings/FreeTierSettingsPage.js').then((m) => ({ default: m.FreeTierSettingsPage })));
 const RuntimePosturePage = lazy(() => import('../settings/RuntimePosturePage.js').then((m) => ({ default: m.RuntimePosturePage })));
+const DataHealthPage = lazy(() => import('../settings/DataHealthPage.js').then((m) => ({ default: m.DataHealthPage })));
+const DataCatalogPage = lazy(() => import('../settings/DataCatalogPage.js').then((m) => ({ default: m.DataCatalogPage })));
 const AdminOverviewPage = lazy(() => import('../settings/AdminOverviewPage.js').then((m) => ({ default: m.AdminOverviewPage })));
 const OrgsPage = lazy(() => import('../orgs/OrgsPage.js').then((m) => ({ default: m.OrgsPage })));
 const FeatureTogglePanel = lazy(() => import('../featureToggles/FeatureTogglePanel.js').then((m) => ({ default: m.FeatureTogglePanel })));
@@ -351,11 +353,28 @@ const CORE_FEATURES: FeatureRoute[] = [
     path: '/runtime-posture', element: <RuntimePosturePage />, tier: 'admin', archetype: 'admin', chrome: 'narrow',
     nav: { group: 'Deployment & customization', labelKey: 'runtimePostureLabel', icon: ActivityIcon, hintKey: 'runtimePostureHint', order: 61, superadminOnly: true },
   },
+  // ADR 1167 — superadmin view of how this install's data layer stands: the
+  // same report `scripts/doctor.mjs` prints. Read-only except the audited pause
+  // switch on background data conversions.
+  {
+    path: '/data-health', element: <DataHealthPage />, tier: 'admin', archetype: 'admin', chrome: 'narrow',
+    nav: { group: 'Deployment & customization', labelKey: 'dataHealthLabel', icon: DatabaseIcon, hintKey: 'dataHealthHint', order: 62, superadminOnly: true },
+  },
+  // ADR 1169 P3 — every store this install keeps, with its declared owner,
+  // tenant keying, personal data, erasure route and retention. Read-only.
+  {
+    path: '/data-catalog', element: <DataCatalogPage />, tier: 'admin', archetype: 'admin', chrome: 'default',
+    nav: { group: 'Deployment & customization', labelKey: 'dataCatalogLabel', icon: ListIcon, hintKey: 'dataCatalogHint', order: 63, superadminOnly: true },
+  },
   // ADR 0170 — the runtime, superadmin-managed white-label app identity (logo /
   // colors / fonts / name / theme). Host-level authority; applies live, no rebuild.
+  // ADR 1193 D6 — it also holds the WORKSPACE logo, which a workspace admin
+  // (`host:members:manage`) sets, so the entry is shown to them too (a superadmin
+  // always passes `requiredScope`). The app-identity editor stays superadmin-only
+  // server-side; a workspace admin sees its read-only notice above the section.
   {
     path: '/appearance', element: <AppearancePanel />, tier: 'admin', archetype: 'admin', chrome: 'narrow',
-    nav: { group: 'Deployment & customization', labelKey: 'appearanceLabel', icon: SparklesIcon, hintKey: 'appearanceHint', order: 60, superadminOnly: true },
+    nav: { group: 'Deployment & customization', labelKey: 'appearanceLabel', icon: SparklesIcon, hintKey: 'appearanceHint', order: 60, requiredScope: 'host:members:manage' },
   },
 ];
 
@@ -414,7 +433,8 @@ const KNOWN_PATH_COLLISIONS: ReadonlySet<string> = new Set<string>([]);
 // ADR 1031 — an adopter records a deliberate claim on a host path in ITS OWN file,
 // `src/adopter/chrome/knownPathCollisions.ts` (optional; openwop-app has none), with
 // a reason. The guard stays on in every tree; see `pathCollisions.ts` for the rules
-// (exact owner set, an adopter owner required, stale entries fail).
+// (exact owner set, an adopter owner required, stale entries fail, and an entry whose
+// owner this build does not compose is dormant).
 {
   const { unexpected, invalidAdopterEntries } = checkPathCollisions(
     FEATURES,

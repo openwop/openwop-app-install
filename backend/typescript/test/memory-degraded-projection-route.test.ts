@@ -37,7 +37,7 @@ import Ajv2020 from 'ajv/dist/2020.js';
 import { createApp } from '../src/index.js';
 import { getAgentRegistry } from '../src/executor/agentRegistry.js';
 import { MEMORY_DIMENSIONS } from '../src/host/memoryDimensions.js';
-import { corpusSchema } from './support/corpusSchema.js';
+import { corpusSchemaId, registerCorpusSchemas } from './support/corpusSchema.js';
 
 const H = { authorization: 'Bearer dev-token', 'content-type': 'application/json' };
 /** Bearer callers resolve to the shared `default` tenant (bearer-shared posture). */
@@ -222,9 +222,8 @@ describe('RFC 0080 §C — the iff-contract over the WHOLE inventory (the corpus
   });
 
   it('the response validates against the corpus agent-inventory-response schema', async () => {
-    const schema = corpusSchema('agent-inventory-response.schema.json');
-    const ajv = new Ajv2020({ strict: false, allErrors: true });
-    const validate = ajv.compile(schema);
+    const ajv = registerCorpusSchemas(new Ajv2020({ strict: false, allErrors: true }));
+    const validate = ajv.getSchema(corpusSchemaId('agent-inventory-response.schema.json'))!;
     const body = await listAgents();
     if (!validate(body)) {
       throw new Error(`GET /agents violated agent-inventory-response.schema.json: ${ajv.errorsText(validate.errors)}`);

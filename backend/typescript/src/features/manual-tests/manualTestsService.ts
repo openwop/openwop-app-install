@@ -11,9 +11,12 @@
  * @see docs/adr/0183-manual-test-runner-feature-parity.md
  * @see backend/typescript/src/host/uiStateStore.ts (the per-user pattern)
  */
+import { declarePiiFields } from '../../host/dataClassification.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
+import type { SubjectExportSections } from '../../host/subjectExport.js';
 
 export const TEST_STATUSES = ['untested', 'pass', 'fail', 'blocked', 'skip'] as const;
 export type TestStatus = (typeof TEST_STATUSES)[number];
@@ -35,6 +38,9 @@ const MAX_CASES = 500;      // far above the largest suite
 const MAX_NOTE_LEN = 4000;
 
 const runs = new DurableCollection<ManualTestRun>('manual-tests:run', (r) => r.runId, undefined, (r) => r.tenantId);
+declareCollection('manual-tests:run', { // ADR 1169 P2
+  owner: 'manual-tests', description: 'One tester run of one manual-test suite: per case pass, fail, blocked or skip with free-text notes, keyed by the tester', tenantKey: 'indexed', pii: ['subjectRef', 'runId', 'results'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no delete path in code; deleted by subject erasure or tenant teardown' },
+});
 
 const nowIso = (): string => new Date().toISOString();
 const runId = (tenantId: string, subjectRef: string, suiteKey: string): string => `${tenantId}:${subjectRef}:${suiteKey}`;
@@ -102,4 +108,22 @@ export async function eraseManualTestRunsSubject(tenantId: string, subjectKey: s
     rowsTouched += 1;
   }
   return { rowsTouched };
+}
+
+// Census wave G — the tester and their notes; eraseManualTestRunsSubject deletes the row.
+declarePiiFields('manual-tests:run', ['subjectRef', 'results'], { maskGloballyByFieldName: false });
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseManualTestRunsSubject`, matched
+ * the SAME way (the tenant index, `subjectRef` in `subjectKeyForms`).
+ *  - `manualTestRuns`: each suite run the person recorded: the suite, and per
+ *    case the verdict, their note and when. Read only.
+ */
+export async function exportManualTestRunsSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const out = (await runs.listForTenantIndexed(tenantId))
+    .filter((r) => r.tenantId === tenantId && forms.has(r.subjectRef))
+    .sort((a, b) => a.suiteKey.localeCompare(b.suiteKey))
+    .map((r) => ({ subjectRef: r.subjectRef, suiteKey: r.suiteKey, results: r.results, updatedAt: r.updatedAt }));
+  return out.length ? { manualTestRuns: out } : {};
 }

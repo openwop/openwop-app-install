@@ -59,3 +59,20 @@ Firebase Hosting buffers the `/api` rewrite, which breaks SSE. `up.sh` builds
 the SPA with `VITE_OPENWOP_SSE_BASE_URL` pointed **directly** at the Cloud Run
 service URL so run streams bypass the CDN. This is the GCP-specific shape of the
 same non-buffering-edge requirement every pack documents.
+
+## Backup and restore
+
+Pick a recovery tier (ADR 1201, [`../RESTORE.md`](../RESTORE.md)) and pass it as
+`OPENWOP_RECOVERY_TIER` to `up.sh` (default `small-team`). The script sets it on
+the service and prints the Cloud SQL flags that tier needs. It does not create
+or change the database; DEPLOY.md §11 has both commands and how to patch an
+existing instance.
+
+| | `small-team` (default) | `production` |
+|---|---|---|
+| Extra spend | None | Regional HA, about 2x the instance |
+| Cloud SQL | `ZONAL`, 7 backups, deletion protection. PITR optional (`OPENWOP_RECOVERY_PITR=true`) | `REGIONAL`, PITR, 30 backups, 7 days of logs, deletion protection |
+| Targets | Lose at most 24 hours (5 minutes with PITR); serve again within 4 hours | Lose at most 5 minutes; serve again within 60 minutes |
+
+Turn on object versioning for the blob bucket. Rehearse a restore with
+`scripts/restore-drill.sh --tier <your tier>`.

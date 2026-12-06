@@ -17,8 +17,9 @@
  *                    `DELETE FROM <table>` in BOTH adapters.
  *  - TORN_DOWN     — no subject data beyond the tenant; tenant teardown is its
  *                    delete path. Pinned: it has a `tenant_id` column (so the ADR
- *                    0284 introspection reaches it). Empty today: no table was
- *                    verified into it.
+ *                    0284 introspection reaches it). First entry:
+ *                    `analytics_event_outbox` (ADR 1186), verified by its
+ *                    teardown witness in `adr1186-analytics-event-outbox.test.ts`.
  *  - EXEMPT        — no subject data at all; carries its reason.
  *  - UNCLASSIFIED_PRE_EXISTING — tables that existed before this ratchet and were
  *                    NOT audited for it. Allowed, shrink-only: a new table may not
@@ -62,11 +63,21 @@ const ERASED = new Map<string, Erased>([
   }],
 ]);
 
-const TORN_DOWN = new Map<string, string>();
+const TORN_DOWN = new Map<string, string>([
+  // ADR 1186 (WS14 ANA-2). Only run events write it today: `subject_ref` is
+  // `run:<id>` and `properties` never carries the event payload, so a row holds
+  // no person-subject data beyond its tenant. ANA-7 moves it to ERASED (an
+  // eraser on `subject_ref`) BEFORE any visitor- or contact-keyed stream writes it.
+  ['analytics_event_outbox', 'run-event rows only (subject_ref = run:<id>, no payload); tenant teardown deletes it via tenant_id introspection; ANA-7 adds the subject eraser before a person-keyed stream writes it'],
+]);
 
 const EXEMPT = new Map<string, string>([
   ['__schema_version', 'one row: the schema migration number and when it was applied'],
   ['__app_meta', 'app version and app-migration markers (host/appVersion.ts, host/appMigrations.ts); no tenant, no subject'],
+  // ADR 1200 SEC-7 finding: sqlite mig 61's rebuild scratch table. It exists only
+  // inside that migration's one transaction and is renamed to
+  // `messaging_routing_rules` before COMMIT, so no install ever holds a row in it.
+  ['messaging_routing_rules_v2', 'sqlite mig 61 rebuild scratch table; renamed to messaging_routing_rules inside the same transaction, never holds rows after it'],
 ]);
 
 /** Not audited by this ratchet. Shrink-only — see the ceiling. */

@@ -36,7 +36,11 @@ const DELIVERABLES = [
 ]
 // Agent-harness meta: must sit at the root to be discovered, stripped from the bundle.
 const HARNESS = ['CLAUDE.md', 'AGENTS.md']
-const ALLOWED = new Set([...DELIVERABLES, ...HARNESS])
+// Session coordination: the pointer to every session's in-flight work (status/,
+// one file per session, ADR 1230 D4), kept at the root so a session finds it at
+// start-up; not a deliverable, so the bundle strips it and status/ too.
+const COORDINATION = ['STATUS.md']
+const ALLOWED = new Set([...DELIVERABLES, ...HARNESS, ...COORDINATION])
 
 const found = readdirSync(ROOT).filter((f) => f.endsWith('.md'))
 const strays = found.filter((f) => !ALLOWED.has(f)).sort()

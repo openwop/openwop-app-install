@@ -22,8 +22,10 @@
  * pass refuses with a typed error rather than guessing.
  */
 import { DurableCollection, hostExtStorage } from '../../../host/hostExtPersistence.js';
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { registerSubjectEraser } from '../../../host/subjectErasure.js';
 import { subjectKeyForms } from '../../../host/subjectErasureRedaction.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../../host/subjectExport.js';
 import { registerRetentionPurger, purgeRowsByAge } from '../../../host/retentionPurger.js';
 import type { BundleScope } from '../../../host/inMemorySurfaces.js';
 import { OpenwopError } from '../../../types.js';
@@ -59,6 +61,9 @@ export const campaignQueue = new DurableCollection<CampaignQueueRow>(
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('job-search:campaign-queue', { // ADR 1169 P2
+  owner: 'job-search', description: 'Which person queued a kanban card for an auto-apply campaign run', tenantKey: 'indexed', pii: ['subjectId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it' },
+});
 
 /** Record who queued a card. Insert-if-absent: a row is never rewritten, so a
  *  later caller cannot re-point a card at themselves or anyone else. */
@@ -128,6 +133,22 @@ export async function eraseSubjectCampaignQueue(tenantId: string, subjectKey: st
 }
 
 registerSubjectEraser(eraseSubjectCampaignQueue);
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectCampaignQueue`, matched
+ * the SAME way (this tenant's prefix, `subjectId` in `subjectKeyForms`).
+ *  - `jobSearchCampaignQueue`: each kanban card the person queued for an
+ *    auto-apply run, and when. Read only.
+ */
+export async function exportSubjectCampaignQueue(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const out = (await campaignQueue.listByPrefix(`${tenantId}:`))
+    .filter((r) => r.tenantId === tenantId && forms.has(r.subjectId))
+    .map((r) => ({ cardId: r.cardId, subjectId: r.subjectId, createdAt: r.createdAt }));
+  return out.length ? { jobSearchCampaignQueue: out } : {};
+}
+registerSubjectExporter(exportSubjectCampaignQueue, { mirrors: ['eraseSubjectCampaignQueue'] });
 
 // A queue row outlives its card's usefulness once the card ran; it is pacing
 // metadata with a person attached, so it ages out on the store's PII window.

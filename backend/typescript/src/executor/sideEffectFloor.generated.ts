@@ -29,15 +29,21 @@
  * ADR 0572, not here: a build-only invariant forbids `src/` from referencing
  * it, and that guard matches the filename in ANY spelling, comments included.)
  *
- * Manifest census at generation time (767 distinct typeIds):
- *    316  side-effect
+ * CORRECTED 2026-12-01 (ADR 1151): `MANIFEST_FAST_PATH_SERVED` is the GLOBAL
+ * static fast path. It is not the selected module's whole runtime policy: an
+ * accepted pack module's explicit `role: "side-effect"` is served even when its
+ * typeId is held back here, and current refusal/revocation admission precedes
+ * serving. A `pure` declaration cannot lower any floor.
+ *
+ * Manifest census at generation time (773 distinct typeIds):
+ *    321  side-effect
  *    273  action
  *    114  pure
- *     38  read
+ *     39  read
  *     16  streaming-output
  *     10  gate
  *
- * Floor 392 = served 324 + held 68:
+ * Floor 398 = served 330 + held 68:
  *     34  held: ai-invocation-log
  *      9  held: ai-opaque-not-logged
  *     24  held: deferred-role-semantics
@@ -282,6 +288,10 @@ export const MANIFEST_SIDE_EFFECT_FLOOR: ReadonlySet<string> = new Set([
   'feature.app-builder.nodes.deploy-app',
   'feature.assistant.nodes.compose-briefing',
   'feature.assistant.nodes.enqueue-action',
+  'feature.campaign-autopilot.nodes.launch-ads',
+  'feature.campaign-autopilot.nodes.launch-emails',
+  'feature.campaign-autopilot.nodes.launch-pages',
+  'feature.campaign-autopilot.nodes.mark-active',
   'feature.campaign-autopilot.nodes.start-stage',
   'feature.campaign-brief.nodes.build-targeting',
   'feature.campaign-brief.nodes.extract-voc',
@@ -290,6 +300,8 @@ export const MANIFEST_SIDE_EFFECT_FLOOR: ReadonlySet<string> = new Set([
   'feature.campaign-channels.nodes.create-creative-briefs',
   'feature.campaign-channels.nodes.publish-ad-variants',
   'feature.campaign-channels.nodes.publish-email-sequence',
+  'feature.campaign-channels.nodes.publish-landing-page',
+  'feature.campaign-channels.nodes.record-outcome',
   'feature.campaign-channels.nodes.render-concepts',
   'feature.campaign-connectors.nodes.audience-sync',
   'feature.campaign-connectors.nodes.dispatch-conversions',
@@ -450,7 +462,8 @@ export const MANIFEST_SIDE_EFFECT_FLOOR: ReadonlySet<string> = new Set([
  *  `core.storage.blob-put`, ADR 0533's ten `core.openwop.http.*` senders).
  *
  *  A typeId ABSENT here is not "safe to re-execute" — it is "not yet served",
- *  and at runtime it still reaches an ADR 0531 seam and throws. */
+ *  and at runtime it still reaches an ADR 0531 seam and throws. Selected-module
+ *  runtime floors and current admission also apply (ADR 1151). */
 export const MANIFEST_FAST_PATH_SERVED: ReadonlySet<string> = new Set([
   'ads.image.generate',
   'ads.publish.google',
@@ -639,11 +652,17 @@ export const MANIFEST_FAST_PATH_SERVED: ReadonlySet<string> = new Set([
   'feature.app-builder.nodes.deploy-app',
   'feature.assistant.nodes.compose-briefing',
   'feature.assistant.nodes.enqueue-action',
+  'feature.campaign-autopilot.nodes.launch-ads',
+  'feature.campaign-autopilot.nodes.launch-emails',
+  'feature.campaign-autopilot.nodes.launch-pages',
+  'feature.campaign-autopilot.nodes.mark-active',
   'feature.campaign-autopilot.nodes.start-stage',
   'feature.campaign-brief.nodes.promote-kernel',
   'feature.campaign-channels.nodes.create-creative-briefs',
   'feature.campaign-channels.nodes.publish-ad-variants',
   'feature.campaign-channels.nodes.publish-email-sequence',
+  'feature.campaign-channels.nodes.publish-landing-page',
+  'feature.campaign-channels.nodes.record-outcome',
   'feature.campaign-channels.nodes.render-concepts',
   'feature.campaign-connectors.nodes.audience-sync',
   'feature.campaign-connectors.nodes.dispatch-conversions',
@@ -1171,6 +1190,11 @@ export const MANIFEST_DECLARED_TYPE_IDS: ReadonlySet<string> = new Set([
   'feature.cad.nodes.mesh-import',
   'feature.cad.nodes.render',
   'feature.cad.nodes.sketch-solve',
+  'feature.campaign-autopilot.nodes.launch-ads',
+  'feature.campaign-autopilot.nodes.launch-check',
+  'feature.campaign-autopilot.nodes.launch-emails',
+  'feature.campaign-autopilot.nodes.launch-pages',
+  'feature.campaign-autopilot.nodes.mark-active',
   'feature.campaign-autopilot.nodes.preflight',
   'feature.campaign-autopilot.nodes.start-stage',
   'feature.campaign-brief.nodes.build-targeting',
@@ -1195,6 +1219,7 @@ export const MANIFEST_DECLARED_TYPE_IDS: ReadonlySet<string> = new Set([
   'feature.campaign-channels.nodes.publish-email-sequence',
   'feature.campaign-channels.nodes.publish-landing-page',
   'feature.campaign-channels.nodes.publish-social-posts',
+  'feature.campaign-channels.nodes.record-outcome',
   'feature.campaign-channels.nodes.render-concepts',
   'feature.campaign-connectors.nodes.audience-sync',
   'feature.campaign-connectors.nodes.dispatch-conversions',

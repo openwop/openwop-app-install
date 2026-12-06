@@ -15,6 +15,7 @@
  */
 import { OpenwopError } from '../../types.js';
 import { DurableCollection, hostExtStorage } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { casRewrite } from './casRewrite.js';
 import { cleanString } from '../../host/boundedStrings.js';
 import { DEFAULT_UTM_POLICY, UTM_PARAMS, lintTrackedUrl, type UtmParam, type UtmPolicy, type UtmViolation } from '../../host/trackedUrl.js';
@@ -44,6 +45,12 @@ export interface UtmAlias {
 }
 
 const policies = new DurableCollection<UtmPolicyRow>('campaign-intel:utm-policy', (r) => `${r.tenantId}::${r.orgId}`, undefined, (r) => r.tenantId);
+declareCollection('campaign-intel:utm-alias', { // ADR 1169 P2
+  owner: 'campaign-intel', description: 'A mapping from a raw utm_campaign value of an org to a campaign, with the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the alias' },
+});
+declareCollection('campaign-intel:utm-policy', { // ADR 1169 P2
+  owner: 'campaign-intel', description: 'The UTM policy of an org with its version and last editor', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per org, overwritten in place and never deleted' },
+});
 const aliases = new DurableCollection<UtmAlias>('campaign-intel:utm-alias', (r) => `${r.tenantId}::${r.orgId}::${r.utmCampaign}`, undefined, (r) => r.tenantId);
 
 /** A campaign's attribution join key (C8): its `utm.campaign`, else its brief
@@ -152,6 +159,24 @@ export async function deleteAlias(tenantId: string, orgId: string, utmCampaign: 
 
 /** Subject erasure: policies and aliases are the org's configuration and are
  *  kept; the person's `updatedBy` / `createdBy` is tombstoned. */
+/** ADR 1170 P2 — the read half of `eraseUtmGovernanceActors`: the UTM policies a
+ *  form last saved (org and when; the policy is org configuration) and the
+ *  aliases a form created. */
+export async function utmGovernanceActorRows(tenantId: string, forms: ReadonlySet<string>): Promise<{
+  policies: Array<{ orgId: string; version: number; updatedBy: string; updatedAt: string }>;
+  aliases: Array<{ orgId: string; utmCampaign: string; campaignId: string; createdBy: string; createdAt: string }>;
+}> {
+  const policyRows = (await policies.listForTenantIndexed(tenantId))
+    .filter((p) => p.tenantId === tenantId && forms.has(p.updatedBy))
+    .sort((a, b) => a.orgId.localeCompare(b.orgId))
+    .map((p) => ({ orgId: p.orgId, version: p.version, updatedBy: p.updatedBy, updatedAt: p.updatedAt }));
+  const aliasRows = (await aliases.listForTenantIndexed(tenantId))
+    .filter((a) => a.tenantId === tenantId && forms.has(a.createdBy))
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.utmCampaign.localeCompare(b.utmCampaign))
+    .map((a) => ({ orgId: a.orgId, utmCampaign: a.utmCampaign, campaignId: a.campaignId, createdBy: a.createdBy, createdAt: a.createdAt }));
+  return { policies: policyRows, aliases: aliasRows };
+}
+
 export async function eraseUtmGovernanceActors(tenantId: string, forms: ReadonlySet<string>, tombstone: string): Promise<number> {
   let n = 0;
   for (const p of await policies.listForTenantIndexed(tenantId)) {

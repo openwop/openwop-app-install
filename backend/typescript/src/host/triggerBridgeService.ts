@@ -36,6 +36,7 @@
 import { randomUUID } from 'node:crypto';
 import { createHash } from 'node:crypto';
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { onWorkflowForked } from './workflowsRegistry.js';
 import { casRepoint } from './forkRepoint.js';
 import { registerKvAgeOut } from './kvAgeOut.js';
@@ -146,10 +147,43 @@ let dedupRetentionMs = 24 * 60 * 60 * 1000;
 const DEDUP_MAX_ENTRIES = 50_000;
 
 const subscriptions = new DurableCollection<TriggerSubscription>('triggerbridge:sub', (s) => s.subscriptionId);
+declareCollection('triggerbridge:sub', { // ADR 1169 P2
+  owner: 'host', description: 'A trigger subscription of a tenant: source, state, dedup and retry policy, label, the workflow it starts, the owning feature, verification mode and the fingerprint of its signing secret', tenantKey: 'field', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept until the subscription is deleted' },
+});
 // A single deliveryId spans multiple attempt rows (retry/dead-letter), so the
 // row key is composite: `<deliveryId>:<attempt>`.
-const deliveriesCol = new DurableCollection<DeliveryAttempt>('triggerbridge:delivery', (d) => `${d.deliveryId}:${d.attempt}`);
+/** ADR 1169 RI-10 — the stored row also carries its subscription's tenant, so the
+ *  age-out's legal-hold check can attribute it. Rows written before this have
+ *  none. The tenant is never part of the wire `DeliveryAttempt`. */
+type StoredDeliveryAttempt = DeliveryAttempt & { tenantId?: string };
+const deliveriesCol = new DurableCollection<StoredDeliveryAttempt>('triggerbridge:delivery', (d) => `${d.deliveryId}:${d.attempt}`);
+declareCollection('triggerbridge:delivery', { // ADR 1169 P2
+  owner: 'host', description: 'One attempt of one trigger delivery: subscription, its tenant, opaque dedup key, attempt number, outcome and the started run (rows written before ADR 1169 RI-10 carry no tenant)', tenantKey: 'field', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 30 }, references: [{ field: 'subscriptionId', target: 'triggerbridge:sub', onDelete: 'cascade' }],
+});
+/** ADR 1169 RI-10 — delivery attempts age out after this (the operations panel
+ *  shows the recent ones; the dead-letter sink keeps its own 7-day window). */
+export const TRIGGER_DELIVERY_RETENTION_DAYS = 30;
+registerKvAgeOut({
+  id: 'triggerbridge:delivery',
+  prefix: 'hostext:triggerbridge:delivery:',
+  ttlDays: TRIGGER_DELIVERY_RETENTION_DAYS,
+  timestampField: 'at',
+  // Rows written before RI-10 carry no tenant; derive it from the row's
+  // subscription so a held tenant's legacy deliveries are kept. A row whose
+  // subscription cannot be read is kept too (the seam fails closed).
+  resolveTenant: async (row, _id, storage) => {
+    const subscriptionId = row.subscriptionId;
+    if (typeof subscriptionId !== 'string' || !subscriptionId) return null;
+    const raw = await storage.kvGet(`hostext:triggerbridge:sub:${subscriptionId}`);
+    if (raw === null) return null;
+    const tenantId = (JSON.parse(raw) as { tenantId?: unknown }).tenantId;
+    return typeof tenantId === 'string' && tenantId ? tenantId : null;
+  },
+});
 const dedupCol = new DurableCollection<DedupRow>('triggerbridge:dedup', (r) => r.k);
+declareCollection('triggerbridge:dedup', { // ADR 1169 P2
+  owner: 'host', description: 'The dedup index of trigger deliveries: a one-way hashed dedup key, the run it started and when; it carries no tenant id', tenantKey: 'host-global', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'scratch', hours: 24 },
+});
 
 /**
  * RFC 0232 / ADR 0805 — the trigger-delivery dead-letter sink. A dead-lettered
@@ -189,6 +223,9 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const INVERT_FROM = 9_999_999_999_999;
 
 const deadLettersCol = new DurableCollection<TriggerDeadLetter>('triggerbridge:deadletter', (r) => r.k);
+declareCollection('triggerbridge:deadletter', { // ADR 1169 P2
+  owner: 'host', description: 'A dead-lettered trigger delivery: subscription, delivery id, attempt, any subscription state change and the reason; ids, enums and instants only', tenantKey: 'field', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 7 }, references: [{ field: 'subscriptionId', target: 'triggerbridge:sub', onDelete: 'cascade' }],
+});
 registerKvAgeOut({
   id: 'triggerbridge:deadletter',
   prefix: 'hostext:triggerbridge:deadletter:',
@@ -428,6 +465,7 @@ export async function listAllSubscriptions(): Promise<TriggerSubscription[]> {
 export async function listDeliveries(subscriptionId: string): Promise<DeliveryAttempt[]> {
   return (await deliveriesCol.list())
     .filter((d) => d.subscriptionId === subscriptionId)
+    .map((d): DeliveryAttempt => { const { tenantId: _tenant, ...wire } = d; void _tenant; return wire; })
     .sort((a, b) => a.at.localeCompare(b.at) || a.attempt - b.attempt);
 }
 
@@ -476,7 +514,7 @@ export async function deliver(input: {
   for (let attempt = 1; attempt <= max; attempt++) {
     try {
       const runId = await input.fire(deliveryId);
-      await deliveriesCol.put({ deliveryId, subscriptionId: sub.subscriptionId, dedupKey: input.dedupKey, attempt, outcome: 'delivered', runId, at: nowIso() });
+      await deliveriesCol.put({ deliveryId, subscriptionId: sub.subscriptionId, tenantId: sub.tenantId, dedupKey: input.dedupKey, attempt, outcome: 'delivered', runId, at: nowIso() });
       if (sub.dedupEnabled) await dedupCol.put({ k: input.dedupKey, runId, at: nowMs() });
       return { outcome: 'delivered', deliveryId, runId, attempts: attempt };
     } catch {
@@ -484,6 +522,7 @@ export async function deliver(input: {
       await deliveriesCol.put({
         deliveryId,
         subscriptionId: sub.subscriptionId,
+        tenantId: sub.tenantId,
         dedupKey: input.dedupKey,
         attempt,
         outcome: last ? 'dead-lettered' : 'retrying',
@@ -525,9 +564,11 @@ export async function deliver(input: {
  */
 export async function recordRefusedDelivery(subscriptionId: string, dedupKey: string): Promise<void> {
   const deliveryId = `dlv-refused-${randomUUID()}`;
+  const sub = await subscriptions.get(subscriptionId);
   await deliveriesCol.put({
     deliveryId,
     subscriptionId,
+    ...(sub ? { tenantId: sub.tenantId } : {}),
     dedupKey,
     attempt: 1,
     outcome: 'dead-lettered',
@@ -535,7 +576,6 @@ export async function recordRefusedDelivery(subscriptionId: string, dedupKey: st
   });
   // RFC 0232 §C.3 — a refused post IS a dead-lettered delivery, and carries no
   // `stateChange`: refusing it changed nothing (RFC 0230 §C.1).
-  const sub = await subscriptions.get(subscriptionId);
   if (sub) await putDeadLetter({ sub, deliveryId, dedupKey, attempt: 1, reason: 'verification_failed' });
 }
 

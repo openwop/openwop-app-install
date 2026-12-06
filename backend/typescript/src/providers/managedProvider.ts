@@ -47,14 +47,16 @@
 
 import { resolve as resolvePath } from 'node:path';
 import {
+  byokSecretsBinding,
   decrypt,
   encrypt,
-  loadMasterKey,
+  loadKeyring,
   type EncryptedRecord,
 } from '../byok/encryption.js';
 import { createLogger } from '../observability/logger.js';
 import { managedUsageBucket, isReservedUsageBucket, usageBucketMatchersForTenant } from './managedUsageScope.js';
 import { registerSubjectEraser } from '../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../host/subjectExport.js';
 import type { Storage } from '../storage/storage.js';
 import { managedAnonSignInRequired } from '../host/deployPosture.js';
 import { managedBalanceAvailable } from '../host/managedBalanceHook.js';
@@ -430,6 +432,24 @@ export async function eraseSubjectManagedUsage(tenantId: string, subjectKey: str
   await storageRef.deleteMediaUsageForTenant(bucket);
 }
 
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectManagedUsage`: the SAME
+ * re-derived bucket (`managedUsageBucket(tenantId, subjectKey)`), and only when it is
+ * a reserved per-subject bucket (a single-principal tenant's own row is operator
+ * accounting, which the eraser keeps):
+ *  - `managedTokenUsage`: the person's managed free-tier tokens per provider per day.
+ *  - `managedMediaUsage`: their text-to-speech characters and speech-to-text bytes per day.
+ * Never the bucket key itself (a one-way hash, the `describeOwnManagedUsage` rule).
+ * Read only.
+ */
+export async function exportSubjectManagedUsage(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!storageRef || !tenantId || !subjectKey) return {};
+  const bucket = managedUsageBucket(tenantId, subjectKey);
+  if (!isReservedUsageBucket(bucket)) return {};
+  const { managed, media } = await storageRef.listUsageForBucket(bucket);
+  return { ...(managed.length ? { managedTokenUsage: managed } : {}), ...(media.length ? { managedMediaUsage: media } : {}) };
+}
+
 /** What a caller can be told about their OWN managed free-tier usage today.
  *  Deliberately carries NO bucket key — see `describeOwnManagedUsage`. */
 export interface OwnManagedUsage {
@@ -529,6 +549,7 @@ export async function eraseTenantOwnedUsage(
 
 export async function bootstrapManagedProvider(): Promise<void> {
   registerSubjectEraser(eraseSubjectManagedUsage);
+  registerSubjectExporter(exportSubjectManagedUsage, { mirrors: ['eraseSubjectManagedUsage'] }); // ADR 1170 P2
   if (!storageRef || !masterKeyPathRef) {
     throw new Error('managedProvider not configured — call configureManagedProvider() first.');
   }
@@ -555,7 +576,7 @@ export async function bootstrapManagedProvider(): Promise<void> {
     if (existing) {
       try {
         const rec = JSON.parse(existing) as EncryptedRecord;
-        const current = decrypt(rec, loadMasterKey(masterKeyPathRef));
+        const current = decrypt(rec, loadKeyring(masterKeyPathRef), byokSecretsBinding(t.storageRef));
         if (current === envKey) {
           log.info('managed provider key unchanged from env — no rotation needed', { providerId });
           continue;
@@ -564,8 +585,7 @@ export async function bootstrapManagedProvider(): Promise<void> {
         // Stored record undecryptable — overwrite below.
       }
     }
-    const masterKey = loadMasterKey(masterKeyPathRef);
-    const record = encrypt(envKey, masterKey);
+    const record = encrypt(envKey, loadKeyring(masterKeyPathRef), byokSecretsBinding(t.storageRef));
     await storageRef.upsertEncryptedSecret(
       t.storageRef,
       JSON.stringify(record),
@@ -584,7 +604,7 @@ async function resolveManagedKey(storageRefName: string): Promise<string | null>
   if (!enc) return null;
   try {
     const rec = JSON.parse(enc) as EncryptedRecord;
-    const pt = decrypt(rec, loadMasterKey(masterKeyPathRef));
+    const pt = decrypt(rec, loadKeyring(masterKeyPathRef), byokSecretsBinding(storageRefName));
     decryptCache.set(storageRefName, pt);
     return pt;
   } catch (err) {

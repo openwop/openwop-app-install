@@ -26,7 +26,7 @@ fly postgres attach openwop-db --app openwop-app    # sets DATABASE_URL secret
 fly secrets set --app openwop-app \
   OPENWOP_STORAGE_DSN="$(fly ssh console --app openwop-app -C 'printenv DATABASE_URL' 2>/dev/null | tr -d '\r')" \
   OPENWOP_SESSION_SECRET="$(openssl rand -base64 32)" \
-  OPENWOP_BYOK_ENCRYPTION_KEY="$(openssl rand -base64 32)"
+  OPENWOP_BYOK_ENCRYPTION_KEY="$(openssl rand -hex 32)"
 # (Simpler: read DATABASE_URL from `fly secrets list` / the attach output and
 #  paste it into OPENWOP_STORAGE_DSN.)
 
@@ -66,3 +66,21 @@ or keep the portable local-AES key for a single-tenant install.
 | BYOK secret wrap | local-AES (default) or cross-cloud KMS |
 | Identity | anon cookie, or any OIDC issuer |
 | Edge / SPA / SSE | Fly proxy (non-buffering); SPA served per above |
+
+## Backup and restore
+
+Set the recovery tier with `OPENWOP_RECOVERY_TIER` (in `fly.toml`; ADR 1201,
+[`../RESTORE.md`](../RESTORE.md)). It defaults to `small-team`.
+
+- **`small-team`** works on any plan with daily backups. Targets: lose at most
+  24 hours (5 minutes with point-in-time recovery, then also set
+  `OPENWOP_RECOVERY_PITR=true`), serve again within 4 hours.
+- **`production`** needs a Fly Postgres plan with a high-availability
+  standby and point-in-time recovery. Targets: lose at most 5 minutes, serve
+  again within 60 minutes.
+
+This project has not verified what each Fly plan includes, so check the
+platform's documentation, then prove it: run
+`scripts/restore-drill.sh --tier <your tier>`. This pack counts as certified for
+the production tier only after that drill passes against the production
+targets (ADR 1201 D9).

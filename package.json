@@ -12,6 +12,7 @@
     "ci:e2e-report": "node scripts/e2e-ledger-report.mjs",
     "sync": "bash scripts/git-sync.sh",
     "ci:quick": "OPENWOP_CI_QUICK=1 bash scripts/ci.sh",
+    "ci:pg-live": "bash scripts/pg-live-lane.sh",
     "ci:full": "OPENWOP_CI_E2E=1 OPENWOP_CI_E2E_ROUTES=1 OPENWOP_CI_LIVE=1 bash scripts/ci.sh",
     "hooks:install": "git config core.hooksPath scripts/git-hooks && echo 'pre-push gate enabled — runs npm run ci; bypass with git push --no-verify'",
     "browse": "tools/browser/browse.sh",
@@ -24,6 +25,6 @@
   },
   "devDependencies": {
     "playwright": "1.59.1",
-    "tracegate-ci": "0.10.6"
+    "tracegate-ci": "0.11.1"
   }
 }

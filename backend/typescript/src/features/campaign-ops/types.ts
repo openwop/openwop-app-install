@@ -25,8 +25,9 @@ export interface ClientAccount {
   status: ClientStatus;
   /** ADR 0926 D3 — new clients start in preview (nothing is written). */
   mode: ClientMode;
-  /** ADR 0924 D4 — `agency` (P0) or `client` (P1: a client approver decides
-   *  through the portal). `client_and_agency` is P2. */
+  /** ADR 0924 D4 — `agency` (P0), `client` (P1: a client approver decides
+   *  through the portal) or `client_and_agency` (P2b: one approve from each party,
+   *  in either order, on a verified link; compiled by `changeSetApproverSpec`). */
   approvalPolicy: ApprovalPolicyMode;
   /** ADR 0927 D2 — demo rows. */
   synthetic?: true;
@@ -46,8 +47,10 @@ export interface ClientAccount {
   updatedAt: string;
 }
 
-export type ApprovalPolicyMode = 'agency' | 'client';
-export const APPROVAL_POLICY_MODES: readonly ApprovalPolicyMode[] = ['agency', 'client'];
+export type ApprovalPolicyMode = 'agency' | 'client' | 'client_and_agency';
+export const APPROVAL_POLICY_MODES: readonly ApprovalPolicyMode[] = ['agency', 'client', 'client_and_agency'];
+/** The modes in which a client approver votes through the portal. */
+export const clientVotes = (mode: ApprovalPolicyMode | undefined): boolean => mode === 'client' || mode === 'client_and_agency';
 
 /**
  * ADR 0924 D5 (P1) — a person at the client who decides change sets through the
@@ -258,7 +261,13 @@ export interface ChangeSet {
   /** ADR 0923 D6. */
   hash: string;
   status: ChangeSetStatus;
-  staleReason?: 'request_changed' | 'asset_changed';
+  /** `policy_changed` (ADR 0924 P2b): the client's approval policy changed while
+   *  this change was in review, so the review was closed; regenerate to review it
+   *  under the new policy. */
+  staleReason?: 'request_changed' | 'asset_changed' | 'policy_changed';
+  /** ADR 0924 Q2 (P2b) — set when the CLIENT rejected: they asked for changes,
+   *  with a comment (the portal requires one). */
+  rejectedAs?: 'changes_requested';
   model?: { provider?: string; model?: string };
   idempotencyKey: string;
   createdBy: string;

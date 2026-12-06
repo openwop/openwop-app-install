@@ -26,8 +26,10 @@
 
 import { randomUUID } from 'node:crypto';
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { registerSubjectEraser } from './subjectErasure.js';
 import { subjectKeyForms } from './subjectErasureRedaction.js';
+import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 import { OpenwopError } from '../types.js';
 
 /** ADR 0464 — the sentinel an anonymized attribution / redacted reason becomes. */
@@ -57,6 +59,9 @@ const delegations = new DurableCollection<ApprovalDelegation>(
   'approval:delegation',
   (d) => `${d.tenantId}:${d.delegationId}`,
 );
+declareCollection('approval:delegation', { // ADR 1169 P2
+  owner: 'host', description: 'An approval delegation window of a tenant: the principal, the delegate, start and end, reason, and the creating and revoking users', tenantKey: 'id-prefix', pii: ['fromSubject', 'toSubject', 'reason', 'createdBy', 'revokedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept after expiry or revocation as a record; an erasure of either party deletes the row' },
+});
 
 const MAX_WINDOW_MS = 366 * 24 * 60 * 60 * 1000; // a year — OOO, not abdication
 
@@ -198,6 +203,56 @@ export async function eraseDelegationsForSubject(tenantId: string, subjectKey: s
  *  module-load side effects can be silently lost to import-graph changes). */
 export function registerApprovalDelegationsErasure(): void {
   registerSubjectEraser(async function eraseApprovalDelegations(tenantId, subjectKey) { await eraseDelegationsForSubject(tenantId, subjectKey); });
+  registerSubjectExporter(exportApprovalDelegationsSubject, { mirrors: ['eraseApprovalDelegations'] });
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseApprovalDelegations`, matched
+ * the SAME way (the tenant prefix, `subjectKeyForms`):
+ *  - `approvalDelegations`: each delegation the person is the principal or the
+ *    delegate of (the rows the eraser deletes): the window, the reason, revoked.
+ *    The other party, and a creator or revoker who is someone else, are
+ *    `other-participant`.
+ *  - `approvalDelegationsAdministered`: delegations between other people that
+ *    the person created or revoked (the eraser tombstones them there): the
+ *    window, the reason when they wrote it, and their role. Both parties are
+ *    `other-participant`.
+ * Already-erased tombstones are not the person's and are not matched. Read only.
+ */
+export async function exportApprovalDelegationsSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const who = (v: string | undefined): string | undefined => (v === undefined ? undefined : forms.has(v) ? v : 'other-participant');
+  const party: unknown[] = [];
+  const administered: unknown[] = [];
+  const rows = (await delegations.listByPrefix(`${tenantId}:`)).filter((d) => d.tenantId === tenantId)
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.delegationId.localeCompare(b.delegationId));
+  for (const d of rows) {
+    const window = {
+      delegationId: d.delegationId, startsAt: d.startsAt, endsAt: d.endsAt, createdAt: d.createdAt,
+      ...(d.revokedAt ? { revokedAt: d.revokedAt } : {}),
+    };
+    if (forms.has(d.fromSubject) || forms.has(d.toSubject)) {
+      party.push({
+        ...window, fromSubject: who(d.fromSubject), toSubject: who(d.toSubject),
+        ...(d.reason !== undefined ? { reason: d.reason } : {}), createdBy: who(d.createdBy),
+        ...(d.revokedBy !== undefined ? { revokedBy: who(d.revokedBy) } : {}),
+      });
+      continue;
+    }
+    const created = forms.has(d.createdBy);
+    const revoked = d.revokedBy !== undefined && forms.has(d.revokedBy);
+    if (!created && !revoked) continue;
+    administered.push({
+      ...window, fromSubject: 'other-participant', toSubject: 'other-participant',
+      ...(created && d.reason !== undefined && d.reason !== ERASED ? { reason: d.reason } : {}),
+      ...(created ? { createdBy: d.createdBy } : {}), ...(revoked ? { revokedBy: d.revokedBy } : {}),
+    });
+  }
+  return {
+    ...(party.length ? { approvalDelegations: party } : {}),
+    ...(administered.length ? { approvalDelegationsAdministered: administered } : {}),
+  };
 }
 
 /** Test seam. */

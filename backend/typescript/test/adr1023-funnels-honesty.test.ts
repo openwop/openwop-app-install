@@ -47,6 +47,10 @@ import { createPage } from '../src/features/cms/cmsService.js';
 import { createFunnel } from '../src/features/funnels/funnelsService.js';
 import { rebuildFunnelStats, getFunnelStats, projectStepTotals, type FunnelDayStat } from '../src/features/funnels/funnelStats.js';
 import { persistCollectedEvent } from '../src/features/cdp/visitorEventIndex.js';
+import type { Funnel } from '../src/features/funnels/funnelsService.js';
+
+/** `GET …/funnels/:funnelId/stats` (funnels/routes.ts): per-step totals in step order. */
+interface StatsBody { steps: Array<{ stepId: string; views: number; completions: number; unattributed: number; conversion: number | null }> }
 
 let BASE = '';
 let close: () => Promise<void>;
@@ -62,8 +66,8 @@ afterAll(async () => { await close(); });
 async function team() {
   const tenantId = `org:fn1023-${Date.now()}-${n++}`;
   const owner = makeClient(() => BASE);
-  const ownerId = (await owner.post(`${H}/test/login`, { email: uniqEmail('fn1023'), tenantId })).body.user.userId as string;
-  const orgId = (await owner.post(`${H}/orgs`, { name: 'Client' })).body.orgId as string;
+  const ownerId = (await owner.post<{ user: { userId: string } }>(`${H}/test/login`, { email: uniqEmail('fn1023'), tenantId })).body.user.userId;
+  const orgId = (await owner.post<{ orgId: string }>(`${H}/orgs`, { name: 'Client' })).body.orgId;
   const page = await createPage({ tenantId, orgId, title: 'Opt-in', createdBy: ownerId });
   const funnel = await createFunnel({ tenantId, orgId, createdBy: ownerId, name: `Launch ${n}`, steps: [{ stepId: 'optin', kind: 'optin', name: 'Opt-in', pageId: page.pageId }] });
   return { tenantId, owner, ownerId, orgId, funnel };
@@ -99,9 +103,9 @@ describe('ADR 1023 D5 — visitor-cohort step stats', () => {
     expect(cell('2026-10-03')).toBeUndefined();
     for (const r of days) for (const c of Object.values(r.steps)) expect(c.completions).toBeLessThanOrEqual(c.views);
 
-    const stats = await t.owner.get(`${H}/funnels/orgs/${encodeURIComponent(t.orgId)}/funnels/${t.funnel.funnelId}/stats`);
+    const stats = await t.owner.get<StatsBody>(`${H}/funnels/orgs/${encodeURIComponent(t.orgId)}/funnels/${t.funnel.funnelId}/stats`);
     expect(stats.status, JSON.stringify(stats.body)).toBe(200);
-    const step = (stats.body.steps as Array<{ stepId: string; views: number; completions: number; unattributed: number; conversion: number | null }>).find((s) => s.stepId === 'optin')!;
+    const step = stats.body.steps.find((s) => s.stepId === 'optin')!;
     expect(step).toMatchObject({ views: 2, completions: 1, unattributed: 2, conversion: 0.5 });
   });
 });
@@ -120,12 +124,12 @@ describe('ADR 1023 D9 — model-facing revenue keeps its currency', () => {
 
 describe('ADR 1023 FN72WF-2/-5 — the optimize-step chain', () => {
   const runCopy = async (t: Awaited<ReturnType<typeof team>>, funnelId: string) => {
-    const inst = await t.owner.post(`${H}/workflows/from-chain`, { chainId: 'funnels.optimize-step', params: { orgId: t.orgId, funnelId } });
+    const inst = await t.owner.post<{ workflowId: string }>(`${H}/workflows/from-chain`, { chainId: 'funnels.optimize-step', params: { orgId: t.orgId, funnelId } });
     expect(inst.status, JSON.stringify(inst.body)).toBe(201);
-    const run = await t.owner.post('/runs', { workflowId: inst.body.workflowId, inputs: {} });
+    const run = await t.owner.post<{ runId: string }>('/runs', { workflowId: inst.body.workflowId, inputs: {} });
     expect(run.status, JSON.stringify(run.body)).toBe(201);
     return vi.waitFor(async () => {
-      const st = (await t.owner.get(`/runs/${run.body.runId as string}`)).body as { status: string; error?: unknown };
+      const st = (await t.owner.get<{ status: string; error?: unknown }>(`/runs/${run.body.runId}`)).body;
       expect(['completed', 'failed', 'cancelled']).toContain(st.status);
       return st;
     }, { timeout: 20_000, interval: 100 });
@@ -168,7 +172,7 @@ describe('ADR 1023 D8 — a stale editor cannot overwrite newer steps', () => {
     const stale = await t.owner.patch(url, { name: 'Stale tab', expectedUpdatedAt: loaded });
     expect(stale.status).toBe(409);
     expect(JSON.stringify(stale.body)).toContain('funnel_changed');
-    const now = await t.owner.get(url);
+    const now = await t.owner.get<{ funnel: Funnel }>(url);
     expect(now.body.funnel.name).toBe('Edited elsewhere');
   });
 });

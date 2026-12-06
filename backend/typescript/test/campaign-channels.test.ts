@@ -53,6 +53,7 @@ describe('feature.campaign-channels.nodes — generate', () => {
       'feature.campaign-channels.nodes.publish-email-sequence',
       'feature.campaign-channels.nodes.publish-landing-page',
       'feature.campaign-channels.nodes.publish-social-posts',
+      'feature.campaign-channels.nodes.record-outcome', // ADR 1154 D4
       'feature.campaign-channels.nodes.render-concepts',
     ]);
   });
@@ -200,14 +201,30 @@ describe('campaign-channels — channel workflows (the chain-backed definitions 
   it('each is generate → approve → its post-approval step, where a SKIPPED channel never reaches the approval (ADR 1020 D3)', () => {
     for (const wf of defs) {
       const after = AFTER_APPROVAL[wf.workflowId]!;
-      expect(wf.nodes.map((n) => bare(n.nodeId))).toEqual(['generate', 'approve', 'skipped', after.bare]);
+      expect(wf.nodes.map((n) => bare(n.nodeId))).toEqual(['generate', 'approve', 'skipped', after.bare, 'review', 'approved']);
       expect(wf.nodes[0]!.typeId).toBe('feature.campaign-channels.nodes.generate');
       expect(wf.nodes[1]!.typeId).toBe('core.approvalGate');
       // A skipped channel ends on a no-op terminal: a run whose only terminal is
       // condition-skipped counts as FAILED (scheduler.ts inspectDisposition).
       expect(wf.nodes[2]!.typeId).toBe('core.noop');
       const edge = (to: string) => (wf.edges ?? []).find((e) => bare(e.targetNodeId) === to)!;
-      expect(wf.edges ?? []).toHaveLength(4);
+      expect(wf.edges ?? []).toHaveLength(7);
+      // ADR 1154 D4 — the two notes on the run's campaign. `note_review` hangs off
+      // generate beside the approval (same `falsy(skipped)` bar) and feeds nothing,
+      // so the approval card's content is unchanged; `note_approved` runs only
+      // after the post-approval step. `note_review` also feeds `note_approved`, so
+      // it is never a terminal: a completed terminal would let a REJECTED run end
+      // `completed` (scheduler.ts inspectDisposition).
+      const NOTE = 'feature.campaign-channels.nodes.record-outcome';
+      const channel = wf.workflowId.replace('campaign-studio.channel.', '').replace(/-/g, '_');
+      expect([wf.nodes[4]!.typeId, wf.nodes[4]!.config], wf.workflowId).toEqual([NOTE, { channel, state: 'awaiting-review' }]);
+      expect([wf.nodes[5]!.typeId, wf.nodes[5]!.config], wf.workflowId).toEqual([NOTE, { channel, state: 'approved' }]);
+      const noteEdges = (wf.edges ?? []).filter((e) => [wf.nodes[4]!.nodeId, wf.nodes[5]!.nodeId].includes(e.targetNodeId) || [wf.nodes[4]!.nodeId, wf.nodes[5]!.nodeId].includes(e.sourceNodeId));
+      expect(noteEdges.map((e) => [bare(e.sourceNodeId), bare(e.targetNodeId), e.condition ?? null]), wf.workflowId).toEqual([
+        ['generate', 'review', { path: 'skipped', op: 'falsy' }],
+        [after.bare, 'approved', null],
+        ['review', 'approved', null],
+      ]);
       // The post-approval step runs only off the approval (a rejected core.approvalGate
       // fails, so its out-edges skip) and reads the generated draft.
       const step = wf.nodes[3]!;
@@ -230,8 +247,8 @@ describe('campaign-channels — channel workflows (the chain-backed definitions 
       // The primary output is what the post-approval step created (the briefs, the
       // page, the campaigns, the document).
       expect(Object.fromEntries(wf.nodes.map((n) => [bare(n.nodeId), n.outputRole ?? null]))).toEqual(id.endsWith('creative-briefs')
-        ? { generate: 'secondary', approve: 'secondary', skipped: 'primary', briefs: 'primary' }
-        : { generate: 'secondary', approve: 'secondary', skipped: 'primary', publish: 'primary' });
+        ? { generate: 'secondary', approve: 'secondary', skipped: 'primary', briefs: 'primary', review: null, approved: null }
+        : { generate: 'secondary', approve: 'secondary', skipped: 'primary', publish: 'primary', review: null, approved: null });
     }
   });
 

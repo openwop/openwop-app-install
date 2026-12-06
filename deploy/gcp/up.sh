@@ -20,6 +20,9 @@
 #   OPENWOP_FRONTEND_DIR          default: frontend/react
 #   OPENWOP_DEPLOY_POSTURE        default: cookie-per-visitor
 #   OPENWOP_SKIP_BRAND_CHECK      1 = skip check-branding.sh (stock-brand deploys)
+#   OPENWOP_RECOVERY_TIER         small-team (default) | production — ADR 1201. Set on the
+#                                 service, and the matching Cloud SQL flags are printed.
+#   OPENWOP_RECOVERY_PITR         small-team only: true when the instance has PITR on
 #
 # This script intentionally uses merge-style `--update-secrets` /
 # `--update-env-vars` for existing services. It does not use the dangerous
@@ -45,6 +48,21 @@ SESSION_SECRET_NAME="${OPENWOP_SESSION_SECRET_NAME:-openwop-session-secret}"
 ADMIN_TOKEN_NAME="${OPENWOP_ADMIN_TOKEN_NAME:-openwop-admin-token}"
 CONFIRM="${OPENWOP_DEPLOY_CONFIRM:-0}"
 DEPLOY_POSTURE="${OPENWOP_DEPLOY_POSTURE:-cookie-per-visitor}"
+RECOVERY_TIER="${OPENWOP_RECOVERY_TIER:-small-team}"
+RECOVERY_PITR="${OPENWOP_RECOVERY_PITR:-false}"
+# ADR 1201 D1b — a typo fails closed here as it does in the app, before any cloud call.
+case "$RECOVERY_TIER" in
+  small-team|production) ;;
+  *) echo "error: OPENWOP_RECOVERY_TIER must be small-team or production (got '$RECOVERY_TIER'). See deploy/RESTORE.md." >&2; exit 2 ;;
+esac
+case "$RECOVERY_PITR" in
+  true|false) ;;
+  *) echo "error: OPENWOP_RECOVERY_PITR must be true or false (got '$RECOVERY_PITR')." >&2; exit 2 ;;
+esac
+if [ "$RECOVERY_TIER" = "production" ]; then
+  [ "$RECOVERY_PITR" = "true" ] || [ -z "${OPENWOP_RECOVERY_PITR:-}" ] || { echo "error: the production tier requires point-in-time recovery; unset OPENWOP_RECOVERY_PITR." >&2; exit 2; }
+  RECOVERY_PITR=true
+fi
 
 usage() {
   cat >&2 <<'EOF'
@@ -148,11 +166,24 @@ echo "run region:      $REGION"
 echo "firebase target: $FIREBASE_TARGET"
 echo "public base:     $PUBLIC_BASE_URL"
 echo "deploy posture:  $DEPLOY_POSTURE"
+echo "recovery tier:   $RECOVERY_TIER$([ "$RECOVERY_TIER" = small-team ] && echo " (point-in-time recovery: $RECOVERY_PITR)")"
 if [ "$CONFIRM" != "1" ]; then
   echo "mode:            dry-run (set OPENWOP_DEPLOY_CONFIRM=1 to execute)"
 else
   echo "mode:            live"
 fi
+
+# The database is created separately (DEPLOY.md §11); print what this tier needs
+# from it, so the declaration set below matches the instance.
+echo
+echo "Cloud SQL for the $RECOVERY_TIER tier (create or patch; this script does not touch the database):"
+if [ "$RECOVERY_TIER" = "production" ]; then
+  echo "  --availability-type=REGIONAL --enable-point-in-time-recovery --retained-backups-count=30 --retained-transaction-log-days=7 --deletion-protection --backup-start-time=04:00"
+  echo "  (REGIONAL needs a dedicated-core tier, not db-f1-micro or db-g1-small.)"
+else
+  echo "  --availability-type=ZONAL --retained-backups-count=7 --deletion-protection --backup-start-time=04:00$([ "$RECOVERY_PITR" = true ] && echo " --enable-point-in-time-recovery --retained-transaction-log-days=7")"
+fi
+echo
 
 PROJECT_NUMBER="${OPENWOP_PROJECT_NUMBER:-$(capture project_number 000000000000)}"
 RUNTIME_SA="${OPENWOP_RUNTIME_SA:-${PROJECT_NUMBER}-compute@developer.gserviceaccount.com}"
@@ -206,7 +237,7 @@ run gcloud run deploy "$SERVICE" \
   --region "$REGION" \
   --allow-unauthenticated \
   --update-secrets "OPENWOP_SESSION_SECRET=$SESSION_SECRET_NAME:latest,OPENWOP_ADMIN_TOKEN=$ADMIN_TOKEN_NAME:latest" \
-  --update-env-vars "NODE_ENV=production,OPENWOP_COOKIE_SECURE=true,OPENWOP_DEPLOY_POSTURE=$DEPLOY_POSTURE,OPENWOP_CORS_ORIGINS=${OPENWOP_CORS_ORIGINS:-https://app.openwop.dev}" \
+  --update-env-vars "NODE_ENV=production,OPENWOP_COOKIE_SECURE=true,OPENWOP_DEPLOY_POSTURE=$DEPLOY_POSTURE,OPENWOP_RECOVERY_TIER=$RECOVERY_TIER,OPENWOP_RECOVERY_PITR=$RECOVERY_PITR,OPENWOP_CORS_ORIGINS=${OPENWOP_CORS_ORIGINS:-https://app.openwop.dev}" \
   --quiet \
   ${OPENWOP_RUN_EXTRA_ARGS:-}
 

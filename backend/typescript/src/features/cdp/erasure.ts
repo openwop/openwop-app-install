@@ -47,12 +47,14 @@
  * left to be inferred from an eraser's existence.
  */
 
+import { declarePiiFields } from '../../host/dataClassification.js';
 import { registerSubjectEraser, currentErasureRequest } from '../../host/subjectErasure.js';
 import { writeErasureTombstone, tombstoneId } from '../consent/consentService.js';
-import { eraseCollectedEventsForIdentity } from './visitorEventIndex.js';
+import { collectedEventsForIdentity, eraseCollectedEventsForIdentity } from './visitorEventIndex.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { collectedIdentityForms, foldCollectedIdentity } from './collectedEventIdentity.js';
 import { createLogger } from '../../observability/logger.js';
-import { eraseSegmentSnapshotSubject } from './segmentEntryDaemon.js';
+import { eraseSegmentSnapshotSubject, exportSegmentSnapshotSubject } from './segmentEntryDaemon.js';
 const log = createLogger('features.cdp.erasure');
 
 /** The shared barrier precedes both reservation and legacy-primary enumeration.
@@ -65,9 +67,37 @@ export async function eraseCdpCollectedEvents(tenantId: string, subjectKey: stri
   const deleted = await eraseCollectedEventsForIdentity(tenantId, subjectKey);
   if (deleted) log.info('cdp_collected_events_erased', { tenantId, deleted });
 }
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseCdpCollectedEvents`, gated and
+ * matched the SAME way (`foldCollectedIdentity`, then the read half of
+ * `eraseCollectedEventsForIdentity`):
+ *  - `cdpCollectedEvents`: each live collected event whose identity field or
+ *    ingest-flagged PII field is this person: event type, payload, purpose, when.
+ *  - `cdpLegacyEventProjections`: legacy plaintext index rows naming this
+ *    person, as event type and time only.
+ * The erasure tombstones the eraser writes are not exported (they are written by
+ * the erasure, not held about the person before it). Read only.
+ */
+export async function exportCdpCollectedEvents(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey || !foldCollectedIdentity(subjectKey)) return {};
+  const { events, legacyProjections } = await collectedEventsForIdentity(tenantId, subjectKey);
+  return {
+    ...(events.length ? { cdpCollectedEvents: events } : {}),
+    ...(legacyProjections.length ? { cdpLegacyEventProjections: legacyProjections } : {}),
+  };
+}
+
 export function registerCdpErasure(): void {
   registerSubjectEraser(eraseCdpCollectedEvents);
+  registerSubjectExporter(exportCdpCollectedEvents, { mirrors: ['eraseCdpCollectedEvents'] }); // ADR 1170 P2
   // ADR 1024 D5.3 — the segment snapshots' member lists (module-level reference: the
   // registry dedupes by reference).
   registerSubjectEraser(eraseSegmentSnapshotSubject);
+  registerSubjectExporter(exportSegmentSnapshotSubject, { mirrors: ['eraseSegmentSnapshotSubject'] }); // ADR 1170 P2
 }
+
+// Census wave G — CRM contact ids; eraseSegmentSnapshotSubject removes the id.
+declarePiiFields('cdp:segment-snapshot', ['memberIds'], { maskGloballyByFieldName: false });
+
+// Census wave G — salted subject hashes; eraseCollectedEventsForIdentity cuts the receipt down.
+declarePiiFields('cdp:visitor-event-of', ['subjectHashes', 'forwardKey', 'key'], { maskGloballyByFieldName: false });

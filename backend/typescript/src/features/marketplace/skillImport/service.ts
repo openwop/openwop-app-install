@@ -14,6 +14,7 @@ import type { Storage } from '../../../storage/storage.js';
 import type { UserAgentRecord } from '../../../types.js';
 import { builtinAgentToolIds } from '../../../host/agentToolProvider.js';
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { alignHead } from '../../../host/userAgentRevisions.js';
 import { ensureUserAgentRegistered } from '../../../routes/userAgents.js';
 import { createLogger } from '../../../observability/logger.js';
@@ -66,6 +67,9 @@ export interface ImportedSkillRow {
 }
 
 const imported = new DurableCollection<ImportedSkillRow>('marketplace:imported-skill', (r) => r.id, undefined, (r) => r.tenantId);
+declareCollection('marketplace:imported-skill', { // ADR 1169 P2
+  owner: 'marketplace', description: 'The provenance of one imported SKILL.md agent: source hash and format, the converted manifest, ignored and not-installed files, acknowledged scan warnings and frontmatter provenance', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept while its agent exists; a listing drops the row of a deleted agent' }, references: [{ field: 'agentId', target: 'sql:user_agents', onDelete: 'keep' }],
+});
 const rowId = (tenantId: string, agentId: string): string => `${tenantId}:${agentId}`;
 
 /** The full pipeline, no writes. Throws `skill_import_refused` on any refusal. */

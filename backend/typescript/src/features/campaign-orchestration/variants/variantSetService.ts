@@ -23,6 +23,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { OpenwopError } from '../../../types.js';
 import { DurableCollection, hostExtStorage } from '../../../host/hostExtPersistence.js';
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { canonicalize } from '../../../host/auditChainService.js';
 import { cleanString } from '../../../host/boundedStrings.js';
 import { createLogger } from '../../../observability/logger.js';
@@ -60,6 +61,9 @@ const variantSets = new DurableCollection<VariantSetRow>(
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('campaign-orchestration:variantset', { // ADR 1169 P2
+  owner: 'campaign-orchestration', description: 'One immutable version of a creative variant set of a campaign: hash, status, product refs, concepts, members, diversity, preflight and the creating user and run', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'at most 100 versions per set, refused beyond that; every version is deleted with the campaign' }, references: [{ field: 'campaignId', target: 'campaign-orchestration:campaign', onDelete: 'cascade' }],
+});
 
 const sha256 = (s: string): string => createHash('sha256').update(s, 'utf8').digest('hex');
 
@@ -445,6 +449,14 @@ export async function eraseVariantSetAuthor(tenantId: string, forms: ReadonlySet
     if (!settled) throw new OpenwopError('conflict', 'A variant version changed during author erasure; retry.', 409, { reason: 'variant_set_erasure_conflict' });
   }
   return n;
+}
+
+/** ADR 1170 P2 — read half of `eraseVariantSetAuthor`: each variant-set version
+ *  this person created (ids, status, time; not the concepts). Read only. */
+export async function variantSetVersionsCreatedBy(tenantId: string, forms: ReadonlySet<string>): Promise<Array<{ campaignId: string; setId: string; version: number; status: string; createdAt: string }>> {
+  return (await variantSets.listForTenantIndexed(tenantId))
+    .filter((r) => r.tenantId === tenantId && forms.has(r.createdBy))
+    .map((r) => ({ campaignId: r.campaignId, setId: r.setId, version: r.version, status: r.status, createdAt: r.createdAt }));
 }
 
 /** Delete every version of every set of a campaign (the campaign-delete seam). */

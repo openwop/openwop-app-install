@@ -14,6 +14,7 @@
  * claim left by a crash is reclaimable after 10 minutes. The plan (`planContent`) only reads.
  */
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { getPlaybookContentAdapter, type PlaybookContentAdapter, type PlaybookContentSnapshot } from '../../host/playbookContentAdapters.js';
 import { OpenwopError } from '../../types.js';
 import { playbookHashOf } from './playbookStore.js';
@@ -43,6 +44,9 @@ export interface ContentApplyResult {
 }
 
 const rows = new DurableCollection<PlaybookContentRow>('campaign-playbooks:content', (r) => r.key, undefined, (r) => r.tenantId);
+declareCollection('campaign-playbooks:content', { // ADR 1169 P2
+  owner: 'campaign-playbooks', description: 'The apply state of one playbook content slot for an org: kind, status, created resource id and hashes', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'no delete path in code' },
+});
 const STALE_CLAIM_MS = 10 * 60_000;
 const rowKey = (tenantId: string, orgId: string, playbookId: string, slot: string): string => `${tenantId}::${orgId}::${playbookId}::${slot}`;
 const desiredHashOf = (kind: string, payload: Record<string, unknown>): string => playbookHashOf({ kind, payload });

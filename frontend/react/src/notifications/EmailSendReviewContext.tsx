@@ -34,6 +34,7 @@ export function EmailSendReviewContext({ a }: { a: Pick<PendingApproval, 'emailS
           ? <span className="muted">{t('emailReviewEstimate', { count: e.estimatedRecipients, n: formatNumber(e.estimatedRecipients) })}</span>
           : null}
       </div>
+      {e.sendOnApproval === true ? <p className="u-fs-13 u-m-0 u-fw-600">{t('emailReviewSendsOnApproval')}</p> : null}
       <div className="surface-inset u-grid u-gap-1">
         <strong>{e.subject}</strong>
         <pre className="u-fs-13 u-m-0 u-prewrap">{e.body}</pre>

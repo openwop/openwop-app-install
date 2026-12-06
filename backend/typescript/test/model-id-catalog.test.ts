@@ -73,7 +73,7 @@ describe('layer 2 — callTranscriber sends the resolved model', () => {
       }), { status: 200, headers: { 'content-type': 'application/json' } });
     }));
     const tenantId = `t6242-${Math.random().toString(36).slice(2, 8)}`;
-    const asset = await storeMediaAsset(tenantId, { contentBase64: Buffer.from('audio-bytes').toString('base64'), contentType: 'audio/mpeg' });
+    const asset = await storeMediaAsset(tenantId, { owner: { orgId: tenantId }, contentBase64: Buffer.from('audio-bytes').toString('base64'), contentType: 'audio/mpeg' });
     const adapter = createAiProvidersAdapter({
       runId: `run-6242-${Math.random().toString(36).slice(2, 8)}`,
       nodeId: 'n1',

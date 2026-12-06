@@ -101,7 +101,7 @@ export function startCustomDomainSweep(resolveTxt: TxtResolver = dnsResolveTxt):
       log.warn('custom-domain recheck failed', { error: err instanceof Error ? err.message : String(err) });
     } finally { running = false; }
   };
-  const timer = setInterval(() => void runUnderWorkerContract(tick), POLL_MS);
+  const timer = setInterval(() => void runUnderWorkerContract(tick, { job: 'custom-domain-recheck' }), POLL_MS);
   if (typeof timer.unref === 'function') timer.unref();
   let edgeRunning = false;
   const edgeTick = async (): Promise<void> => {
@@ -111,7 +111,7 @@ export function startCustomDomainSweep(resolveTxt: TxtResolver = dnsResolveTxt):
       log.warn('custom-domain edge poll failed', { error: err instanceof Error ? err.message : String(err) });
     } finally { edgeRunning = false; }
   };
-  const edgeTimer = setInterval(() => void runUnderWorkerContract(edgeTick), EDGE_POLL_MS);
+  const edgeTimer = setInterval(() => void runUnderWorkerContract(edgeTick, { job: 'custom-domain-edge-poll' }), EDGE_POLL_MS);
   if (typeof edgeTimer.unref === 'function') edgeTimer.unref();
   log.info('custom-domain recheck sweep started', { pollMs: POLL_MS, edgePollMs: EDGE_POLL_MS });
   return { stop: () => { clearInterval(timer); clearInterval(edgeTimer); started = false; } };

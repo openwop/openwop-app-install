@@ -116,7 +116,19 @@ USER node
 # Re-install production deps only. better-sqlite3 ships a prebuilt binary
 # for node22 on linux-x64; the postinstall picks it up without rebuild.
 COPY --chown=node:node backend/typescript/package.json backend/typescript/package-lock.json* ./
-RUN npm ci --omit=dev
+# ADR 1192 review M5 — npm records `os`/`cpu` but not `libc` for the optional
+# @duckdb native bindings, so linux-x64 installs BOTH the glibc and the musl
+# binding. This image is node:22-slim (glibc); the musl one (~74 MB, the
+# package's unpacked size, not measured in a built image) is never loaded.
+# Removed in the SAME layer as the install, or the bytes stay in the image.
+#
+# ADR 1192 grade fix PQ-7 — and smoke the engine in the SAME layer: the standard
+# image promises the analytics tier, so a binding that cannot open a database
+# fails the build here instead of reading `engine-unavailable` on Data Health
+# after a deploy. Bounded like the runtime probe (16MB, one thread).
+RUN npm ci --omit=dev \
+ && rm -rf node_modules/@duckdb/node-bindings-*-musl \
+ && node -e "import('@duckdb/node-api').then(async (m) => { const i = await m.DuckDBInstance.create(':memory:', { memory_limit: '16MB', threads: '1' }); const c = await i.connect(); await c.run('SELECT 1'); c.closeSync(); i.closeSync(); console.log('duckdb smoke ok'); }).catch((e) => { console.error('duckdb smoke failed:', e); process.exit(1); })"
 
 # Bundle (./lib/index.js) + shared provider catalog. catalog.ts resolves
 # `../providers.json` relative to `lib/`, so providers.json must land at

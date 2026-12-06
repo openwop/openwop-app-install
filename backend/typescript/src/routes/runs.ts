@@ -100,8 +100,7 @@ import { artifact10 } from '../host/a2aCodec10.js';
 import { callerSubject as actingSubjectOf, personalTenantOf } from '../host/requestSubject.js';
 import { PLAN_EXEMPT_METADATA_KEY, planExemptStampOf } from '../host/operatorPlanExemption.js';
 import {
-  canonicalRequestDigest,
-  idempotencyLeaseMs,
+  claimIdempotentLedger,
   redactKey,
   type IdempotentEndpoint,
 } from '../host/idempotentResponse.js';
@@ -118,8 +117,9 @@ import { councilRosterExceededRefusal } from '../host/exchange/councilTurn.js';
 const RESUME_START_WAIT_MS = 10_000;
 const log = createLogger('routes.runs');
 
-/** ADR 0549 P0 — this route's entry in the ledger's closed endpoint union. */
-const RUNS_ENDPOINT: IdempotentEndpoint = 'POST:/v1/runs';  // ADR 0812 KEEP: the persisted idempotency-key namespace (see idempotentResponse.ts)
+/** ADR 0549 P0 — this route's entry in the ledger's closed endpoint union (the
+ *  canonical id; the persisted spelling is ADR 1194's `LEGACY_LEDGER_NAMESPACE`). */
+const RUNS_ENDPOINT = 'POST:/runs' satisfies IdempotentEndpoint;
 
 /* ADR 0549 P0 — the process-local `idempotencyBodyHashes` Map and this module's
  * private `hashRequestBody` are GONE, along with the comment that licensed
@@ -195,6 +195,8 @@ export function registerRunRoutes(app: Express, deps: Deps): void {
     // release is owed by whoever wins a claim, and the only scope that reliably
     // runs on every exit path is a `finally` sibling to the try.
     let heldClaimToken: string | undefined;
+    /** ADR 1194 I1 — the namespace the held row lives in (`claim.claimedAs`). */
+    let heldNamespace: string | undefined;
     let heldKey: string | undefined;
     let heldTenantId: string | undefined;
     try {
@@ -406,13 +408,11 @@ export function registerRunRoutes(app: Express, deps: Deps): void {
         if (idempotencyKey) {
           heldKey = idempotencyKey;
           heldTenantId = tenantId;
-          const claim = await storage.claimIdempotentResponse({
+          const claim = await claimIdempotentLedger(storage, {
             tenantId,
             endpoint: RUNS_ENDPOINT,
             key: idempotencyKey,
-            requestDigest: canonicalRequestDigest(req.body, RUNS_ENDPOINT),
-            createdAt: new Date().toISOString(),
-            leaseMs: idempotencyLeaseMs(),
+            body: req.body,
           });
           // ADR 0556 P1 — the ledger counters ADR 0549 P2 deferred here. Emitted
           // at the CLAIM, before any branch returns, so every outcome is counted
@@ -420,6 +420,7 @@ export function registerRunRoutes(app: Express, deps: Deps): void {
           recordIdempotencyClaim(RUNS_ENDPOINT, idempotencyOutcomeOf(claim));
           if (claim.outcome === 'claimed') {
             heldClaimToken = claim.claimToken;
+            heldNamespace = claim.claimedAs;
             // RFC 0213 §B witness (seams-v2 `armIdempotencyHold`, test seams only):
             // keep THIS claim in flight for the armed window, so a concurrent
             // same-key create meets the production in-flight branch below.
@@ -512,7 +513,7 @@ export function registerRunRoutes(app: Express, deps: Deps): void {
             caller: callerFromRequest(req, principal.principalId),
             storage, hostSuite, body: body as unknown as Record<string, unknown>, tenantId,
             wireMajor: currentContract() === 2 ? 2 : 1,
-            ...(evalKey && heldClaimToken ? { idempotency: { key: evalKey, claimToken: heldClaimToken, endpoint: RUNS_ENDPOINT } } : {}),
+            ...(evalKey && heldClaimToken && heldNamespace ? { idempotency: { key: evalKey, claimToken: heldClaimToken, endpoint: heldNamespace } } : {}),
             // RFC 0252 §C — a source is one THIS caller could read, payload included
             // (a member reads only their own run's payload, #4543). Never a stream token.
             readSourceRun: async (wireId) => {
@@ -896,11 +897,11 @@ export function registerRunRoutes(app: Express, deps: Deps): void {
           enqueueDispatch: true,
           admission: chargedAdmission(runAdmissionFor(req)),
           ...(wf ? { definition: wf.definition } : {}),
-          ...(idempotencyKey && heldClaimToken
+          ...(idempotencyKey && heldClaimToken && heldNamespace
             ? {
                 idempotencyCommit: {
                   tenantId,
-                  endpoint: RUNS_ENDPOINT,
+                  endpoint: heldNamespace,
                   key: idempotencyKey,
                   claimToken: heldClaimToken,
                   responseStatus: 201,
@@ -965,7 +966,7 @@ export function registerRunRoutes(app: Express, deps: Deps): void {
     } catch (err) {
       next(err);
     } finally {
-      if (heldKey && heldClaimToken && heldTenantId) {
+      if (heldKey && heldClaimToken && heldTenantId && heldNamespace) {
         // Copied into consts so the narrowing survives into the `.catch`
         // closure — TS cannot prove a mutable binding is still set there.
         const key = heldKey;
@@ -980,7 +981,7 @@ export function registerRunRoutes(app: Express, deps: Deps): void {
         await storage
           .releaseIdempotentResponse({
             tenantId: heldTenantId,
-            endpoint: RUNS_ENDPOINT,
+            endpoint: heldNamespace,
             key,
             claimToken: heldClaimToken,
           })
@@ -2268,7 +2269,10 @@ export function registerRunRoutes(app: Express, deps: Deps): void {
           // read and the timestamp leg was never reached. Closing the refusal
           // is what exposed it.
           timestamp: ev.timestamp,
-        });
+        // ADR 1186 D3b — a copy is not a new business event: the source run's
+        // own append already wrote its analytics row, and this copy's eventId is
+        // fresh, so the dedupe key could not catch a second one.
+        }, { analytics: 'skip' });
       }
       } catch (copyErr) {
         // The storage error text is logged, never echoed to the client.

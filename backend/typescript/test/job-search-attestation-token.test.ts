@@ -243,7 +243,9 @@ describe('ADR 0544 matrix row 9 — the claims are FROZEN in the token', () => {
       // so the index is the only place that difference is observable. It
       // mutates nothing; the ratchet made it justify itself here, as designed.
       '__hashIndexCountForTest',
-      'eraseSubjectAttestations', 'issueAttestation', 'listAllAttestations', 'listAttestations', 'previewAttestation',
+      // ADR 1170: the READ-ONLY mirror of the eraser (Download My Data). It
+      // writes nothing.
+      'eraseSubjectAttestations', 'exportSubjectAttestations', 'issueAttestation', 'listAllAttestations', 'listAttestations', 'previewAttestation',
       'resolveAttestation', 'revokeAttestation',
     ]);
   });

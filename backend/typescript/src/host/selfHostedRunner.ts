@@ -27,7 +27,9 @@
  */
 
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { registerSubjectEraser } from './subjectErasure.js';
+import { declareSubjectExportExempt } from './subjectExport.js';
 import { subjectKeyForms } from './subjectErasureRedaction.js';
 
 /** A registered runner (RFC 0122 registration frame; runtime state). */
@@ -58,6 +60,9 @@ const dispatchResults = new DurableCollection<RunnerDispatchResult>(
   'runner-dispatch-result',
   (r) => r.key,
 );
+declareCollection('runner-dispatch-result', { // ADR 1169 P2
+  owner: 'host', description: 'The at-most-once result of one self-hosted runner dispatch step, keyed by the owning subject, run and step', tenantKey: 'host-global', pii: ['subject', 'output'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'at-most-once dedup record, never swept; the runner capability is advertised off, so only conformance-seam rows exist' }, references: [{ field: 'key', target: 'run', onDelete: 'keep' }],
+});
 
 function dedupeKey(subject: string, runId: string, stepId: string): string {
   return `${subject}:${runId}:${stepId}`;
@@ -153,6 +158,7 @@ export async function eraseSubjectRunnerDispatches(_tenantId: string, subjectKey
  *  reference). Called from the host-erasers boot step (host/hostSubjectErasers.ts). */
 export function registerSelfHostedRunnerErasure(): void {
   registerSubjectEraser(eraseSubjectRunnerDispatches);
+  declareSubjectExportExempt('eraseSubjectRunnerDispatches', 'host-global at-most-once bookkeeping with no tenant (the RFC 0122 dispatch wire carries none), so it cannot be scoped to one workspace\'s export; the runner capability is advertised off, so only conformance-seam rows exist'); // ADR 1170 P2
 }
 
 

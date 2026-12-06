@@ -8,7 +8,13 @@
  */
 
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
+import { declarePiiFields } from '../../host/dataClassification.js';
 import { OpenwopError } from '../../types.js';
+import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
+import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
+import { reattributeSubjectActors, exportRowsNamingSubject } from '../../host/subjectActorReattribution.js';
 
 export interface PromotionPolicy {
   /** D7 — a promote must cite a passed eval of this agent. */
@@ -33,6 +39,12 @@ const policies = new DurableCollection<StoredPolicy>(
   undefined,
   (p) => p.tenant,
 );
+declareCollection('agent-deployment-policies', { // ADR 1169 P2
+  owner: 'agent-deployments', description: 'The operator promotion policy of one agent (required eval, approval on activate), or its tombstone, with the last editor', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per agent; a delete, or the delete of its user agent, leaves a tombstone so the revision never restarts' },
+  references: [{ field: 'agentId', target: 'sql:user_agents', onDelete: 'cascade' }],
+});
+// Census wave G — `updatedBy` is the member who last saved (or deleted) the policy; eraseAgentDeploymentPolicySubject re-attributes it.
+declarePiiFields('agent-deployment-policies', ['updatedBy'], { maskGloballyByFieldName: false });
 
 const policyId = (tenant: string, agentId: string): string => `${tenant}::${agentId}`;
 
@@ -120,3 +132,53 @@ export async function deletePolicy(tenant: string, agentId: string, by: string, 
   if (!(await policies.compareAndSwap(current, tombstone))) throw staleRevision();
   return tombstone;
 }
+
+/** Who a tombstone written by a user-agent delete names (no person acted on the policy). */
+export const AGENT_DELETED_ACTOR = 'system:agent-deleted';
+
+/**
+ * RI-13 — a deleted user agent's stored policy goes with it. Its id is derived
+ * from its persona, so a re-created agent of the same name would otherwise be
+ * judged by a policy written for an agent that no longer exists, set by someone
+ * who never saw the new one. A tombstone, not a hard delete, for the reason
+ * `deletePolicy` gives: the revision must not restart (no ABA on `If-Match`).
+ * Idempotent: an absent or already-tombstoned row is left as it is.
+ */
+export async function clearPolicyOfDeletedAgent(tenant: string, agentId: string): Promise<boolean> {
+  if (isFixedPolicy(agentId)) return false;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const current = await getStoredPolicy(tenant, agentId);
+    if (!current || current.deleted) return false;
+    const tombstone: StoredPolicy = { tenant, agentId, deleted: true, revision: current.revision + 1, updatedAt: new Date().toISOString(), updatedBy: AGENT_DELETED_ACTOR };
+    if (await policies.compareAndSwap(current, tombstone)) return true;
+  }
+  return false;
+}
+
+// ── CAT-11 (ADR 1169/1170) — subject erasure and access export ──────────────
+// A promotion policy is the workspace's agent-release configuration: erasure
+// RE-ATTRIBUTES `updatedBy` (to `ERASED_USER_REF`) and keeps the policy and its
+// revision. The revision is NOT bumped: the attribution is not an edit, and an
+// editor's `If-Match` on the current revision must still apply.
+const POLICY_ACTOR_FIELDS = ['updatedBy'] as const;
+const storedPolicyId = (p: StoredPolicy): string => policyId(p.tenant, p.agentId);
+
+export async function eraseAgentDeploymentPolicySubject(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
+  if (!tenantId || !subjectKey) return { rowsTouched: 0 };
+  const rows = (await policies.listForTenantIndexed(tenantId)).filter((p) => p.tenant === tenantId);
+  return { rowsTouched: await reattributeSubjectActors(policies, storedPolicyId, rows, POLICY_ACTOR_FIELDS, subjectKeyForms(subjectKey).forms, 'agent-deployment-policies') };
+}
+registerSubjectEraser(eraseAgentDeploymentPolicySubject);
+
+/** ADR 1170 — the mirror of `eraseAgentDeploymentPolicySubject`: the promotion
+ *  policies the person last edited (agent id, revision, deleted flag, when).
+ *  Read only. */
+export async function exportAgentDeploymentPolicySubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const rows = (await policies.listForTenantIndexed(tenantId)).filter((p) => p.tenant === tenantId);
+  const out = exportRowsNamingSubject(rows, POLICY_ACTOR_FIELDS, subjectKeyForms(subjectKey).forms, (p) => ({
+    agentId: p.agentId, revision: p.revision, ...(p.deleted ? { deleted: true } : {}), updatedBy: p.updatedBy, updatedAt: p.updatedAt,
+  }));
+  return out.length ? { agentDeploymentPolicies: out } : {};
+}
+registerSubjectExporter(exportAgentDeploymentPolicySubject, { mirrors: ['eraseAgentDeploymentPolicySubject'] });

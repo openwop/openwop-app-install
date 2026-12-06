@@ -9,7 +9,7 @@ function fixture() {
     expiresAt: '2026-10-28T06:00:00Z', commit: 'b'.repeat(40), tree: 'c'.repeat(40),
     main: 'd'.repeat(40), refsSha256: 'e'.repeat(64), bundleSha256: 'f'.repeat(64),
     runnerId: trust.runnerId, policySha256: trust.policySha256 };
-  const evidence = { tool: 'hyvemind', version: '0.2.0', head: request.commit,
+  const evidence = { tool: 'hyvemind', version: '0.5.0', head: request.commit,
     treeBefore: request.tree, treeAfter: request.tree, partial: false, verdict: 'green',
     startedAt: '2026-10-28T00:05:00Z', finishedAt: '2026-10-28T00:35:00Z',
     gates: [{ name: 'ci', run: 'npm run ci', exitCode: 0, pass: true, durationMs: 1800000 }] };

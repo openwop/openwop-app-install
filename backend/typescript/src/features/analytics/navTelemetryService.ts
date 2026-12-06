@@ -28,6 +28,7 @@
  * Pinned by `test/nav-telemetry-teardown-mechanism.test.ts`.
  */
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { registerRetentionPurger, purgeRowsByAge } from '../../host/retentionPurger.js';
 
 export const NAV_SOURCES = [
@@ -58,6 +59,9 @@ const counts = new DurableCollection<NavCountRow>(
   'analytics:nav-counts',
   (r) => navKeyOf(r.tenantId, r),
 );
+declareCollection('analytics:nav-counts', { // ADR 1169 P2
+  owner: 'analytics', description: 'A weekly navigation count for one source and route pattern of a tenant, with no user, session or concrete URL', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant internal retention policy, when set, purges weeks older than it' },
+});
 
 /** ISO-8601 week label for a date (UTC). */
 export function isoWeek(d: Date): string {

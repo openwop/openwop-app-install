@@ -27,7 +27,8 @@ import {
   __territoriesForErasure, __putTerritoryForErasure, __modelsForErasure, __putModelForErasure,
 } from './entities/territories.js';
 import { __quotasForErasure, __putQuotaForErasure } from './entities/quota.js';
-import { __eraseRuleLiterals } from './entities/assignment.js';
+import { __eraseRuleLiterals, __rulesNamingSubjectForExport } from './entities/assignment.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { invalidateTerritoryIndex } from './visibility.js';
 
@@ -96,6 +97,56 @@ export async function eraseSubjectTerritories(tenantId: string, subjectKey: stri
 
 export function registerTerritoryErasure(): void {
   registerSubjectEraser(eraseSubjectTerritories);
+  registerSubjectExporter(exportSubjectTerritories, { mirrors: ['eraseSubjectTerritories'] });
   // CHAN-F19 follow-up B — a filter literal can be a person's id; this eraser rewrites it.
   declarePiiFields('crm:territory-rule', ['filter'], { maskGloballyByFieldName: false });
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectTerritories`, matched the
+ * SAME way (`subjectKeyForms` against `managerSubjectId`, `memberSubjectIds`,
+ * a model's `createdBy`, a quota's `repSplits[].subjectId` and a rule's filter
+ * literals; every model, archived ones too, this tenant only):
+ *  - `territoryMemberships`: territories they manage or belong to: id, model,
+ *    org, name, region, their role; other members are counted, never named, and
+ *    a manager who is someone else is masked as `other-participant`;
+ *  - `territoryModelsCreated`: models they created: id, org, name, state, times;
+ *  - `territoryQuotaSplits`: their own split on a quota (territory, period,
+ *    currency, their amount); other reps' splits and the quota total are left out;
+ *  - `territoryRulesNamingThem`: assignment rules whose filter names them (id,
+ *    model, territory, target), without the filter, which may name others.
+ * Left out: materialized assignments (rule and record ids only). Read only.
+ */
+export async function exportSubjectTerritories(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const forms = subjectKeyForms(subjectKey).forms;
+  const memberships = (await __territoriesForErasure(tenantId))
+    .filter((t) => (t.managerSubjectId !== undefined && forms.has(t.managerSubjectId)) || t.memberSubjectIds.some((id) => forms.has(id)))
+    .map((t) => {
+      const manager = t.managerSubjectId !== undefined && forms.has(t.managerSubjectId);
+      return {
+        territoryId: t.territoryId, modelId: t.modelId, orgId: t.orgId, name: t.name, ...(t.regionId ? { regionId: t.regionId } : {}),
+        role: manager ? 'manager' : 'member', member: t.memberSubjectIds.some((id) => forms.has(id)),
+        ...(t.managerSubjectId !== undefined && !manager ? { managerSubjectId: 'other-participant' } : {}),
+        otherMemberCount: t.memberSubjectIds.filter((id) => !forms.has(id)).length,
+      };
+    });
+  const models = (await __modelsForErasure(tenantId))
+    .filter((m) => forms.has(m.createdBy))
+    .map((m) => ({ modelId: m.modelId, orgId: m.orgId, name: m.name, state: m.state, createdBy: m.createdBy, createdAt: m.createdAt, ...(m.activatedAt ? { activatedAt: m.activatedAt } : {}), ...(m.archivedAt ? { archivedAt: m.archivedAt } : {}) }));
+  const splits: unknown[] = [];
+  for (const q of await __quotasForErasure(tenantId)) {
+    if (q.tenantId !== tenantId) continue;
+    const mine = q.repSplits.filter((s) => forms.has(s.subjectId));
+    if (mine.length === 0) continue;
+    splits.push({ modelId: q.modelId, territoryId: q.territoryId, orgId: q.orgId, period: q.period, ...(q.currency ? { currency: q.currency } : {}), amount: mine.reduce((n, s) => n + s.amount, 0), updatedAt: q.updatedAt });
+  }
+  const rules = (await __rulesNamingSubjectForExport(tenantId, forms))
+    .map((r) => ({ ruleId: r.ruleId, modelId: r.modelId, territoryId: r.territoryId, orgId: r.orgId, target: r.target, createdAt: r.createdAt }));
+  return {
+    ...(memberships.length ? { territoryMemberships: memberships } : {}),
+    ...(models.length ? { territoryModelsCreated: models } : {}),
+    ...(splits.length ? { territoryQuotaSplits: splits } : {}),
+    ...(rules.length ? { territoryRulesNamingThem: rules } : {}),
+  };
 }

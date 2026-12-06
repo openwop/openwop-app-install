@@ -28,6 +28,7 @@ const getSubject = vi.fn();
 
 vi.mock('../consentClient.js', async (orig) => ({
   ...(await orig<Record<string, unknown>>()),
+  listDsarRequests: vi.fn(async () => []),
   listOrgs: vi.fn(async () => [{ orgId: 'org-1', name: 'Acme' }]),
   getPolicy: vi.fn(async () => ({ policy: { tenantId: 't', regulatedRegions: ['EU'], defaultMode: 'opt-in' }, legalHold: null })),
   getAccess: vi.fn(async () => { if (access instanceof Error) throw access; return access; }),
@@ -69,7 +70,7 @@ describe('D1/D6 — a non-admin sees the regime, not the controls', () => {
     expect(screen.getByText('EU')).toBeTruthy();
     expect(screen.getByText(/opt-in \(fail-closed\)/i)).toBeTruthy();
     expect(screen.queryByRole('button', { name: /save policy/i })).toBeNull();
-    expect(screen.queryByLabelText(/subject key/i)).toBeNull();
+    expect(screen.queryAllByLabelText(/subject key/i)).toHaveLength(0);
     expect(screen.queryByRole('button', { name: /^erase$/i })).toBeNull();
     expect(screen.queryByRole('heading', { name: /consent records/i }), 'no ledger card').toBeNull();
     expect(listRecords).not.toHaveBeenCalled();
@@ -78,7 +79,7 @@ describe('D1/D6 — a non-admin sees the regime, not the controls', () => {
 
   it('an admin gets every control and the ledger', async () => {
     await settle();
-    await screen.findByLabelText(/subject key/i);
+    (await screen.findAllByLabelText(/subject key/i))[0]!;
     expect(screen.getByRole('button', { name: /save policy/i })).toBeTruthy();
     expect(listRecords).toHaveBeenCalledTimes(1);
   });
@@ -86,7 +87,7 @@ describe('D1/D6 — a non-admin sees the regime, not the controls', () => {
   it('architect B1 — an UNKNOWN answer (access read failed) keeps the DSAR console', async () => {
     access = new Error('network');
     await settle();
-    await screen.findByLabelText(/subject key/i);
+    (await screen.findAllByLabelText(/subject key/i))[0]!;
     expect(listRecords).toHaveBeenCalledTimes(1);
   });
 });
@@ -94,7 +95,7 @@ describe('D1/D6 — a non-admin sees the regime, not the controls', () => {
 describe('D3/D6 — the lookup shows the proof', () => {
   const lookUp = async (key: string): Promise<void> => {
     await settle();
-    const input = await screen.findByLabelText(/subject key/i);
+    const input = (await screen.findAllByLabelText(/subject key/i))[0]!;
     fireEvent.change(input, { target: { value: key } });
     fireEvent.click(screen.getByRole('button', { name: /look up/i }));
   };

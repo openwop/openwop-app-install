@@ -24,10 +24,12 @@
 
 import { createHash, randomBytes } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { createLogger } from '../../observability/logger.js';
 import { getProvider, type ProviderManifest } from './providerRegistry.js';
-import { getHostOAuthClient } from './oauthClientStore.js';
-import { guardedEgressFetch } from '../../host/webhookEgressGuard.js';
+import { getHostOAuthClient, getHostOAuthLoginConfig } from './oauthClientStore.js';
+import { META_LOGIN_PROVIDERS, finishMetaLogin } from './metaLogin.js';
+import { guardedEgressFetch, WebhookEgressDeniedError } from '../../host/webhookEgressGuard.js';
 import { OpenwopError } from '../../types.js';
 import { HELD_BUILTIN_MCP_REACH, canonicalResourceUri, isMcpReachOAuth, verifyAndPinMcpReach } from './mcpReachVerifier.js';
 import { VENDOR_ROOT, retiredVendorTwinPath } from '../../middleware/protocolVersion.js';
@@ -58,6 +60,9 @@ interface PendingAuth {
 }
 
 const pending = new DurableCollection<PendingAuth>('connections:pendingAuth', (p) => p.state);
+declareCollection('connections:pendingAuth', { // ADR 1169 P2
+  owner: 'connections', description: 'One in-flight OAuth consent: state, provider, tenant, consenting user, scopes, the PKCE verifier, return path, interrupt and redirect URI', tenantKey: 'field', pii: ['userId'], erasure: 'eraser', retention: { kind: 'scratch', hours: 1 },
+});
 
 /** Pending-auth TTL — a consent round-trip that takes longer than this is stale. */
 const PENDING_TTL_MS = 10 * 60_000;
@@ -209,7 +214,22 @@ export function isOAuthCallbackTwin(versionedPath: string): boolean {
   return rest !== null && OAUTH_CALLBACK.test(rest);
 }
 
-export function redirectUri(provider: string, reqOrigin: string): string {
+/**
+ * ADR 1194 O0 — which spelling of the redirect URI to build. `versioned` is the
+ * provider-registered `/v1` twin; `unversioned` is the URI the v2 move registers
+ * next. A parameter, so the admin read can build the NEXT URI with this same
+ * builder without re-reading or faking the env (and so a later opt-back, ADR 1194
+ * Q6, is one more caller, not a second builder).
+ */
+export type RedirectUriVariant = 'versioned' | 'unversioned';
+
+/** The variant this host SENDS today: `unversioned` only under
+ *  `OPENWOP_OAUTH_REDIRECT_UNVERSIONED=true`. */
+export function configuredRedirectUriVariant(): RedirectUriVariant {
+  return (process.env.OPENWOP_OAUTH_REDIRECT_UNVERSIONED ?? '').trim().toLowerCase() === 'true' ? 'unversioned' : 'versioned';
+}
+
+export function redirectUri(provider: string, reqOrigin: string, variant: RedirectUriVariant = configuredRedirectUriVariant()): string {
   const rest = `/connections/${encodeURIComponent(provider)}/callback`;
   // CORRECTED 2026-10-04 (v1 end-of-support moved to today): this used to switch
   // to the unversioned URI AT THE CUT, which breaks every provider whose console
@@ -219,7 +239,7 @@ export function redirectUri(provider: string, reqOrigin: string): string {
   // and the token exchange replays the URI the authorize request sent, so
   // staying on the registered twin works on BOTH sides of the cut. The
   // unversioned URI is an operator opt-in, for once every console holds it.
-  const unversioned = (process.env.OPENWOP_OAUTH_REDIRECT_UNVERSIONED ?? '').trim().toLowerCase() === 'true';
+  const unversioned = variant === 'unversioned';
   // ADR 0812 KEEP: the provider-registered `/v1` twin, byte-identical to what `vendorTwin` built.
   return `${callbackBaseUrl(reqOrigin)}${unversioned ? '' : '/v1'}${VENDOR_ROOT}${rest}`;
 }
@@ -342,7 +362,13 @@ export async function beginAuthorization(input: {
   url.searchParams.set('client_id', client.clientId);
   url.searchParams.set('redirect_uri', sentRedirectUri);
   url.searchParams.set('response_type', 'code');
-  url.searchParams.set('scope', scopes.join(' '));
+  // ADR 1204 — a Meta Business app signs in with Facebook Login for Business: the
+  // operator's login configuration (`config_id`) names the permissions, in place of
+  // `scope`. Without one configured, the classic `scope` list is sent.
+  const loginConfig = META_LOGIN_PROVIDERS.has(input.provider) ? await getHostOAuthLoginConfig(input.provider) : null;
+  const configId = loginConfig ? (input.includeWrite ? loginConfig.write : loginConfig.read) : undefined;
+  if (configId) url.searchParams.set('config_id', configId);
+  else url.searchParams.set('scope', scopes.join(' '));
   url.searchParams.set('state', state);
   // RFC 0199 §A.1 — S256 always, `plain` never; omitted ONLY for a provider that
   // declares `pkce: "unsupported"` (and advertises it, so the weaker posture is visible).
@@ -351,8 +377,9 @@ export async function beginAuthorization(input: {
     url.searchParams.set('code_challenge_method', 'S256');
   }
   if (resource !== null) url.searchParams.set('resource', resource);
-  // Google needs these to actually return a refresh_token on re-consent.
-  if (manifest.refreshable) {
+  // Google needs these to actually return a refresh_token on re-consent. Meta issues
+  // no refresh token at all (ADR 1204), so it gets neither.
+  if (manifest.refreshable && !META_LOGIN_PROVIDERS.has(input.provider)) {
     url.searchParams.set('access_type', 'offline');
     url.searchParams.set('prompt', 'consent');
   }
@@ -474,7 +501,12 @@ export async function exchangeCodeForTokens(input: {
     ...(grantResourceOf(manifest) !== null ? { resource: grantResourceOf(manifest)! } : {}),
   });
   const tokens = await postTokenRequest(tokenEndpoint, form, manifest);
-  return shapeTokenMaterial(tokens, input.scopes, { manifest, clientId: client.clientId });
+  const material = shapeTokenMaterial(tokens, input.scopes, { manifest, clientId: client.clientId });
+  // ADR 1204 — Meta: long-lived token, the permissions actually granted, the real expiry.
+  if (META_LOGIN_PROVIDERS.has(input.provider)) {
+    return finishMetaLogin(material, { tokenEndpoint, clientId: client.clientId, clientSecret: client.clientSecret });
+  }
+  return material;
 }
 
 /** Mint a fresh access token from a stored refresh token (ADR 0024 §4). */
@@ -521,6 +553,43 @@ interface RawTokenResponse {
   error?: string;
 }
 
+/**
+ * ADR 1214 D1 — whether a failed token request may clear on its own. Only failures known
+ * to be temporary are `transient`: a network error or timeout, a 5xx or 429, or an OAuth
+ * `temporarily_unavailable` / `server_error`. Everything else, including every RFC 6749
+ * §5.2 refusal (`invalid_grant`, `invalid_client`, …) and anything unclear, is
+ * `permanent`, which is how every failure was treated before this ADR.
+ */
+export type RefreshFailureClass = 'transient' | 'permanent';
+/** ADR 1214 D2 — the closed reason a transient failure is recorded under. Never the
+ *  provider's body, which can echo a token. */
+export type RefreshFailureReason = 'network' | 'timeout' | 'http_5xx' | 'http_429' | 'provider_unavailable';
+
+/** The OAuth `error` values a refusal is logged under; anything else logs as `other`. */
+const RFC6749_TOKEN_ERRORS: ReadonlySet<string> = new Set([
+  'invalid_request', 'invalid_client', 'invalid_grant', 'unauthorized_client', 'unsupported_grant_type', 'invalid_scope',
+]);
+const TRANSIENT_OAUTH_ERRORS: ReadonlySet<string> = new Set(['temporarily_unavailable', 'server_error']);
+
+/** A failed token request, classified (ADR 1214 D1). `code` stays `token_exchange_failed`. */
+export type TokenRequestError = Error & {
+  code: 'token_exchange_failed';
+  refreshFailure: RefreshFailureClass;
+  /** Set on a transient failure only. */
+  reason?: RefreshFailureReason;
+  /** The OAuth `error` on a refusal, from the closed RFC 6749 §5.2 set, else `other`. */
+  oauthError?: string;
+};
+
+function tokenRequestError(message: string, refreshFailure: RefreshFailureClass, extra: { reason?: RefreshFailureReason; oauthError?: string } = {}): TokenRequestError {
+  return Object.assign(new Error(message), { code: 'token_exchange_failed' as const, refreshFailure, ...extra });
+}
+
+/** ADR 1214 D1 — true only for an error `postTokenRequest` classified as transient. */
+export function isTransientTokenError(err: unknown): err is TokenRequestError & { reason: RefreshFailureReason } {
+  return typeof err === 'object' && err !== null && (err as Partial<TokenRequestError>).refreshFailure === 'transient';
+}
+
 async function postTokenRequest(endpoint: string, form: URLSearchParams, manifest: ProviderManifest): Promise<RawTokenResponse> {
   let res: Awaited<ReturnType<typeof guardedEgressFetch>>;
   try {
@@ -537,21 +606,53 @@ async function postTokenRequest(endpoint: string, form: URLSearchParams, manifes
   } catch (err) {
     const timedOut = err instanceof Error && err.name === 'TimeoutError';
     log.warn('token request failed', { provider: manifest.id, timedOut, error: err instanceof Error ? err.message : String(err) });
-    throw Object.assign(new Error(timedOut ? 'token endpoint timed out' : 'token request failed'), { code: 'token_exchange_failed' });
+    // ADR 1214 D1 — only a timeout or a real network failure may clear on its own.
+    // The egress guard's own refusals (a private address, a non-https or invalid
+    // URL, a redirect) are configuration, and no retry fixes them.
+    const network = !timedOut && isNetworkFailure(err);
+    throw tokenRequestError(timedOut ? 'token endpoint timed out' : 'token request failed', timedOut || network ? 'transient' : 'permanent', timedOut ? { reason: 'timeout' } : network ? { reason: 'network' } : {});
   }
   const text = await res.text();
   let parsed: RawTokenResponse;
   try {
     parsed = JSON.parse(text) as RawTokenResponse;
   } catch {
-    throw Object.assign(new Error(`token endpoint returned non-JSON (${res.status})`), { code: 'token_exchange_failed' });
+    // A 5xx/429 page is the provider being down or busy; a non-JSON 2xx/4xx is not.
+    const httpTransient = httpTransientReason(res.status);
+    throw tokenRequestError(`token endpoint returned non-JSON (${res.status})`, httpTransient ? 'transient' : 'permanent', httpTransient ? { reason: httpTransient } : {});
   }
   // Slack returns HTTP 200 with `{ok:false, error}` on failure — treat as error.
   if (!res.ok || parsed.ok === false || parsed.error) {
     log.warn('token exchange failed', { provider: manifest.id, status: res.status, error: parsed.error });
-    throw Object.assign(new Error(`token exchange failed: ${parsed.error ?? res.status}`), { code: 'token_exchange_failed' });
+    const oauthError = typeof parsed.error === 'string' ? parsed.error : undefined;
+    // A named refusal decides it whatever the status; otherwise the status does.
+    const reason: RefreshFailureReason | undefined = oauthError !== undefined
+      ? (TRANSIENT_OAUTH_ERRORS.has(oauthError) ? 'provider_unavailable' : undefined)
+      : httpTransientReason(res.status);
+    throw tokenRequestError(`token exchange failed: ${parsed.error ?? res.status}`, reason ? 'transient' : 'permanent', reason
+      ? { reason }
+      : { oauthError: oauthError !== undefined && RFC6749_TOKEN_ERRORS.has(oauthError) ? oauthError : 'other' });
   }
   return parsed;
+}
+
+/** ADR 1214 D1 — undici reports a network failure as `TypeError: fetch failed`
+ *  with the cause attached. An egress-guard denial or a refused redirect arrives
+ *  the same way, so the cause chain decides. */
+function isNetworkFailure(err: unknown): boolean {
+  if (!(err instanceof TypeError)) return false;
+  for (let cur: unknown = err, depth = 0; cur instanceof Error && depth < 5; cur = cur.cause, depth++) {
+    if (cur instanceof WebhookEgressDeniedError) return false;
+    if (/redirect/i.test(cur.message)) return false;
+  }
+  return true;
+}
+
+/** ADR 1214 D1 — a 5xx or 429 is the provider down or busy; any other status is not. */
+function httpTransientReason(status: number): RefreshFailureReason | undefined {
+  if (status === 429) return 'http_429';
+  if (status >= 500 && status <= 599) return 'http_5xx';
+  return undefined;
 }
 
 /** Normalize a provider's token response into our stored shape. Slack nests the

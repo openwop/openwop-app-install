@@ -1,8 +1,8 @@
 {
   "name": "core.openwop.workflows.campaign-channels",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "kind": "workflow-chain",
-  "description": "The five campaign channel child workflows (ADR 0157) — generate→approve→publish DAGs the orchestration fans out over — migrated from the deprecated builtins (ADR 0472 P4). chainIds keep the original ids. v1.5.0 (user decision 2026-11-19): an approved draft is created in the real tool. Landing page → a draft CMS page, email sequence → draft email campaigns, ad variants → a PAUSED campaign when an ad account is given, else a draft ad-copy document, social posts → a draft social-calendar document. Creative briefs keep create-creative-briefs. A rejected or skipped channel creates nothing.",
+  "description": "The five campaign channel child workflows (ADR 0157) — generate→approve→publish DAGs the orchestration fans out over — migrated from the deprecated builtins (ADR 0472 P4). chainIds keep the original ids. v1.5.0 (user decision 2026-11-19): an approved draft is created in the real tool. Landing page → a draft CMS page, email sequence → draft email campaigns, ad variants → a PAUSED campaign when an ad account is given, else a draft ad-copy document, social posts → a draft social-calendar document. Creative briefs keep create-creative-briefs. A rejected or skipped channel creates nothing. Each chain also notes its channel's state on the run's campaign (ADR 1154 D4): awaiting review once a draft exists, approved once the post-approval step has run. The first note feeds the second, so it is never a terminal: a rejected draft still fails the run.",
   "keywords": [
     "Campaign"
   ],
@@ -12,7 +12,7 @@
   "chains": [
     {
       "chainId": "campaign-studio.channel.landing-page",
-      "version": "1.5.0",
+      "version": "1.6.0",
       "label": "Landing page",
       "description": "Generate a campaign landing page from the brief, approve it, then create it as a draft CMS page.",
       "parameters": {
@@ -81,6 +81,24 @@
             "inputs": {
               "briefId": "{{params.briefId}}"
             }
+          },
+          {
+            "id": "note_review",
+            "typeId": "feature.campaign-channels.nodes.record-outcome@1.0.0",
+            "name": "Note: waiting for review",
+            "config": {
+              "channel": "landing_page",
+              "state": "awaiting-review"
+            }
+          },
+          {
+            "id": "note_approved",
+            "typeId": "feature.campaign-channels.nodes.record-outcome@1.0.0",
+            "name": "Note: approved",
+            "config": {
+              "channel": "landing_page",
+              "state": "approved"
+            }
           }
         ],
         "edges": [
@@ -111,13 +129,29 @@
               "type": "falsy",
               "left": "skipped"
             }
+          },
+          {
+            "from": "generate",
+            "to": "note_review",
+            "condition": {
+              "type": "falsy",
+              "left": "skipped"
+            }
+          },
+          {
+            "from": "publish",
+            "to": "note_approved"
+          },
+          {
+            "from": "note_review",
+            "to": "note_approved"
           }
         ]
       }
     },
     {
       "chainId": "campaign-studio.channel.ad-variants",
-      "version": "1.5.0",
+      "version": "1.6.0",
       "label": "Ad variants",
       "description": "Generate ad variants per platform, approve them, then create the campaign PAUSED on the ad platform, or a draft ad-copy document when no ad account is given (ADR 0167).",
       "parameters": {
@@ -217,6 +251,24 @@
               "landingUrl": "{{params.landingUrl}}",
               "euPoliticalAdvertising": "{{params.euPoliticalAdvertising}}"
             }
+          },
+          {
+            "id": "note_review",
+            "typeId": "feature.campaign-channels.nodes.record-outcome@1.0.0",
+            "name": "Note: waiting for review",
+            "config": {
+              "channel": "ad_variants",
+              "state": "awaiting-review"
+            }
+          },
+          {
+            "id": "note_approved",
+            "typeId": "feature.campaign-channels.nodes.record-outcome@1.0.0",
+            "name": "Note: approved",
+            "config": {
+              "channel": "ad_variants",
+              "state": "approved"
+            }
           }
         ],
         "edges": [
@@ -247,13 +299,29 @@
               "type": "falsy",
               "left": "skipped"
             }
+          },
+          {
+            "from": "generate",
+            "to": "note_review",
+            "condition": {
+              "type": "falsy",
+              "left": "skipped"
+            }
+          },
+          {
+            "from": "publish",
+            "to": "note_approved"
+          },
+          {
+            "from": "note_review",
+            "to": "note_approved"
           }
         ]
       }
     },
     {
       "chainId": "campaign-studio.channel.email-sequence",
-      "version": "1.5.0",
+      "version": "1.6.0",
       "label": "Email sequence",
       "description": "Generate a campaign email sequence, approve it, then create it as draft email campaigns (never sent).",
       "parameters": {
@@ -323,6 +391,24 @@
             "inputs": {
               "briefId": "{{params.briefId}}"
             }
+          },
+          {
+            "id": "note_review",
+            "typeId": "feature.campaign-channels.nodes.record-outcome@1.0.0",
+            "name": "Note: waiting for review",
+            "config": {
+              "channel": "email_sequence",
+              "state": "awaiting-review"
+            }
+          },
+          {
+            "id": "note_approved",
+            "typeId": "feature.campaign-channels.nodes.record-outcome@1.0.0",
+            "name": "Note: approved",
+            "config": {
+              "channel": "email_sequence",
+              "state": "approved"
+            }
           }
         ],
         "edges": [
@@ -353,13 +439,29 @@
               "type": "falsy",
               "left": "skipped"
             }
+          },
+          {
+            "from": "generate",
+            "to": "note_review",
+            "condition": {
+              "type": "falsy",
+              "left": "skipped"
+            }
+          },
+          {
+            "from": "publish",
+            "to": "note_approved"
+          },
+          {
+            "from": "note_review",
+            "to": "note_approved"
           }
         ]
       }
     },
     {
       "chainId": "campaign-studio.channel.creative-briefs",
-      "version": "1.4.0",
+      "version": "1.5.0",
       "label": "Creative briefs",
       "description": "Generate creative briefs per format, then approve — accept all or refine a format.",
       "parameters": {
@@ -429,6 +531,24 @@
             "inputs": {
               "briefId": "{{params.briefId}}"
             }
+          },
+          {
+            "id": "note_review",
+            "typeId": "feature.campaign-channels.nodes.record-outcome@1.0.0",
+            "name": "Note: waiting for review",
+            "config": {
+              "channel": "creative_briefs",
+              "state": "awaiting-review"
+            }
+          },
+          {
+            "id": "note_approved",
+            "typeId": "feature.campaign-channels.nodes.record-outcome@1.0.0",
+            "name": "Note: approved",
+            "config": {
+              "channel": "creative_briefs",
+              "state": "approved"
+            }
           }
         ],
         "edges": [
@@ -459,13 +579,29 @@
               "type": "falsy",
               "left": "skipped"
             }
+          },
+          {
+            "from": "generate",
+            "to": "note_review",
+            "condition": {
+              "type": "falsy",
+              "left": "skipped"
+            }
+          },
+          {
+            "from": "create_briefs",
+            "to": "note_approved"
+          },
+          {
+            "from": "note_review",
+            "to": "note_approved"
           }
         ]
       }
     },
     {
       "chainId": "campaign-studio.channel.social-posts",
-      "version": "1.5.0",
+      "version": "1.6.0",
       "label": "Social posts",
       "description": "Generate social posts, approve them, then create a draft social-calendar document (no live posting).",
       "parameters": {
@@ -535,6 +671,24 @@
             "inputs": {
               "briefId": "{{params.briefId}}"
             }
+          },
+          {
+            "id": "note_review",
+            "typeId": "feature.campaign-channels.nodes.record-outcome@1.0.0",
+            "name": "Note: waiting for review",
+            "config": {
+              "channel": "social_posts",
+              "state": "awaiting-review"
+            }
+          },
+          {
+            "id": "note_approved",
+            "typeId": "feature.campaign-channels.nodes.record-outcome@1.0.0",
+            "name": "Note: approved",
+            "config": {
+              "channel": "social_posts",
+              "state": "approved"
+            }
           }
         ],
         "edges": [
@@ -565,6 +719,22 @@
               "type": "falsy",
               "left": "skipped"
             }
+          },
+          {
+            "from": "generate",
+            "to": "note_review",
+            "condition": {
+              "type": "falsy",
+              "left": "skipped"
+            }
+          },
+          {
+            "from": "publish",
+            "to": "note_approved"
+          },
+          {
+            "from": "note_review",
+            "to": "note_approved"
           }
         ]
       }

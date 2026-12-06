@@ -119,6 +119,16 @@ declare module '*feature.campaign-channels.nodes/index.mjs' {
   // QA-CODE-5 — exported for the table↔schema parity test.
   export const CHANNEL_SPEC: Record<string, { system: string; schema: Record<string, unknown>; itemsKey: string | null }>;
 }
+/** ADR 1154 D8: the launch run's nodes, called directly with a stand-in ctx. */
+declare module '*feature.campaign-autopilot.nodes/index.mjs' {
+  type NodeOut = { status: string; outputs?: Record<string, unknown>; error?: { code: string; message: string; [k: string]: unknown } };
+  export function launchCheck(ctx: unknown): Promise<NodeOut>;
+  export function launchAds(ctx: unknown): Promise<NodeOut>;
+  export function launchPages(ctx: unknown): Promise<NodeOut>;
+  export function launchEmails(ctx: unknown): Promise<NodeOut>;
+  export function markActive(ctx: unknown): Promise<NodeOut>;
+  export const nodes: Record<string, (ctx: unknown) => Promise<NodeOut>>;
+}
 declare module '*feature.campaign-orchestration.nodes/index.mjs' {
   export const nodes: Record<string, (ctx: unknown) => Promise<{ status: string; outputs?: Record<string, unknown>; error?: { code: string; message: string } }>>;
 }

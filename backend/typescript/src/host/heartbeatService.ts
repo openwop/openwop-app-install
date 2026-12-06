@@ -830,7 +830,7 @@ export function startHeartbeatDaemon(deps: StartRunDeps, listTenants: () => Prom
       running = false;
     }
   };
-  const timer = setInterval(() => void runUnderWorkerContract(tick), POLL_INTERVAL_MS);
+  const timer = setInterval(() => void runUnderWorkerContract(tick, { job: 'heartbeat' }), POLL_INTERVAL_MS);
   if (typeof timer.unref === 'function') timer.unref();
   log.info('heartbeat daemon started', { pollIntervalMs: POLL_INTERVAL_MS, instanceId: getInstanceId() });
   return { stop: () => clearInterval(timer) };

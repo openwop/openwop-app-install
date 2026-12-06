@@ -27,6 +27,7 @@
 
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { subjectKeyForms, ERASED } from '../../host/subjectErasureRedaction.js';
 import { createLogger } from '../../observability/logger.js';
 import type { EntityTypeRecord, EntityRecord } from './entitiesService.js';
@@ -86,4 +87,49 @@ export async function eraseEntitiesSubject(tenantId: string, subjectKey: string)
 /** Registered from `feature.ts` so the wiring is greppable and testable. */
 export function registerEntitiesErasure(): void {
   registerSubjectEraser(eraseEntitiesSubject);
+  registerSubjectExporter(exportEntitiesSubject, { mirrors: ['eraseEntitiesSubject'] }); // ADR 1170 P2
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseEntitiesSubject`, walking the
+ * SAME rows the SAME way (this tenant's types, then each type's records by page;
+ * `subjectKeyForms` on the attribution fields):
+ *  - `entityTypesCreated`: each entity type the person created (its name, not its
+ *    field schema).
+ *  - `entityRecordsAttributed`: each record they created or last updated, by id;
+ *    the other attribution is `other-participant` when it is someone else.
+ * Not the record `values`: the eraser leaves them alone because only the tenant's
+ * data model knows which are personal (the module docstring). Read only.
+ */
+export async function exportEntitiesSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const tenantTypes = (await types.listForTenantIndexed(tenantId)).filter((t) => t.tenantId === tenantId)
+    .sort((a, b) => a.typeId.localeCompare(b.typeId));
+  const typesOut = tenantTypes.filter((t) => forms.has(t.createdBy))
+    .map((t) => ({ typeId: t.typeId, projectId: t.projectId, name: t.name, displayName: t.displayName, createdBy: t.createdBy, createdAt: t.createdAt }));
+  const recordsOut: unknown[] = [];
+  for (const t of tenantTypes) {
+    let afterId: string | undefined;
+    for (;;) {
+      const page = await records.listByPrefixPage(`${t.typeId}|`, { ...(afterId !== undefined ? { afterId } : {}), limit: 500 });
+      for (const r of page.items) {
+        if (r.tenantId !== tenantId) continue;
+        const created = forms.has(r.createdBy);
+        const updated = forms.has(r.updatedBy);
+        if (!created && !updated) continue;
+        recordsOut.push({
+          recordKey: r.recordKey, typeId: r.typeId, entityId: r.entityId, projectId: r.projectId,
+          createdBy: created ? r.createdBy : 'other-participant', updatedBy: updated ? r.updatedBy : 'other-participant',
+          createdAt: r.createdAt, updatedAt: r.updatedAt,
+        });
+      }
+      if (!page.lastId) break;
+      afterId = page.lastId;
+    }
+  }
+  return {
+    ...(typesOut.length ? { entityTypesCreated: typesOut } : {}),
+    ...(recordsOut.length ? { entityRecordsAttributed: recordsOut } : {}),
+  };
 }

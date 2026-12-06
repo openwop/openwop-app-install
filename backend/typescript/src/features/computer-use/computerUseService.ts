@@ -26,6 +26,7 @@ import { createLogger } from '../../observability/logger.js';
 // without importing a feature.
 import { consultApplyGrant, consumeSubmit, claimSubmission, type CommitClass } from '../../host/applyGrant.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { assertRunOrgScope } from '../../host/accessControlService.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
 import { getToggleDefault } from '../../host/featureToggles/registry.js';
@@ -71,6 +72,9 @@ function dailyCap(): number {
 // Feature-local daily session counter (KV, UTC day) — the imagegen precedent.
 interface DayCount { key: string; tenantId: string; count: number }
 const dayCounts = new DurableCollection<DayCount>('computer-use:budget', (c) => c.key, undefined, (c) => c.tenantId);
+declareCollection('computer-use:budget', { // ADR 1169 P2
+  owner: 'computer-use', description: 'The number of computer-use sessions one tenant started on one UTC day, charged against the daily cap', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per tenant per day; no age-out is registered, so rows are deleted only by tenant teardown' },
+});
 
 async function chargeDailyBudget(tenantId: string): Promise<void> {
   const cap = dailyCap();

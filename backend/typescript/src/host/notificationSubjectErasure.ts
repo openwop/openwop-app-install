@@ -65,6 +65,7 @@
  */
 
 import { registerSubjectEraser } from './subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 import { hostExtStorage } from './hostExtPersistence.js';
 import { createLogger } from '../observability/logger.js';
 
@@ -102,6 +103,40 @@ async function eraseNotificationSubject(tenantId: string, subjectKey: string): P
   if (removed > 0) log.info('subject_notifications_erased', { tenantId, removed });
 }
 
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseNotificationSubject`: the rows
+ * `deleteNotificationsForSubject` would delete, read through its SQL twin
+ * (`listNotificationsForSubject`, the same WHERE clause). `metadata.actorId` /
+ * `metadata.recipientId` that name SOMEONE ELSE become the `other-participant`
+ * marker. The title and message are kept when the row was addressed to this
+ * person (what they were shown); a row addressed to someone else keeps only its
+ * reference, with the recipient masked.
+ * Read only.
+ */
+async function exportNotificationSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const rows = await hostExtStorage().listNotificationsForSubject(tenantId, subjectKey);
+  const out = rows.filter((n) => n.tenantId === tenantId).map((n) => {
+    const md = n.metadata;
+    const metadata: Record<string, unknown> | undefined = md ? { ...md } : undefined;
+    if (md && metadata) {
+      for (const k of ['actorId', 'recipientId'] as const) {
+        if (typeof md[k] === 'string' && md[k] !== subjectKey) metadata[k] = 'other-participant';
+      }
+    }
+    // A row addressed to SOMEONE ELSE that names this person (as actor or
+    // subject) was that other person's inbox item: keep the reference, mask the
+    // recipient, and drop the text they were shown.
+    if (n.recipientUserId !== undefined && n.recipientUserId !== subjectKey) {
+      const { title: _t, message: _m, ...rest } = n;
+      return { ...rest, recipientUserId: 'other-participant', ...(metadata ? { metadata } : {}) };
+    }
+    return { ...n, ...(metadata ? { metadata } : {}) };
+  });
+  return out.length ? { notifications: out } : {};
+}
+
 export function installNotificationSubjectEraser(): void {
   registerSubjectEraser(eraseNotificationSubject);
+  registerSubjectExporter(exportNotificationSubject, { mirrors: ['eraseNotificationSubject'] });
 }

@@ -34,6 +34,7 @@ let confirmBody: unknown = null;
 
 vi.mock('../consentClient.js', async (orig) => ({
   ...(await orig<Record<string, unknown>>()),
+  listDsarRequests: vi.fn(async () => []),
   listOrgs: vi.fn(async () => [{ orgId: 'org-1', name: 'Acme' }]),
   getPolicy: vi.fn(async () => ({ policy: { tenantId: 't', regulatedRegions: [], defaultMode: 'opt-in' }, legalHold })),
   getAccess: vi.fn(async () => ({ canManage: true })), // ADR 0849 D1 — an admin by default
@@ -54,7 +55,7 @@ import { ConsentPage } from '../ConsentPage.js';
 async function mount(): Promise<void> {
   render(<ConsentPage />);
   await act(async () => {});
-  await waitFor(() => expect(screen.getByLabelText(/subject key/i)).toBeTruthy());
+  await waitFor(() => expect(screen.getAllByLabelText(/subject key/i)[0]!).toBeTruthy());
 }
 
 beforeEach(() => {
@@ -77,7 +78,7 @@ describe('CONS-4 — legal hold on the DSAR console', () => {
     // …and the exit is named. A gate with no exit is a defect.
     expect(screen.getByText(/superadmin must lift the hold/i)).toBeTruthy();
 
-    fireEvent.change(screen.getByLabelText(/subject key/i), { target: { value: 'subj-42' } });
+    fireEvent.change(screen.getAllByLabelText(/subject key/i)[0]!, { target: { value: 'subj-42' } });
     const erase = screen.getByRole('button', { name: /erase/i });
     expect((erase as HTMLButtonElement).disabled, 'Erase must be disabled under a hold').toBe(true);
     // Look up is NOT blocked — a hold forbids deletion, not reading.
@@ -87,7 +88,7 @@ describe('CONS-4 — legal hold on the DSAR console', () => {
   it('with no hold, Erase is live and no hold notice is rendered', async () => {
     await mount();
     expect(screen.queryByText(/under legal hold/i)).toBeNull();
-    fireEvent.change(screen.getByLabelText(/subject key/i), { target: { value: 'subj-42' } });
+    fireEvent.change(screen.getAllByLabelText(/subject key/i)[0]!, { target: { value: 'subj-42' } });
     expect((screen.getByRole('button', { name: /erase/i }) as HTMLButtonElement).disabled).toBe(false);
   });
 });
@@ -95,7 +96,7 @@ describe('CONS-4 — legal hold on the DSAR console', () => {
 describe('CONS-UX-2 — the confirm and the receipt name what is KEPT', () => {
   it('the confirm distinguishes deleted / anonymized-in-place / legally retained', async () => {
     await mount();
-    fireEvent.change(screen.getByLabelText(/subject key/i), { target: { value: 'subj-42' } });
+    fireEvent.change(screen.getAllByLabelText(/subject key/i)[0]!, { target: { value: 'subj-42' } });
     fireEvent.click(screen.getByRole('button', { name: /erase/i }));
     await waitFor(() => expect(confirmFn).toHaveBeenCalled());
 
@@ -111,7 +112,7 @@ describe('CONS-UX-2 — the confirm and the receipt name what is KEPT', () => {
 
   it('the success receipt does not claim everything was destroyed', async () => {
     await mount();
-    fireEvent.change(screen.getByLabelText(/subject key/i), { target: { value: 'subj-42' } });
+    fireEvent.change(screen.getAllByLabelText(/subject key/i)[0]!, { target: { value: 'subj-42' } });
     fireEvent.click(screen.getByRole('button', { name: /erase/i }));
     const receipt = await screen.findByText(/subj-42/);
     const text = receipt.textContent ?? '';
@@ -123,7 +124,7 @@ describe('CONS-UX-2 — the confirm and the receipt name what is KEPT', () => {
 describe('CONS-UX-4 — the irreversible control is visually distinguishable', () => {
   it('Erase uses the design system\'s danger variant, not quiet+utility-class', async () => {
     await mount();
-    fireEvent.change(screen.getByLabelText(/subject key/i), { target: { value: 'subj-42' } });
+    fireEvent.change(screen.getAllByLabelText(/subject key/i)[0]!, { target: { value: 'subj-42' } });
     const erase = screen.getByRole('button', { name: /erase/i });
     // `variant="danger"` compiles to `secondary u-text-danger` (ui/Button.tsx).
     // The broken combination was `btn-ghost u-text-danger`, where
@@ -163,7 +164,7 @@ describe('review F10 — a hold placed MID-FLIGHT is recognised by code, not Eng
       new ConsentApiError(409, 'legal_hold', 'Conservation légale : effacement refusé.', { held: true, reason: 'litige' }),
     );
     await mount();
-    fireEvent.change(screen.getByLabelText(/subject key/i), { target: { value: 'subj-42' } });
+    fireEvent.change(screen.getAllByLabelText(/subject key/i)[0]!, { target: { value: 'subj-42' } });
     fireEvent.click(screen.getByRole('button', { name: /erase/i }));
 
     // ADR 0657 D9 (CONS-UX-33) — the refusal is a DURABLE Notice on the page
@@ -185,7 +186,7 @@ describe('review F10 — a hold placed MID-FLIGHT is recognised by code, not Eng
     const client = await import('../consentClient.js');
     vi.mocked(client.deleteSubject).mockRejectedValueOnce(new Error('deleteSubject returned 409'));
     await mount();
-    fireEvent.change(screen.getByLabelText(/subject key/i), { target: { value: 'subj-42' } });
+    fireEvent.change(screen.getAllByLabelText(/subject key/i)[0]!, { target: { value: 'subj-42' } });
     fireEvent.click(screen.getByRole('button', { name: /erase/i }));
 
     await waitFor(() => expect(toastError).toHaveBeenCalled());
@@ -199,7 +200,7 @@ describe('review F10 — a hold placed MID-FLIGHT is recognised by code, not Eng
     const { ConsentApiError } = await import('../consentClient.js');
     vi.mocked(client.deleteSubject).mockRejectedValueOnce(new ConsentApiError(409, 'conflict', 'Version conflict.', {}));
     await mount();
-    fireEvent.change(screen.getByLabelText(/subject key/i), { target: { value: 'subj-42' } });
+    fireEvent.change(screen.getAllByLabelText(/subject key/i)[0]!, { target: { value: 'subj-42' } });
     fireEvent.click(screen.getByRole('button', { name: /erase/i }));
     await waitFor(() => expect(toastError).toHaveBeenCalled());
     expect(toastError.mock.calls.at(-1)?.[0]).toBe('Version conflict.');
@@ -213,7 +214,7 @@ describe('review F10 — a hold placed MID-FLIGHT is recognised by code, not Eng
       new ConsentApiError(500, 'internal', 'Storage unavailable.', {}),
     );
     await mount();
-    fireEvent.change(screen.getByLabelText(/subject key/i), { target: { value: 'subj-42' } });
+    fireEvent.change(screen.getAllByLabelText(/subject key/i)[0]!, { target: { value: 'subj-42' } });
     fireEvent.click(screen.getByRole('button', { name: /erase/i }));
 
     await waitFor(() => expect(toastError).toHaveBeenCalled());

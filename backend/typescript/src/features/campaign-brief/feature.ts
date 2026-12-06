@@ -11,6 +11,7 @@
  * @see docs/adr/0156-campaign-studio-personas-brief.md
  */
 
+import { registerCampaignBriefErasure } from './erasure.js';
 import type { BackendFeature } from '../types.js';
 import { KERNEL_WORKFLOWS, MARKET_INTEL_WORKFLOWS } from './intelWorkflows.js';
 import { registerWorkflowsFeature } from '../../host/workflowFeatureGate.js';
@@ -27,6 +28,7 @@ export const campaignBriefFeature: BackendFeature = {
   id: 'campaign-brief',
   registerRoutes: (deps) => {
     registerFeatureDataExporter('campaign-brief', exportCampaignBriefData); // ADR 0820 §7 — read-only export, served after a plan lapse
+    registerCampaignBriefErasure(); // Data A+ / ADR 0464 census wave F — tombstone the author, keep the org's rows
     // ADR 0820 §7 / G6 — this feature OWNS its chain-backed workflows (registered
     // in `features/index.ts`): every launch resolves 'campaign-brief' (toggle + plan).
     registerWorkflowsFeature([...KERNEL_WORKFLOWS, ...MARKET_INTEL_WORKFLOWS].map((w) => w.workflowId), 'campaign-brief');

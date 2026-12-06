@@ -32,6 +32,8 @@ export interface PublicFormField {
   /** ADR 0951 D2 — stamped on the control as `data-owx-sensitivity`, so session
    *  recording never records the page (`replayCapture.NEVER_RECORD_SELECTOR`). */
   sensitivity?: 'payment' | 'health' | 'credential';
+  /** Issue 6237 — HTML autofill token, passed to the control as `autoComplete`. */
+  autocomplete?: string;
 }
 
 /** ADR 0808 — the edge-condition operators this host evaluates (it refuses

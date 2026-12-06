@@ -67,6 +67,13 @@ one writer that matters). Guards:
   is its own; inheriting the source's stamp under never-overwrite would freeze
   a lie) — redrive already strips via `buildRunRecord`.
 
+  > **CORRECTED 2026-12-03 (ADR 1226 D4):** "a fork's cost is its OWN" was not what the
+  > fold did. A fork's log holds the source's copied `provider.usage` events, and a replay
+  > fork re-emits them, so the fork's `costUsd` included the parent's spend. ADR 1226 D4 (Proposed, not
+  > built) decides that the fold will put copied and replayed spend in `costInheritedUsd`,
+  > read the whole log instead of 5,000 events, and write `costStampV: 2`. Older stamps
+  > will not be rewritten.
+
 ### 2. Fleet stats — `GET /v1/host/openwop-app/workflows/stats`
 The workforce-metrics shape, tenant-scoped: ONE bounded
 `listRuns({tenantId, limit: STATS_WINDOW_ROWS=2000})` read, in-memory group by

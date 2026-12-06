@@ -5,6 +5,7 @@
  * read-through, cross-instance store as roster/kanban; no schema migration).
  */
 
+import { declareCollection } from '../../host/dataCatalog.js';
 import { randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { cleanString } from '../../host/boundedStrings.js';
@@ -145,6 +146,9 @@ function optContactStr(v: unknown, field: string, max: number): string | undefin
 // GOV-1: `tenantOf` arms the tenant secondary index so the retention purger scans only
 // this tenant's slice (`listForTenantIndexed`) instead of the whole collection.
 const store = new DurableCollection<Contact>('crm:contact', (c) => c.contactId, undefined, (c) => c.tenantId);
+declareCollection('crm:contact', { // ADR 1169 P2
+  owner: 'crm', description: 'A CRM contact: name, email, identifiers, address, title, stage, owner and custom fields', tenantKey: 'indexed', pii: ['name', 'email', 'identifiers', 'address', 'title'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant retention policy, when set, purges contacts untouched past it, and an erasure anonymizes the row' },
+});
 
 /**
  * ADR 0627 D6 (`CRM-22`) — the PRIMARY-EMAIL uniqueness claim. `createContact`
@@ -215,6 +219,10 @@ export interface ContactKeyClaim {
  *  (a concurrent create between its claim and its put) rather than a phantom. */
 export const CLAIM_INFLIGHT_GRACE_MS = 60_000;
 const contactKeyClaims = new DurableCollection<ContactKeyClaim>('crm:contactkeyclaim', (c) => c.claimId, undefined, (c) => c.tenantId);
+declareCollection('crm:contactkeyclaim', { // ADR 1169 P2
+  owner: 'crm', description: 'The primary-email uniqueness claim for one contact, keyed by tenant and normalized address', tenantKey: 'indexed', pii: ['claimId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'follows the contact holding the address; released on delete or merge, deleted on erasure' },
+  references: [{ field: 'contactId', target: 'crm:contact', onDelete: 'cascade' }],
+});
 
 function contactKeyClaimId(tenantId: string, email: string): string {
   return `${tenantId}::email::${normalizeIdentifierValue('email', email)}`;

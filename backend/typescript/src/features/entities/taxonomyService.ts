@@ -9,6 +9,7 @@
  */
 import { OpenwopError } from '../../types.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { requireProjectNamespace, normalizeTypeName } from './common.js';
 
 export interface TaxonomyRecord {
@@ -36,7 +37,13 @@ export interface TermRecord {
 }
 
 const taxonomies = new DurableCollection<TaxonomyRecord>('entity:taxonomy', (x) => x.taxonomyId, undefined, (x) => x.tenantId);
+declareCollection('entity:taxonomy', { // ADR 1169 P2
+  owner: 'entities', description: 'A named classification scheme of a tenant project', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept until a user deletes it, which is refused while it has terms' },
+});
 const terms = new DurableCollection<TermRecord>('entity:term', (x) => x.termId, undefined, (x) => x.tenantId);
+declareCollection('entity:term', { // ADR 1169 P2
+  owner: 'entities', description: 'One ordered, optionally nested term of a taxonomy: slug, label, order and parent', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept until a user deletes it, which is refused while it has children or is assigned to rows' }, references: [{ field: 'taxonomyId', target: 'entity:taxonomy', onDelete: 'refuse' }],
+});
 
 export const TAXONOMY_CAP_PER_TENANT = 100;
 export const TERM_CAP_PER_TAXONOMY = 500;

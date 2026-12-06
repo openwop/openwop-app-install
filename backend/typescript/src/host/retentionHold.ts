@@ -19,6 +19,7 @@
  * (`routes/admin.ts`, `workflowComposeTool.ts`, the sweep tests) are unchanged.
  */
 
+import { declareCollection } from './dataCatalog.js';
 import { DurableCollection } from './hostExtPersistence.js';
 import type { Storage } from '../storage/storage.js';
 
@@ -42,6 +43,10 @@ const holds = new DurableCollection<RetentionHoldRecord>(
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('retention-hold', { // ADR 1169 P2
+  owner: 'host', description: 'A legal hold on a workspace: while it exists nothing in the workspace may be erased or purged', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept until an operator lifts the hold' },
+});
+
 
 export async function setRetentionHold(tenantId: string, reason: string): Promise<void> {
   await holds.put({ tenantId, reason, createdAt: new Date().toISOString() });

@@ -16,6 +16,7 @@
  * fail-closed (a missing secret fails); this seam adds visibility and stops
  * daemons/schedulers from retrying a dead credential.
  */
+import { afterEntityDeleted } from './entityDeleted.js';
 export interface ConnectionRevokedEvent {
   tenantId: string;
   connectionId: string;
@@ -44,6 +45,7 @@ export async function fireConnectionRevoked(e: ConnectionRevokedEvent): Promise<
   for (const h of handlers.values()) {
     try { await h(e); ran += 1; } catch { /* a consumer's failure must not block the revoke */ }
   }
+  afterEntityDeleted('connections:connection', e.tenantId, e.connectionId); // ADR 1188 compare mode
   return ran;
 }
 

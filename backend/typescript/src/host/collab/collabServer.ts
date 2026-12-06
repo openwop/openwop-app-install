@@ -33,6 +33,7 @@ import { canvasReadAllowed, canvasWriteAllowed, getCanvasForTenant, type CanvasR
 import { resolveCallerUser } from '../../features/users/usersGuards.js';
 import { resolveOne } from '../featureToggles/service.js';
 import { DurableCollection } from '../hostExtPersistence.js';
+import { declareCollection } from '../dataCatalog.js';
 import { requireFeatureEnabled, toggleSubjectOf } from '../../features/featureRoute.js';
 import { tenantOf, isPersonalTenantId } from '../requestSubject.js';
 import { assertTenantScope } from '../accessControlService.js';
@@ -82,6 +83,9 @@ const MAX_CONNS_PER_TENANT = Number(process.env.OPENWOP_COLLAB_MAX_CONNS_PER_TEN
 // themselves contain ':' — an explicit field beats parsing).
 interface CollabSeedClaim { id: string; tenantId?: string; claimedBy: string; at: string }
 const seedClaims = new DurableCollection<CollabSeedClaim>('collab:seedclaim', (c) => c.id, undefined, (c) => c.tenantId ?? 'untenanted');
+declareCollection('collab:seedclaim', { // ADR 1169 P2
+  owner: 'host', description: 'The seed-once claim of a collaboration room: which principal won the election to seed it from the stored document', tenantKey: 'indexed', pii: ['claimedBy'], erasure: 'tenant-only', retention: { kind: 'permanent', reason: 'deleted with its canvas or workflow, or when the room store is invalidated' },
+});
 
 /** Insert-if-absent CAS; true iff THIS caller won the election for the canvas. */
 export async function claimCollabSeed(tenantId: string, canvasId: string, claimedBy: string): Promise<boolean> {

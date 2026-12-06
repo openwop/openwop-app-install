@@ -28,6 +28,15 @@ import * as strategyService from '../src/features/strategy/strategyService.js';
 import { buildStrategySurface } from '../src/features/strategy/surface.js';
 import { getDocument } from '../src/features/kb/kbService.js';
 import { bootPlanningApp, makeClient, enableToggle, uniqEmail, type Client } from './planningHarness.js';
+import type { Strategy, StrategyContextEntry } from '../src/features/strategy/types.js';
+import type { TimelineItem } from '../src/features/strategy/timeline.js';
+import type { User } from '../src/features/users/usersService.js';
+import type { Organization } from '../src/host/accessControlService.js';
+import type { PriorityList } from '../src/features/priority-matrix/types.js';
+import type { RankedIdea } from '../src/features/priority-matrix/priorityMatrixService.js';
+import type { IdeaIntake } from '../src/features/priority-matrix/intake.js';
+
+type TimelineRes = { items: TimelineItem[] };
 
 let BASE = '';
 let closeApp: () => Promise<void>;
@@ -48,12 +57,12 @@ const client = (): Client => makeClient(() => BASE);
 const S = '/host/openwop-app/strategy';
 const PM = '/host/openwop-app/priority-matrix';
 
-const mkOrg = (c: Client, name: string) => c.post('/host/openwop-app/orgs', { name });
+const mkOrg = (c: Client, name: string) => c.post<Organization>('/host/openwop-app/orgs', { name });
 const addMember = (owner: Client, orgId: string, subject: string, roles: string[]) =>
   owner.post(`/host/openwop-app/test/orgs/${encodeURIComponent(orgId)}/members`, { displayName: 'M', subject, roles });
 
 async function signup(c: Client, tenantId: string): Promise<{ userId: string }> {
-  const r = await c.post('/host/openwop-app/test/login', { email: uniqEmail('xorg'), tenantId });
+  const r = await c.post<{ user: User }>('/host/openwop-app/test/login', { email: uniqEmail('xorg'), tenantId });
   expect(r.status, JSON.stringify(r.body)).toBe(201);
   return r.body.user;
 }
@@ -76,10 +85,10 @@ async function twoOrgTenant(): Promise<{ owner: Client; member: Client; memberId
 
 /** A priority list with one scheduled idea, owned by `orgId`. */
 async function scheduledIdea(owner: Client, orgId: string, listName: string, ideaTitle: string): Promise<{ listId: string; cardId: string }> {
-  const listId = (await owner.post(`${PM}/lists`, { orgId, name: listName, presetId: 'weighted' })).body.id;
+  const listId = (await owner.post<PriorityList>(`${PM}/lists`, { orgId, name: listName, presetId: 'weighted' })).body.id;
   expect(listId, `list create failed for ${listName}`).toBeTruthy();
   await owner.post(`${PM}/lists/${listId}/ideas`, { title: ideaTitle });
-  const cardId = (await owner.get(`${PM}/lists/${listId}/ideas`)).body.ideas[0].card.id;
+  const cardId = (await owner.get<{ ideas: RankedIdea[] }>(`${PM}/lists/${listId}/ideas`)).body.ideas[0].card.id;
   const sched = await owner.put(`${PM}/lists/${listId}/ideas/${cardId}/schedule`, { targetDate: '2031-03-01' });
   expect(sched.status, JSON.stringify(sched.body)).toBe(200);
   return { listId, cardId };
@@ -96,7 +105,7 @@ describe('SPC-2 — /timeline must not out-read /context', () => {
     // Workspace scope so the MEMBER can read the strategy itself — the leak is
     // about the LINK TARGETS, not the strategy. The owner may link both
     // (`requireLinkTargetReadable` checks the LINKER's read, not the reader's).
-    const s = (await owner.post(S, { orgId: orgA, title: 'Portfolio', scope: 'workspace' })).body;
+    const s = (await owner.post<Strategy>(S, { orgId: orgA, title: 'Portfolio', scope: 'workspace' })).body;
     const links = await owner.put(`${S}/${s.id}/links`, {
       links: [
         { kind: 'priority-idea', listId: near.listId, cardId: near.cardId },
@@ -106,7 +115,7 @@ describe('SPC-2 — /timeline must not out-read /context', () => {
     expect(links.status, JSON.stringify(links.body)).toBe(200);
 
     // The OWNER sees both — the positive control that proves the projection works.
-    const ownerTl = await owner.get(`${S}/${s.id}/timeline`);
+    const ownerTl = await owner.get<TimelineRes>(`${S}/${s.id}/timeline`);
     expect(ownerTl.status, JSON.stringify(ownerTl.body)).toBe(200);
     const ownerTitles = (ownerTl.body.items as TlItem[]).map((i) => i.title);
     expect(ownerTitles).toContain('Readable idea');
@@ -114,21 +123,21 @@ describe('SPC-2 — /timeline must not out-read /context', () => {
 
     // The MEMBER sees only org A's. Both halves matter: the absence is the
     // fix, the presence is what stops the absence being vacuous.
-    const tl = await member.get(`${S}/${s.id}/timeline`);
+    const tl = await member.get<TimelineRes>(`${S}/${s.id}/timeline`);
     expect(tl.status, JSON.stringify(tl.body)).toBe(200);
     const titles = (tl.body.items as TlItem[]).map((i) => i.title);
     expect(titles, 'org-A link must still project').toContain('Readable idea');
     expect(titles, 'org-B idea title/targetDate/state leaked across orgs').not.toContain('Org-B secret idea');
 
     // The PORTFOLIO route fans the same projection across everything readable.
-    const port = await member.get(`${S}/timeline`);
+    const port = await member.get<TimelineRes>(`${S}/timeline`);
     expect(port.status).toBe(200);
     expect((port.body.items as TlItem[]).map((i) => i.title)).not.toContain('Org-B secret idea');
 
     // …and /context, the lane that was ALREADY right, still agrees with it.
-    const ctx = await member.get(`${S}/${s.id}/context`);
+    const ctx = await member.get<{ strategy: StrategyContextEntry | null }>(`${S}/${s.id}/context`);
     expect(ctx.status).toBe(200);
-    const linked = (ctx.body.strategy.linkedPriorities as Array<{ listId: string }>).map((p) => p.listId);
+    const linked = (ctx.body.strategy!.linkedPriorities as Array<{ listId: string }>).map((p) => p.listId);
     expect(linked).toContain(near.listId);
     expect(linked).not.toContain(far.listId);
   });
@@ -156,7 +165,7 @@ describe('ADR 0597 §Correction 1 — the run/agent surface scopes to the run\'s
     const t = await twoOrgTenant();
     const near = await scheduledIdea(t.owner, t.orgA, 'A-bets-surf', 'Readable idea');
     const far = await scheduledIdea(t.owner, t.orgB, 'B-bets-surf', 'Org-B secret idea');
-    const s = (await t.owner.post(S, { orgId: t.orgA, title: 'Surface portfolio', scope: 'workspace' })).body;
+    const s = (await t.owner.post<Strategy>(S, { orgId: t.orgA, title: 'Surface portfolio', scope: 'workspace' })).body;
     const links = await t.owner.put(`${S}/${s.id}/links`, {
       links: [
         { kind: 'priority-idea', listId: near.listId, cardId: near.cardId },
@@ -226,16 +235,16 @@ describe('SPC-3 — from-idea writes, so it must gate on write', () => {
 
     const readOnly = await scheduledIdea(owner, orgB, 'B-board', 'Org-B idea');
     const writable = await scheduledIdea(owner, orgA, 'A-board', 'Org-A idea');
-    const s = (await owner.post(S, { orgId: orgA, title: 'Promoting plan', scope: 'workspace' })).body;
+    const s = (await owner.post<Strategy>(S, { orgId: orgA, title: 'Promoting plan', scope: 'workspace' })).body;
 
     type IdeaRow = { card: { id: string }; status?: { columnId: string } };
     const ideaOf = async (listId: string, cardId: string): Promise<IdeaRow | undefined> =>
-      ((await owner.get(`${PM}/lists/${listId}/ideas`)).body.ideas as IdeaRow[]).find((i) => i.card.id === cardId);
+      ((await owner.get<{ ideas: RankedIdea[] }>(`${PM}/lists/${listId}/ideas`)).body.ideas as IdeaRow[]).find((i) => i.card.id === cardId);
     // The intake overlay is NOT on the ideas listing — it has its own read. (The
     // earlier version read `intake.promotedTo` off the listing, where it is
     // always undefined, so its "still unpromoted" half could never fail.)
     const promotedTo = async (listId: string, cardId: string): Promise<unknown> =>
-      (await owner.get(`${PM}/lists/${listId}/ideas/${cardId}/intake`)).body.intake?.promotedTo;
+      (await owner.get<{ intake: IdeaIntake | null }>(`${PM}/lists/${listId}/ideas/${cardId}/intake`)).body.intake?.promotedTo;
     const laneBefore = (await ideaOf(readOnly.listId, readOnly.cardId))?.status?.columnId;
     expect(laneBefore, 'fixture: the idea has a lane to compare against').toBeTruthy();
 
@@ -262,20 +271,20 @@ describe('SPC-4 — relocating a strategy is gated on the DESTINATION, like crea
     // The member creates the strategy in org A, so `requireConfigAuthority`
     // passes on creator-status alone — which is exactly what made the old
     // old-org-only check a no-op.
-    const s = (await member.post(S, { orgId: orgA, title: 'Movable', scope: 'org' })).body;
+    const s = (await member.post<Strategy>(S, { orgId: orgA, title: 'Movable', scope: 'org' })).body;
     expect(s.id, JSON.stringify(s)).toBeTruthy();
 
     const refused = await member.patch(`${S}/${s.id}`, { orgId: orgB });
     expect(refused.status, JSON.stringify(refused.body)).toBe(403);
-    expect((await member.get(`${S}/${s.id}`)).body.orgId, 'the move landed anyway').toBe(orgA);
+    expect((await member.get<Strategy>(`${S}/${s.id}`)).body.orgId, 'the move landed anyway').toBe(orgA);
 
     // A nonexistent destination is refused too — `updateStrategy` used to take
     // any string at all.
     expect((await member.patch(`${S}/${s.id}`, { orgId: 'org:does-not-exist' })).status).toBe(403);
-    expect((await member.get(`${S}/${s.id}`)).body.orgId, 'a fabricated destination landed anyway').toBe(orgA);
+    expect((await member.get<Strategy>(`${S}/${s.id}`)).body.orgId, 'a fabricated destination landed anyway').toBe(orgA);
 
     // Positive control: the OWNER holds write in org B, so the same move works.
-    const moved = await owner.patch(`${S}/${s.id}`, { orgId: orgB });
+    const moved = await owner.patch<Strategy>(`${S}/${s.id}`, { orgId: orgB });
     expect(moved.status, JSON.stringify(moved.body)).toBe(200);
     expect(moved.body.orgId).toBe(orgB);
   });
@@ -289,7 +298,7 @@ describe('SPC-4 — relocating a strategy is gated on the DESTINATION, like crea
    */
   it('evicts the strategy from the OLD org Strategy KB when it moves', async () => {
     const { owner, orgA, orgB } = await twoOrgTenant();
-    const s = (await owner.post(S, { orgId: orgA, title: 'Indexed plan', scope: 'org' })).body;
+    const s = (await owner.post<Strategy>(S, { orgId: orgA, title: 'Indexed plan', scope: 'org' })).body;
     const tid = s.tenantId as string;
     const colOf = (orgId: string) => `mgd-strategy-${orgId}`;
 
@@ -317,7 +326,7 @@ describe('SPC-4 — relocating a strategy is gated on the DESTINATION, like crea
 describe('ADR 0597 §Correction 10 — the PRIVATIZING relocation variant, claimed closed and now witnessed', () => {
   it('a move that also goes private leaves NO shared copy in either org', async () => {
     const { owner, orgA, orgB } = await twoOrgTenant();
-    const s = (await owner.post(S, { orgId: orgA, title: 'Going private', scope: 'org' })).body;
+    const s = (await owner.post<Strategy>(S, { orgId: orgA, title: 'Going private', scope: 'org' })).body;
     const tid = s.tenantId as string;
     const colOf = (orgId: string) => `mgd-strategy-${orgId}`;
 
@@ -325,7 +334,7 @@ describe('ADR 0597 §Correction 10 — the PRIVATIZING relocation variant, claim
     // absence assertions below pass against a KB that was never written.
     expect(await getDocument(tid, orgA, colOf(orgA), s.id), 'never indexed ⇒ vacuous').toBeTruthy();
 
-    const moved = await owner.patch(`${S}/${s.id}`, { orgId: orgB, scope: 'user' });
+    const moved = await owner.patch<Strategy>(`${S}/${s.id}`, { orgId: orgB, scope: 'user' });
     expect(moved.status, JSON.stringify(moved.body)).toBe(200);
     expect(moved.body.orgId).toBe(orgB);
     expect(moved.body.scope).toBe('user');
@@ -376,14 +385,14 @@ describe('ADR 0597 §Correction 5 — the org-read predicate is memoized, and th
     const idea = await scheduledIdea(owner, orgA, 'A-fanout', 'Fanned idea');
     // Three strategies, each linking the same list — the portfolio shape.
     for (const title of ['Fan A', 'Fan B', 'Fan C']) {
-      const s = (await owner.post(S, { orgId: orgA, title, scope: 'workspace' })).body;
+      const s = (await owner.post<Strategy>(S, { orgId: orgA, title, scope: 'workspace' })).body;
       const r = await owner.put(`${S}/${s.id}/links`, { links: [{ kind: 'priority-idea', listId: idea.listId, cardId: idea.cardId }] });
       expect(r.status, JSON.stringify(r.body)).toBe(200);
     }
 
     const spy = vi.spyOn(strategyService, 'orgReadPredicate');
     try {
-      const port = await owner.get(`${S}/timeline`);
+      const port = await owner.get<TimelineRes>(`${S}/timeline`);
       expect(port.status, JSON.stringify(port.body)).toBe(200);
       expect((port.body.items as TlItem[]).some((i) => i.title === 'Fanned idea'), 'the fan-out must still project').toBe(true);
       expect(spy.mock.calls.length, 'the predicate was rebuilt per strategy — every one starts with an empty cache').toBe(1);

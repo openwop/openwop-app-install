@@ -68,6 +68,38 @@ describe('campaign-studio tour coverage', () => {
   });
 });
 
+describe('campaign-studio tour in both modes (ADR 1154 P4)', () => {
+  const resolveOf = (id: string): HTMLElement | null => getWalkthroughAction(id)!.resolve();
+
+  it('the brief steps run on the brief page, which has the form with the guided flow on or off', () => {
+    __resetWalkthroughRegistryForTests();
+    registerCampaignStudioWalkthroughActions();
+    const routes = CAMPAIGN_STUDIO_TOUR_ACTION_IDS.map((id) => [id, getWalkthroughAction(id)!.route]);
+    expect(routes).toEqual([
+      ['campaign-studio.new-brief.click', '/campaign-brief'],
+      ['campaign-studio.brief-name.fill', '/campaign-brief'],
+      ['campaign-studio.create-brief.click', '/campaign-brief'],
+      ['campaign-studio.campaigns-tab.click', '/campaign-studio'],
+    ]);
+  });
+
+  it('the last step targets the Campaigns tab in the hub, the campaigns list on the guided home, and nothing otherwise', () => {
+    __resetWalkthroughRegistryForTests();
+    registerCampaignStudioWalkthroughActions();
+    const id = 'campaign-studio.campaigns-tab.click';
+    try {
+      document.body.innerHTML = '<p>neither</p>';
+      expect(resolveOf(id)).toBeNull();
+      document.body.innerHTML = '<section data-walkthrough="home-campaigns">home</section>';
+      expect(resolveOf(id)?.textContent).toBe('home');
+      document.body.innerHTML = '<button role="tab" id="campaigns-tab-campaigns">tab</button><section data-walkthrough="home-campaigns">home</section>';
+      expect(resolveOf(id)?.textContent).toBe('tab');
+    } finally {
+      document.body.innerHTML = '';
+    }
+  });
+});
+
 describe('chat walkthrough coverage (ADR 0378 P4)', () => {
   it('the chat registration resolves every canonical id (non-empty)', () => {
     __resetWalkthroughRegistryForTests();

@@ -41,6 +41,8 @@ export interface CampaignBrief {
   productName: string; productDescription: string; industryVertical: string;
   channels: BriefChannel[]; messaging: BriefMessaging; budget?: BriefBudget; utm?: BriefUtm; status: 'draft' | 'validated' | 'confirmed';
   kernel?: MessagingKernel; kernelStale: boolean; version?: number; createdBy: string; createdAt: string; updatedAt: string;
+  /** ADR 1154 — a generated kernel waiting for its approval gate. */
+  kernelReview?: { runId: string; requestedAt: string };
 }
 export interface BriefInput {
   orgId?: string; name?: string; objective?: string; brandId?: string; personaIds?: string[]; kbCollectionId?: string;

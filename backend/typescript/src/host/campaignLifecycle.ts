@@ -15,6 +15,7 @@
  * re-prunable orphans). Outside runs — nothing here touches `run.metadata`/replay.
  * Default = no handlers ⇒ `deleteCampaign` is byte-identical when nothing is wired.
  */
+import { afterEntityDeleted } from './entityDeleted.js';
 
 export interface CampaignDeletedEvent {
   tenantId: string;
@@ -33,11 +34,14 @@ export function onCampaignDeleted(key: string, fn: CampaignDeletedHandler): void
 
 /** Called by the campaign delete path AFTER the row is gone; runs every registrant
  *  best-effort. Never throws. Returns how many handlers ran (observability). */
-export async function fireCampaignDeleted(e: CampaignDeletedEvent): Promise<number> {
+export async function fireCampaignDeleted(e: CampaignDeletedEvent, opts: { removed?: boolean } = {}): Promise<number> {
   let ran = 0;
   for (const h of handlers.values()) {
     try { await h(e); ran += 1; } catch { /* a registrant's cleanup failure must not block the delete */ }
   }
+  // ADR 1188 compare mode. Grade fix DEL-6: a re-run of the cleanup for a
+  // campaign that was already retired (`removed: false`) deleted nothing now.
+  if (opts.removed !== false) afterEntityDeleted('campaign-orchestration:campaign', e.tenantId, e.campaignId);
   return ran;
 }
 

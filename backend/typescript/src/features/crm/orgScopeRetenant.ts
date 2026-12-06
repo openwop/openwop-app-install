@@ -214,7 +214,9 @@ export async function retenantMisfiledCrmRows(storage: Storage): Promise<CrmRete
           if (!owner) { outcome = 'orgMissing'; break; }
           if (owner === tenantId) { outcome = 'correct'; break; }
 
-          const swap = await storage.kvCompareAndSwap(key, raw, JSON.stringify({ ...row, tenantId: owner }));
+          // KV-1 (ADR 1180 P2, grade-data): stamp the `tenant_id` column with the
+          // value, or the column keeps naming the old tenant after the move.
+          const swap = await storage.kvCompareAndSwap(key, raw, JSON.stringify({ ...row, tenantId: owner }), { ns, tenantId: owner });
           if (!swap.swapped) { raw = swap.actual; continue; }
 
           // Move the tenant secondary-index marker with the row.

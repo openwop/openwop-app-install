@@ -9,9 +9,16 @@
  * major-2 read rebuilds it (`approvalOverriddenProjection.ts`).
  *
  * The REAL path: a live override through `resolveAndResume`, read back through
- * `listEvents` at contract 1 and contract 2, each validated against that major's
- * package `$defs`. Plus: a row stored in the PRE-change shape still projects to
- * a valid v2 payload (history is never rewritten).
+ * `listEvents` at contract 1 (the stored shape, pinned exactly) and contract 2
+ * (validated against the package's v2 `$defs`). Plus: a row stored in the
+ * PRE-change shape still projects to a valid v2 payload (history is never
+ * rewritten).
+ *
+ * RFC 0266 §D: the contract-1 read is no longer ALSO validated against the flat
+ * v1 `$defs` — spec-artifacts 2.50.0 ships none, and the v1 wire answers 410
+ * (ADR 0812). The exact `toEqual` on the stored payload is kept; it is stricter
+ * than the closed v1 def (`required: [gateId, principal, reason]`, non-empty
+ * strings, nothing else) was.
  *
  * TST-BZA-3 (grade-tests w66). Red when: the writer stores `interruptId` instead of the
  * v1 `gateId`; the major-2 projection drops `resolvedBy` or the `overrideReason`; or the
@@ -34,7 +41,7 @@ import { projectV2RunIds } from '../src/host/v2Ids.js';
 import type { InterruptRecord, RunRecord } from '../src/types.js';
 import { registerWorkflow as registerHostWorkflow } from '../src/host/workflowsRegistry.js';
 import { ensureNodesRegistered } from '../src/bootstrap/nodes.js';
-import { defsFor } from './support/runEventDefs.js';
+import { v2EventDefs } from './support/runEventDefs.js';
 
 const storage = await openStorage('memory://');
 setEventLogBackend(storage);
@@ -42,8 +49,7 @@ setSuspendBackend(storage);
 initHostExtPersistence(storage);
 initInMemorySurfaces({ dataDir: mkdtempSync(join(tmpdir(), 'openwop-override-majors-')) });
 const hostSuite = createHostAdapterSuite({ storage });
-const V1 = defsFor(1)('approval.overridden');
-const V2 = defsFor(2)('approval.overridden');
+const V2 = v2EventDefs()('approval.overridden');
 const TENANT = 'default';
 ensureNodesRegistered();
 registerHostWorkflow({
@@ -53,7 +59,7 @@ registerHostWorkflow({
 });
 
 describe('approval.overridden — one stored payload, legal on both majors', () => {
-  it('a live override writes the closed v1 shape and reads back valid at contract 1 AND contract 2', async () => {
+  it('a live override stores the v1-era shape and reads back valid at contract 2', async () => {
     const now = new Date().toISOString();
     const run: RunRecord = {
       runId: `run-ovr-${Math.random().toString(36).slice(2)}`, workflowId: 'wf.ovr', tenantId: TENANT,
@@ -73,7 +79,6 @@ describe('approval.overridden — one stored payload, legal on both majors', () 
     const v1 = (await storage.listEvents(run.runId, { fromSeq: -1, limit: 1000, contract: 1 })).filter((e) => e.type === 'approval.overridden');
     expect(v1, 'the v1 MUST: the override path emits approval.overridden').toHaveLength(1);
     expect(v1[0]!.payload).toEqual({ gateId: gate.interruptId, principal: 'principal-owner', reason: 'emergency change window' });
-    expect(V1(v1[0]!.payload), `v1: ${JSON.stringify(V1.errors)}`).toBe(true);
 
     const v2 = (await storage.listEvents(run.runId, { fromSeq: -1, limit: 1000, contract: 2 })).filter((e) => e.type === 'approval.overridden');
     expect(v2).toHaveLength(1);

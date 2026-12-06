@@ -16,8 +16,10 @@ import { OpenwopError } from '../../types.js';
 import { mintSystemType, type EntityRecord } from '../entities/entitiesService.js';
 import { makeKernelAdapter } from '../entities/kernelAdapter.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { emitHostEvent } from '../../host/hostEventDispatcher.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { subjectKeyForms, ERASED } from '../../host/subjectErasureRedaction.js';
 import { armSlaTimer, settleSlaTimer, slaDueAtFor } from './sla.js';
 import { normalizeWaNumber } from '../whatsapp/whatsappService.js';
@@ -59,6 +61,9 @@ const kernelToTicket = (rec: EntityRecord): Ticket => (rec.ext?.ticket as Ticket
 // No pre-kernel rows exist (this feature is born on the kernel) — the legacy
 // seam is an empty collection so `migrate()` is a structural no-op.
 const legacyTickets = new DurableCollection<Ticket>('service-desk:legacy-none', (t) => t.ticketId, undefined, (t) => t.tenantId);
+declareCollection('service-desk:legacy-none', { // ADR 1169 P2
+  owner: 'service-desk', description: 'The empty legacy seam of the kernel ticket adapter: tickets were born on the entity kernel, so no row is ever written', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'always empty' },
+});
 
 export const ticketStore = makeKernelAdapter<Ticket>({
   typeName: TICKET_TYPE,
@@ -448,4 +453,64 @@ export async function eraseSubjectTickets(tenantId: string, subjectKey: string):
  *  still erasable). */
 export function registerServiceDeskErasure(): void {
   registerSubjectEraser(eraseSubjectTickets);
+  registerSubjectExporter(exportSubjectTickets, { mirrors: ['eraseSubjectTickets'] });
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectTickets`, matched by the
+ * SAME two legs:
+ *  - `ticketsAsRequester`: tickets where the person is the requester (golden
+ *    contact, captured phone/email, or a first-contact WhatsApp author). Their
+ *    requester identity, the ticket's header, their own inbound messages and the
+ *    replies sent to them. Internal notes are staff-only and left out; staff
+ *    authors, `createdBy` and the assignee become the `other-participant` marker
+ *    (an `agent:` author is kept). `replyChannel` (a provider connection id) is
+ *    left out;
+ *  - `ticketsAsStaff`: other tickets the person created, is assigned or wrote on.
+ *    Those tickets are a customer's, so only the reference and the messages the
+ *    person wrote are exported: no subject line, no requester, no other message.
+ * Read only.
+ */
+export async function exportSubjectTickets(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const reqForms = requesterForms(forms);
+  const authoredBySubject = (author: string): boolean =>
+    forms.has(author) || (author.startsWith('user:user:') && forms.has(author.slice('user:'.length)));
+  const maskAuthor = (author: string): string => (authoredBySubject(author) || author.startsWith('agent:') ? author : 'other-participant');
+  const asRequester: unknown[] = [];
+  const asStaff: unknown[] = [];
+  for (const t of await ticketStore.listForTenant(tenantId)) {
+    if (t.tenantId !== tenantId) continue;
+    const contact = !!t.contactId && forms.has(t.contactId);
+    const captured = (!!t.requester?.phone && reqForms.has(t.requester.phone))
+      || (!!t.requester?.email && reqForms.has(t.requester.email));
+    const isRequester = contact || captured || firstContactRequesterErased(t, reqForms);
+    if (isRequester) {
+      const { replyChannel: _route, ...rest } = t;
+      asRequester.push({
+        ...rest,
+        createdBy: maskAuthor(t.createdBy),
+        ...(t.assigneeMemberId !== undefined ? { assigneeMemberId: forms.has(t.assigneeMemberId) ? t.assigneeMemberId : 'other-participant' } : {}),
+        messages: t.messages
+          .filter((m) => m.direction !== 'internal')
+          .map((m) => (m.direction === 'inbound' ? m : { ...m, author: maskAuthor(m.author) })),
+      });
+      continue;
+    }
+    const authored = t.messages.filter((m) => authoredBySubject(m.author));
+    const created = authoredBySubject(t.createdBy);
+    const assigned = !!t.assigneeMemberId && forms.has(t.assigneeMemberId);
+    if (!authored.length && !created && !assigned) continue;
+    asStaff.push({
+      ticketId: t.ticketId, orgId: t.orgId, status: t.status, channel: t.channel, createdAt: t.createdAt,
+      ...(created ? { createdBy: t.createdBy } : {}),
+      ...(assigned ? { assigneeMemberId: t.assigneeMemberId } : {}),
+      ...(authored.length ? { messages: authored } : {}),
+    });
+  }
+  return {
+    ...(asRequester.length ? { ticketsAsRequester: asRequester } : {}),
+    ...(asStaff.length ? { ticketsAsStaff: asStaff } : {}),
+  };
 }

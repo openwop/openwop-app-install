@@ -13,6 +13,7 @@
  * the authed rebuild route.
  */
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { MIN_SESSIONS_PER_VARIANT } from '../../host/variantAssignment.js';
 import type { LegacyResultHealth } from '../../host/experiments/legacyHealth.js';
 import { projectLegacyResults, type SignificanceWithheld } from '../../host/experiments/legacyProjection.js';
@@ -59,6 +60,9 @@ export interface FunnelDayStat {
 }
 
 const stats = new DurableCollection<FunnelDayStat>('funnels:stat', (s) => s.statId, undefined, (s) => s.tenantId);
+declareCollection('funnels:stat', { // ADR 1169 P2
+  owner: 'funnels', description: 'One funnel day of derived per-step views, completions, unattributed completions, orders and revenue, rebuilt from events and orders', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'derived; rewritten on each rebuild, which drops days that recompute empty; a funnel delete deletes its days' }, references: [{ field: 'funnelId', target: 'funnels:funnel', onDelete: 'cascade' }, { field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }],
+});
 
 /** How many recent CDP events one rebuild reads (newest-first). Demo-scale
  *  honest bound — older events age out of the rollup once past this window,
@@ -173,6 +177,14 @@ export async function rebuildFunnelStats(tenantId: string, orgId: string): Promi
     }
   }
   for (const row of rows.values()) await stats.put(row);
+  // RI-13 review — a funnel deleted while this rebuild ran: `deleteFunnel` deletes
+  // the funnel row, then its day rows, and a put above may land after that. Re-read
+  // each written funnel AFTER its puts and drop its rows if it is gone. Put-then-
+  // check means either `deleteFunnelStats` or this check sees every row, so no day
+  // row outlives its funnel (one would carry `orgId` and keep `deleteOrg` refusing).
+  for (const funnelId of new Set([...rows.values()].map((r) => r.funnelId))) {
+    if (!(await getFunnel(tenantId, orgId, funnelId))) await deleteFunnelStats(tenantId, orgId, funnelId);
+  }
   // ADR 0949 P1b — the step experiments' daily rollups, from the same read.
   const retainedSince = await collectedEventsRetainedSince(tenantId);
   for (const f of funnels) {
@@ -182,6 +194,21 @@ export async function rebuildFunnelStats(tenantId: string, orgId: string): Promi
     }
   }
   return rows.size;
+}
+
+/**
+ * RI-13 — delete one funnel's day rows, called when the funnel is deleted. The
+ * rebuild sweep drops a deleted funnel's rows only for an org that still has a
+ * funnel (`sweepFunnelStats` visits `listFunnelScopes`), so the days of an
+ * org's LAST funnel were never removed, and because they carry `orgId` they
+ * kept `deleteOrg` refusing that org for good. A key-prefix read, exact-filtered.
+ */
+export async function deleteFunnelStats(tenantId: string, orgId: string, funnelId: string): Promise<number> {
+  let n = 0;
+  for (const s of await stats.listByPrefix(`${tenantId}:${orgId}:${funnelId}:`)) {
+    if (s.tenantId === tenantId && s.orgId === orgId && s.funnelId === funnelId && (await stats.delete(s.statId))) n += 1;
+  }
+  return n;
 }
 
 /** All day rows for one funnel (oldest day first). */

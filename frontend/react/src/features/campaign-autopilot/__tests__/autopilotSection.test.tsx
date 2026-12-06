@@ -86,6 +86,27 @@ describe('AutopilotSection', () => {
     expect(h.launchAutopilot).not.toHaveBeenCalled();
   });
 
+  it('ISS-060: a channel whose feature is off is named, with how to fix it', async () => {
+    h.getPreflight.mockResolvedValue({ preflight: { campaignId: 'c1', ready: false, items: [
+      { id: 'brief', status: 'ok', blocking: true },
+      { id: 'channel-features', status: 'missing', blocking: true, missing: ['landing_page:cms', 'creative_briefs:creative-briefs'] },
+    ] }, canLaunch: true });
+    render(<AutopilotSection campaignId="c1" />);
+    const list = await screen.findByRole('list', { name: 'Preflight checklist' });
+    expect(list.textContent).toContain("Each channel's features are turned on");
+    expect(list.textContent).toContain('landing page needs CMS, creative briefs need Creative Briefs');
+    expect(list.textContent).toContain('Turn the feature on in Features, or turn the channel off on the brief.');
+    expect(launchButton().disabled).toBe(true);
+  });
+
+  it('ISS-060: the fix hint is not shown when every channel feature is on', async () => {
+    h.getPreflight.mockResolvedValue({ preflight: { ...READY, items: [...READY.items, { id: 'channel-features', status: 'ok', blocking: true }] }, canLaunch: true });
+    render(<AutopilotSection campaignId="c1" />);
+    const list = await screen.findByRole('list', { name: 'Preflight checklist' });
+    expect(list.textContent).toContain("Each channel's features are turned on");
+    expect(list.textContent).not.toContain('Turn the feature on in Features');
+  });
+
   it('Launch says the run started, or that a recent one continues', async () => {
     h.getPreflight.mockResolvedValue({ preflight: READY, canLaunch: true });
     h.launchAutopilot.mockResolvedValueOnce({ runId: 'r1', campaignId: 'c1', reused: false }).mockResolvedValueOnce({ runId: 'r1', campaignId: 'c1', reused: true });

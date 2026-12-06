@@ -19,6 +19,15 @@
  * An entry that excuses nothing (the collision is gone, or the owners changed) is
  * STALE and fails too. Same shrink-only rule as the host list: a waiver cannot
  * outlive its reason.
+ *
+ * An entry with a listed owner that is NOT COMPOSED in this build is DORMANT, not
+ * stale: it excuses nothing here and fails nothing. This is the normal case for a
+ * distribution build that leaves the host feature out (KickTodo ships no `evals`, so
+ * `/leaderboard` has one claimant there). Treating it as stale threw at import and
+ * blanked KickTodo's production site on 2026-11-30 00:14Z, while the unfiltered test
+ * composition REQUIRES the same entry, so no single entry could satisfy both.
+ * Staleness is still enforced wherever every listed owner is composed, which includes
+ * the unfiltered composition the test suite builds.
  */
 
 export interface AdopterKnownPathCollision {
@@ -45,6 +54,7 @@ export function checkPathCollisions(
   const byPath = new Map<string, string[]>();
   for (const r of routes) byPath.set(r.path, [...(byPath.get(r.path) ?? []), r.ownerFeatureId ?? '(core)']);
   const collisions = [...byPath.entries()].filter(([, owners]) => owners.length > 1);
+  const composed = new Set(routes.map((r) => r.ownerFeatureId ?? '(core)'));
 
   const invalidAdopterEntries: string[] = [];
   const excused = new Set<string>();
@@ -56,7 +66,13 @@ export function checkPathCollisions(
       continue;
     }
     const live = collisions.find(([path, owners]) => path === e.path && ownerKey(owners) === ownerKey(e.owners));
-    if (!live) { invalidAdopterEntries.push(`${label}: STALE (no such collision now); delete the entry`); continue; }
+    if (!live) {
+      // DORMANT: an owner is not composed in this build (e.g. a distribution that
+      // leaves the host feature out). Nothing to excuse here, and nothing stale.
+      if (e.owners.some((o) => !composed.has(o))) continue;
+      invalidAdopterEntries.push(`${label}: STALE (no such collision now); delete the entry`);
+      continue;
+    }
     excused.add(e.path);
   }
 

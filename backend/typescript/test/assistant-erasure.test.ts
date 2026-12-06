@@ -46,7 +46,7 @@ import {
 } from '../src/features/assistant/assistantService.js';
 import { createBoard, deleteCard, getCard, __resetKanbanStore } from '../src/host/kanbanService.js';
 import { enqueueActionWithApproval, decideActionViaApproval, contentHashOf } from '../src/features/assistant/actionApproval.js';
-import { eraseAssistantSubject, ERASED_VALUE } from '../src/features/assistant/erasure.js';
+import { eraseAssistantSubject, exportAssistantSubject, ERASED_VALUE } from '../src/features/assistant/erasure.js';
 import { getApproval } from '../src/host/approvalService.js';
 import { eraseSubject } from '../src/host/subjectErasure.js';
 
@@ -113,6 +113,31 @@ describe('COS-1 — what erasure means, per store', () => {
     // …and a bystander row is untouched: this must not become a tenant-wide sweep.
     const kept = rows.find((c) => c.commitmentId === unrelated.commitmentId);
     expect(kept?.description).toBe('Prepare for "Team retro"');
+  });
+
+  it('DSR-1: an address INSIDE a longer address is not a mention — Bob\'s erase and export never touch Jimbob\'s rows', async () => {
+    const jimbobs = await commit(TENANT, {
+      owner: { kind: 'self' },
+      description: 'Prepare for "Sync with jimbob@x.com"',
+      source: { ...src('jimbob'), url: 'https://cal.example/e?with=jimbob@x.com' },
+      confidence: 0.9,
+    });
+    const bobs = await commit(TENANT, {
+      owner: { kind: 'self' },
+      description: 'Prepare for "Sync with Bob@X.com."',
+      source: src('bob'),
+      confidence: 0.9,
+    });
+    const exported = await exportAssistantSubject(TENANT, 'bob@x.com');
+    const ids = JSON.stringify(exported);
+    expect(ids, 'Bob\'s own mention is exported (case-folded, sentence-final dot)').toContain(bobs.commitmentId);
+    expect(ids, 'Jimbob\'s row is not Bob\'s data').not.toContain(jimbobs.commitmentId);
+    expect(ids).not.toContain('jimbob@x.com');
+
+    await eraseAssistantSubject(TENANT, 'bob@x.com');
+    const rows = await listCommitments(TENANT);
+    expect(rows.find((c) => c.commitmentId === jimbobs.commitmentId)?.description).toBe('Prepare for "Sync with jimbob@x.com"');
+    expect(rows.find((c) => c.commitmentId === bobs.commitmentId)?.description).toBe(ERASED_VALUE);
   });
 
   it('a NAME-only mention is deliberately NOT matched — over-erasure is not the safer failure', async () => {

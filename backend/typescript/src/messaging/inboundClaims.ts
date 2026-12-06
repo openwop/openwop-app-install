@@ -14,6 +14,7 @@
  * (checked on read), and the webhook-delivery worker's tick sweeps them, bounded.
  */
 import { DurableCollection } from '../host/hostExtPersistence.js';
+import { declareCollection } from '../host/dataCatalog.js';
 import { createLogger } from '../observability/logger.js';
 
 const log = createLogger('messaging.inboundClaims');
@@ -21,6 +22,9 @@ const log = createLogger('messaging.inboundClaims');
 interface RelayInboundClaim { key: string; relayId: string; tenantId: string; claimedAt: string }
 
 const claims = new DurableCollection<RelayInboundClaim>('messaging:inbound-claim', (c) => c.key, undefined, (c) => c.tenantId);
+declareCollection('messaging:inbound-claim', { // ADR 1169 P2
+  owner: 'host', description: 'The dedup claim of one inbound relay message, keyed by device, conversation (the external contact id) and platform message id', tenantKey: 'indexed', pii: ['key'], erasure: 'eraser', retention: { kind: 'operational', days: 7 },
+});
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const SWEEP_DELETE_CAP = 500;
@@ -83,6 +87,26 @@ export async function deleteRelayInboundClaims(
     if (hit && (await claims.delete(c.key))) deleted += 1;
   }
   return deleted;
+}
+
+/** ADR 1170 P2 — read-only: the claims `deleteRelayInboundClaims` would delete
+ *  for the same match. The conversation (the external contact) is returned only
+ *  when it is the matched id; the platform message id is not returned. */
+export async function listRelayInboundClaimsForExport(
+  tenantId: string,
+  match: { relayIds?: readonly string[]; conversationId?: string },
+): Promise<Array<{ relayId: string; conversationId: string; claimedAt: string }>> {
+  const relays = new Set(match.relayIds ?? []);
+  const conversation = match.conversationId || null;
+  if (!tenantId || (relays.size === 0 && !conversation)) return [];
+  const out: Array<{ relayId: string; conversationId: string; claimedAt: string }> = [];
+  for (const c of await claims.listForTenantIndexed(tenantId)) {
+    if (c.tenantId !== tenantId) continue;
+    const conv = conversationOfKey(c.key);
+    if (!relays.has(c.relayId) && !(conversation !== null && conv === conversation)) continue;
+    out.push({ relayId: c.relayId, conversationId: conversation !== null && conv === conversation ? conv : 'other-participant', claimedAt: c.claimedAt });
+  }
+  return out.sort((a, b) => a.claimedAt.localeCompare(b.claimedAt));
 }
 
 /** Delete expired claims, bounded and fail-contained (the webhook-delivery worker tick). */

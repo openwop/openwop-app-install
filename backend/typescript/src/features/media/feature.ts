@@ -10,7 +10,8 @@
  */
 
 import { registerAssetOrgResolver } from '../../host/assetAccess.js';
-import { backfillServeTokenIndexStep, orgOfServeTokenIndexed } from './mediaService.js';
+import { registerSocialImageResolver } from '../../host/socialAdapter.js';
+import { backfillServeTokenIndexStep, getAsset, orgOfServeTokenIndexed, ownerOfServeTokenIndexed } from './mediaService.js';
 import type { BackendFeature } from '../types.js';
 import { registerMediaRoutes } from './routes.js';
 import { registerImageGenRoutes } from './imageGenRoutes.js';
@@ -26,7 +27,13 @@ export const mediaFeature: BackendFeature = {
   surface: { id: 'media', build: buildMediaSurface },
   registerRoutes: (deps) => {
     // ADR 1122 P1c — the asset serve route's org floor reads the library's own token index.
-    registerAssetOrgResolver({ orgOf: orgOfServeTokenIndexed, backfillStep: (cursor) => backfillServeTokenIndexStep(cursor) });
+    // ADR 1211 D6 — `ownerOf`: the same point read, for the owner backfill's `library` source.
+    registerAssetOrgResolver({ orgOf: orgOfServeTokenIndexed, ownerOf: ownerOfServeTokenIndexed, backfillStep: (cursor) => backfillServeTokenIndexStep(cursor) });
+    // ADR 0953 P1b — a social image post reads its image from the post's own client org's library.
+    registerSocialImageResolver(async (tenantId, orgId, assetId) => {
+      const a = await getAsset(tenantId, orgId, assetId);
+      return a ? { serveToken: a.serveToken, contentType: a.contentType, sizeBytes: a.sizeBytes } : null;
+    });
     // MED2-M3 (R3) — DSAR erasure + PII declaration; registered with the routes
     // (the documents feature.ts precedent) so a tenant that used media is erasable.
     registerMediaErasure();

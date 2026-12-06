@@ -235,7 +235,7 @@ export function buildPodcastsSurface(scope: BundleScope): FeatureSurface {
       if (parts.length === 0) return { url: '' };
       const muxed = muxAudioClips(parts);
       if (!muxed) return { url: '' };
-      const stored = await storeMediaAsset(tenantId, { contentBase64: muxed.contentBase64, contentType: muxed.contentType });
+      const stored = await storeMediaAsset(tenantId, { contentBase64: muxed.contentBase64, contentType: muxed.contentType, owner: { orgId: r.episode.orgId } }); // ADR 1211 D4 — the show's org
       return { url: stored.url, mimeType: muxed.contentType };
     },
   };

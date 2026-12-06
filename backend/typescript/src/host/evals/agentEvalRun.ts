@@ -390,7 +390,7 @@ function trialGuard(runSignal: AbortSignal, spentBeforeUsd: number): TrialGuard 
       // A timer tick has no request context: it enters the worker contract (ADR 0650).
       timer = setInterval(() => runUnderWorkerContract(() => {
         void fn().then((ok) => { if (!ok && !ctl.signal.aborted) ctl.abort(new EvalStop('lease_lost')); }, () => undefined);
-      }), Math.max(1_000, Math.floor(RUN_DISPATCH_LEASE_MS / 4)));
+      }, { job: 'agent-eval-lease-renew' }), Math.max(1_000, Math.floor(RUN_DISPATCH_LEASE_MS / 4)));
       timer.unref?.();
     },
     dispose: () => { if (timer) clearInterval(timer); },

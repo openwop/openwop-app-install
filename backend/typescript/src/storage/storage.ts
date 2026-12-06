@@ -45,9 +45,13 @@ import type {
   MessagingTurnRecord,
   RelayDeviceRecord,
 } from '../messaging/types.js';
-import type { ReassignTenantResult } from './tenantMigration.js';
+import type { ReassignTenantOptions, ReassignTenantResult } from './tenantMigration.js';
 import type { IdempotentClaim } from '../host/idempotentResponse.js';
 import type { WorkspaceFileRow } from '../host/workspaceStore.js';
+import type { AnalyticsOutboxRow, AppendEventOptions, StoredAnalyticsOutboxRow, ListPendingAnalyticsOutboxOptions, AnalyticsOutboxBacklog } from './analyticsOutbox.js';
+import type { DbIsolationPosture } from './isolationPosture.js';
+import type { TableDef, TableFilter, TablePage, TableQuery, TableRecord, TableRow } from './typedTable.js';
+import type { ParentTenantTable } from './auditTenant.js';
 
 /** One row of the append-only agent-attributed-run index (RFC 0086). */
 export interface AgentRunAttributionRow {
@@ -123,6 +127,7 @@ export interface InsertRunOptions {
   admission?: { key: string; cap: number };
   idempotencyCommit?: {
     tenantId: string;
+    /** ADR 1194 I1 — the claim's `claimedAs`: the namespace the claimed row lives in. */
     endpoint: string;
     key: string;
     claimToken: string;
@@ -200,6 +205,83 @@ export interface SurfaceFamilyRowStats {
   maxTenantRows: number;
   totalRows: number;
   tenantsAtOrOver: number;
+}
+
+/** ADR 1180 P1 — one key-prefix group of `host_ext_kv`, aggregated in the database.
+ *  `registered`: the longest of the caller's collection prefixes the key starts
+ *  with. `unregistered`: a `hostext:` key no given prefix matched, grouped by its
+ *  first two segments (`hostext:<seg>:`). `other`: any other key, grouped by its
+ *  first segment (`runvars:`); a key with no colon groups under `''`. */
+export interface KvPrefixStats {
+  keyPrefix: string;
+  kind: 'registered' | 'unregistered' | 'other';
+  rows: number;
+  /** Sum of the UTF-8 byte length of the values (keys not counted). */
+  bytes: number;
+  /** The largest single value, in UTF-8 bytes. */
+  maxBytes: number;
+  /** The smallest `updated_at` in the group (ISO text, compared as text). */
+  oldestUpdatedAt: string | null;
+}
+
+export interface KvNamespaceStats {
+  groups: ReadonlyArray<KvPrefixStats>;
+  /** On-disk size of `host_ext_kv` with its indexes and TOAST
+   *  (`pg_total_relation_size`); `null` where the backend cannot say. */
+  tableBytes: number | null;
+}
+
+/** ADR 1180 P3 — a `host_ext_kv` row whose `ns` is still NULL, as the stamp
+ *  backfill reads it. `version` and `updatedAt` are what the row held when it
+ *  was read; the stamp's tenant half is applied only if both still match. */
+export interface KvUnstampedRow {
+  key: string;
+  value: string;
+  version: number;
+  updatedAt: string;
+  /** The stored `ns`: NULL for a row with no stamps; set for a row listed
+   *  because its `tenant_id` is missing (KV-3, `tenantNamespaces`). */
+  ns: string | null;
+  /** KV-NEW-1 — the value was over the caller's `maxBytes` and was NOT read
+   *  (`value` is ''): the database measured it and left it there. */
+  oversize?: boolean;
+}
+
+/** ADR 1180 P3 — one row's stamp. `ns` is derived from the KEY (registry
+ *  match), so it is valid whatever the value now holds and is filled whenever
+ *  the column is still NULL. `tenantId` is derived from the VALUE that was
+ *  read, so it is filled only while the row is unchanged since that read
+ *  (`expect`), and only into a NULL column. */
+export interface KvStamp {
+  key: string;
+  ns: string;
+  tenantId?: string;
+  expect: { version: number; updatedAt: string };
+}
+
+/**
+ * ADR 1180 P2 — the descriptive columns a `host_ext_kv` write may stamp. All
+ * optional and all host-internal. `ns` is the owning collection's name (e.g.
+ * `workflow:ownership`), stamped by the writer because it cannot be parsed back
+ * out of a key whose collection name itself contains colons. `tenantId` is
+ * stamped only by a writer that KNOWS the row's tenant (never guessed).
+ * `expiresAt` is an ISO-8601 instant; nothing reads it yet.
+ *
+ * Omitting a field leaves the stored value as it was: the expand phase never
+ * clears a stamp. Reads do not return these columns yet.
+ */
+export interface KvWriteMeta {
+  ns?: string;
+  tenantId?: string;
+  expiresAt?: string;
+}
+
+/** ADR 1180 P2 — `meta` as the `[ns, tenant_id, expires_at]` SQL parameters
+ *  both adapters bind. An absent or EMPTY string binds NULL, which the write's
+ *  COALESCE reads as "keep the stored value": an empty stamp is never written. */
+export function kvMetaParams(meta?: KvWriteMeta): [string | null, string | null, string | null] {
+  const v = (x: string | undefined): string | null => (typeof x === 'string' && x.length > 0 ? x : null);
+  return [v(meta?.ns), v(meta?.tenantId), v(meta?.expiresAt)];
 }
 
 export interface Storage {
@@ -291,6 +373,15 @@ export interface Storage {
   /** ADR 0371 — the sweeper's feed: terminal runs whose removal_at has
    *  passed, oldest deadline first, index-backed. */
   listRunsPastRemoval(now: string, limit: number): Promise<readonly RunRecord[]>;
+  /** ADR 1172 correction (grade-workflows) — of `runIds`, the ones that some
+   *  NON-TERMINAL run names as its `parent_run_id` (a replay/branch fork, or a
+   *  sub-run, that is still pending/running/waiting). A resumed replay fork
+   *  re-reads its source's events and resolved interrupts
+   *  (`executor.ts` `replaySourceRunId`, `forkReplayResolutions.ts`); if the
+   *  source is gone the fork's side effects fire for real. Retention MUST keep
+   *  every id returned here. ONE indexed query (the parent_run_id index) per
+   *  call — the sweeper calls it once per batch. Empty input ⇒ empty set. */
+  listRunIdsWithLiveDependents(runIds: readonly string[]): Promise<ReadonlySet<string>>;
   /** ADR 0371 — un-stamp a run (sweep found it non-terminal, or a pin needs
    *  the deadline gone). Explicit method: exactOptionalPropertyTypes bans an
    *  `undefined` patch field, and `null` isn't in the record shape. */
@@ -467,16 +558,84 @@ export interface Storage {
   listAnnotations(runId: string): Promise<readonly AnnotationRecord[]>;
 
   // ── events ──
-  /** Atomic append: assigns next sequence per (runId), returns sequence. */
-  appendEvent(input: Omit<EventRecord, 'sequence'>): Promise<EventRecord>;
+  /** Atomic append: assigns next sequence per (runId), returns sequence.
+   *  `opts.analytics: 'skip'` (ADR 1186 D3b) writes no analytics outbox row:
+   *  for an append that is a copy, not a new business event (the `:fork`
+   *  prefix). */
+  appendEvent(input: Omit<EventRecord, 'sequence'>, opts?: AppendEventOptions): Promise<EventRecord>;
   /**
    * Bulk append for INITIAL LOADS (the demo seed) — one round-trip instead of N.
    * Assigns the same monotonic per-(runId) `sequence` as `appendEvent` (continuing
    * from each run's current max, in array order) and preserves the per-run
    * serialization, so the result is byte-identical to N `appendEvent` calls. Use
    * for bulk-loading; the hot path stays on `appendEvent`.
+   *
+   * `opts.analytics: 'skip'` (ADR 1186 D3b, OUT-1 grade-data) writes no
+   * analytics outbox row for any event in the batch: for a load that is not a
+   * real business event (the demo seed's fabricated history).
    */
-  appendEventsBatch(inputs: readonly Omit<EventRecord, 'sequence'>[]): Promise<EventRecord[]>;
+  appendEventsBatch(inputs: readonly Omit<EventRecord, 'sequence'>[], opts?: AppendEventOptions): Promise<EventRecord[]>;
+  /**
+   * ADR 1186 (WS14 ANA-2) — write analytics events to `analytics_event_outbox`.
+   * Each row is validated (`validateAnalyticsOutboxRow`; a bad row throws and
+   * nothing in the call is written) and inserted `ON CONFLICT (dedupe_key) DO
+   * NOTHING`, all in one transaction. Returns how many rows were NEW.
+   *
+   * This is the AT-LEAST-ONCE lane for streams whose own write is a KV write
+   * (behavioral analytics, CDP collect, email engagement): no transaction spans
+   * a `kvSet` and this insert, so the caller writes its own record first and
+   * this second, and the dedupe key makes a retry safe. Run events do NOT use
+   * it: `appendEvent` / `appendEventsBatch` write their outbox rows inside the
+   * event append's own transaction when `OPENWOP_ANALYTICS_OUTBOX=on`, for the
+   * lifecycle types in `RUN_EVENT_ANALYTICS_TYPES` only.
+   *
+   * Writes regardless of the flag; callers check `analyticsOutboxEnabled()`.
+   * Subject to the pending-row cap (ADR 1186 D6): at the cap nothing is
+   * written and `inserted` is 0.
+   */
+  appendAnalyticsOutbox(rows: readonly AnalyticsOutboxRow[]): Promise<{ inserted: number }>;
+  /**
+   * ADR 1192 (ANA-3) — the exporter's read of its work queue: un-exported rows
+   * (`exported_at IS NULL`) oldest `created_at` first, at most `opts.limit`
+   * (clamped to `ANALYTICS_OUTBOX_LIMITS.maxBatch`). Read-only: it claims
+   * nothing. The exporter's cross-instance lease makes one reader the normal
+   * case, and the at-least-once contract (dedupe on read) covers the rest.
+   */
+  listPendingAnalyticsOutbox(opts: ListPendingAnalyticsOutboxOptions): Promise<StoredAnalyticsOutboxRow[]>;
+  /**
+   * ADR 1192 — stamp `exported_at` on rows the exporter has UPLOADED. Only
+   * rows still un-exported are touched; returns how many changed. Called after
+   * the upload succeeds, never before.
+   */
+  markAnalyticsOutboxExported(ids: readonly string[], exportedAt: string): Promise<{ updated: number }>;
+  /** ADR 1192 — the un-exported backlog (count and oldest) and the
+   *  dead-letter count, for Data Health. */
+  analyticsOutboxBacklog(): Promise<AnalyticsOutboxBacklog>;
+  /** ADR 1192 review L5 — is there ANY un-exported row? `SELECT 1 … LIMIT 1`
+   *  on the partial index, so the exporter's idle tick never counts the queue.
+   *  PQ-7: with `anonHeldBefore`, an `anon:` row younger than the hold does not
+   *  count (the same filter `listPendingAnalyticsOutbox` applies), so a queue
+   *  holding only held rows never loads the engine or takes the lease. */
+  hasPendingAnalyticsOutbox(opts?: { anonHeldBefore?: string }): Promise<boolean>;
+  /** ADR 1192 grade fix PQ-5 — delete every outbox row of `tenantId`,
+   *  exported or not. The analytics purge hook runs it BEFORE it deletes the
+   *  tenant's file prefix, so an exporter mid-batch finds the tenant gone at
+   *  its re-check and deletes its late file instead of stamping it. OPTIONAL. */
+  deleteAnalyticsOutboxForTenant?(tenantId: string): Promise<{ deleted: number }>;
+  /** ADR 1192 review M4 — the distinct tenants that still own at least one of
+   *  `ids` (exported or not). A tenant torn down between the exporter's read
+   *  and its stamp owns none: its late file is deleted, not stamped. */
+  analyticsOutboxTenantsPresent(ids: readonly string[]): Promise<string[]>;
+  /** ADR 1192 PQ-1 review (PR #6455) — does `tenantId` own ANY outbox row,
+   *  exported or not? The orphan-prefix sweep treats one as an anchor: a
+   *  tenant with outbox rows is live, and its files are not orphans. OPTIONAL
+   *  (absent: the sweep falls back to its other anchors). */
+  analyticsOutboxHasTenant?(tenantId: string): Promise<boolean>;
+  /**
+   * ADR 1186 D6 / ADR 1192 — delete EXPORTED rows whose `exported_at` is before
+   * `before`, at most `limit` per call. Un-exported rows are never touched.
+   */
+  pruneExportedAnalyticsOutbox(before: string, limit: number): Promise<{ deleted: number }>;
   /**
    * THE SEAT (`spec/v2/core/persistence.md` §"The seat"). The one event-list
    * method, and therefore where the era adapter sits: an era-`2` log (a run
@@ -772,10 +931,27 @@ export interface Storage {
      * duplicate the ledger exists to prevent.
      */
     leaseMs: number;
+    /**
+     * ADR 1194 I1 — the SAME `(tenantId, key)` may already live under a second
+     * namespace (the persisted `/v1` spelling, `LEGACY_LEDGER_NAMESPACE`), whose
+     * rows carry their own digest. When set, the adapter decides inside ONE
+     * transaction (Postgres: under `pg_advisory_xact_lock` on the tenant and key):
+     *
+     *   - the namespace a new row is NOT inserted under is looked up first; a row
+     *     there decides the outcome against ITS digest (replay, mismatch,
+     *     in-flight, or an expired pending row reclaimed in place);
+     *   - otherwise the claim runs as before in the insert namespace, which is
+     *     `legacy.endpoint` when `insertHere` (I1) and `endpoint` otherwise (I2).
+     *
+     * `claimedAs` on a `claimed` result names the namespace the row lives in.
+     * Pass it through `claimIdempotentLedger`; never build this by hand.
+     */
+    legacy?: { endpoint: string; requestDigest: string; insertHere: boolean };
   }): Promise<IdempotentClaim>;
   /**
    * Commit the final response for a claim this caller won. Never overwrites a
-   * row that is already `completed`.
+   * row that is already `completed`. `endpoint` is the claim's `claimedAs`
+   * (ADR 1194 I1), the namespace the row lives in.
    */
   completeIdempotentResponse(input: {
     tenantId: string;
@@ -805,6 +981,8 @@ export interface Storage {
    * A no-op when the row is already `completed`. That is what makes the
    * caller's `finally` safe without it having to reason about which errors
    * count as pre-commit: the state machine closes the window, not the handler.
+   *
+   * `endpoint` is the claim's `claimedAs` (ADR 1194 I1).
    */
   releaseIdempotentResponse(input: {
     tenantId: string;
@@ -845,7 +1023,28 @@ export interface Storage {
     resource?: string;
     outcome?: string;
     payload?: unknown;
+    /** ADR 1165 — the tenant this event belongs to. Optional: when absent the
+     *  adapter reads `payload.tenantId` (the long-standing convention); a row
+     *  with neither is a host-level event and stores NULL. */
+    tenantId?: string;
   }): Promise<void>;
+
+  // ── ADR 1165 conversions (driven by the ADR 1164 backfill runner) ──
+  /** Fill `audit_log.tenant_id` from `payload.tenantId` for one window of rows
+   *  ordered by `audit_id`. Idempotent. `cursor: null` ⇒ no rows remain. */
+  backfillAuditTenant(afterAuditId: string | null, limit: number): Promise<{ cursor: string | null; updated: number }>;
+  /** Fill `tenant_id` on events / interrupts / invocation_log / invocation_claim
+   *  from the owning run, for one window of RUNS ordered by `run_id`. Idempotent. */
+  backfillRunChildrenTenant(afterRunId: string | null, limit: number): Promise<{ cursor: string | null; updated: number }>;
+  /** ADR 1185 ISO-9 — fill `tenant_id` on one {@link ParentTenantTable} from its
+   *  parent (session, relay device, run; for `run_budget`, the autonomous bucket
+   *  key), for one window of PARENT keys ordered ascending after `afterKey`.
+   *  Idempotent: only rows whose `tenant_id` is still NULL are touched.
+   *  `cursor: null` ⇒ no parents remain for this table. */
+  backfillParentTenant(table: ParentTenantTable, afterKey: string | null, limit: number): Promise<{ cursor: string | null; updated: number }>;
+  /** Rows still missing a derivable `tenant_id`, per table (Data Health). Covers
+   *  ADR 1165's tables and the ISO-9 parent-tenant tables. */
+  countRowsMissingTenant(): Promise<Record<string, number>>;
 
   /** Read-side of the audit log (ADR 0028 — the governance audit VIEW
    *  composes over this; no second audit store exists). Newest first.
@@ -857,7 +1056,7 @@ export interface Storage {
    *  which truncates the subject's history behind unrelated rows (the
    *  twin-recall reader shipped that shape and showed "never recalled" over
    *  real recalls once 500 other rows landed). */
-  listAudit(filter?: { actionPrefix?: string; resource?: string; sinceIso?: string; beforeIso?: string; limit?: number }): Promise<
+  listAudit(filter?: { actionPrefix?: string; resource?: string; sinceIso?: string; beforeIso?: string; limit?: number; /** ADR 1165 — only this tenant's rows, filtered in SQL. */ tenantId?: string }): Promise<
     Array<{
       auditId: string;
       timestamp: string;
@@ -866,6 +1065,9 @@ export interface Storage {
       resource?: string;
       outcome?: string;
       payload?: unknown;
+      /** ADR 1165 — the row's tenant column (absent for host-level events and for
+       *  rows the `audit-tenant-column` conversion has not reached yet). */
+      tenantId?: string;
     }>
   >;
 
@@ -1024,19 +1226,36 @@ export interface Storage {
   upsertEncryptedSecret(credentialRef: string, encryptedRecordJson: string, now: string): Promise<void>;
   /** Read back the encrypted record (caller decrypts). Returns null if absent. */
   getEncryptedSecret(credentialRef: string): Promise<string | null>;
+  /**
+   * ADR 1183 — replace an encrypted record ONLY if the stored record is still
+   * byte-for-byte `expectedRecordJson`. Returns whether it swapped. The local-key
+   * re-wrap job uses it so a concurrent `setSecret` between its read and its
+   * write is never overwritten with the re-wrapped OLD value. Never inserts: a
+   * row deleted meanwhile stays deleted.
+   */
+  compareAndSwapEncryptedSecret(credentialRef: string, expectedRecordJson: string, nextRecordJson: string, now: string): Promise<boolean>;
   /** Remove a secret entirely. */
   deleteSecret(credentialRef: string): Promise<void>;
   /** List all stored credentialRefs (NEVER values). */
   listSecretRefs(): Promise<readonly string[]>;
 
   // ── Tenant-scoped BYOK secrets (KMS-encrypted, signed-in users) ──
-  /** Persist a tenant-scoped encrypted secret. Caller MUST encrypt before calling. */
-  upsertTenantSecret(tenantId: string, credentialRef: string, encryptedRecordJson: string, now: string): Promise<void>;
-  /** Read back a tenant-scoped encrypted record. Returns null if absent. */
+  /** Persist a tenant-scoped encrypted secret. Caller MUST encrypt before calling.
+   *  ADR 1202 — `expiresAt` (ISO) marks an anonymous-lane row; omitted = never
+   *  expires. An upsert always writes the column, so a rewrite without it clears
+   *  any expiry the row had. */
+  upsertTenantSecret(tenantId: string, credentialRef: string, encryptedRecordJson: string, now: string, expiresAt?: string): Promise<void>;
+  /** Read back a tenant-scoped encrypted record. Returns null if absent or
+   *  expired (ADR 1202: an expired row is unreadable before the sweep purges it). */
   getTenantSecret(tenantId: string, credentialRef: string): Promise<string | null>;
+  /** ADR 1202 — like `getTenantSecret`, with the row's expiry (null = none). */
+  getTenantSecretWithExpiry(tenantId: string, credentialRef: string): Promise<{ encryptedRecord: string; expiresAt: string | null } | null>;
+  /** ADR 1202 — delete up to `limit` tenant-secret rows whose expiry is at or
+   *  before `nowIso`. Returns the count deleted. Rows without an expiry are never touched. */
+  purgeExpiredTenantSecrets(nowIso: string, limit: number): Promise<number>;
   /** Remove a tenant-scoped secret. */
   deleteTenantSecret(tenantId: string, credentialRef: string): Promise<void>;
-  /** List a tenant's credentialRefs (NEVER values). */
+  /** List a tenant's live credentialRefs (NEVER values; expired rows excluded, ADR 1202). */
   listTenantSecretRefs(tenantId: string): Promise<readonly string[]>;
   /** Remove every secret owned by a tenant. Used for account deletion. */
   deleteAllTenantSecrets(tenantId: string): Promise<number>;
@@ -1050,8 +1269,16 @@ export interface Storage {
    * events under a kept run would be replay-dishonest. Batched by `limit` runs
    * per call so a sweep tick stays bounded; call again to continue. Operator
    * opt-in: the daemon gates on `OPENWOP_RUN_RETENTION_DAYS` (unset/0 = never).
+   *
+   * ADR 1172 correction (grade-workflows) — the prune now keeps, IN its own
+   * selection (so a kept run never starves the batch): a run whose
+   * `metadata.pinned` is true (or the string "true" — keep when unsure), a run
+   * some NON-TERMINAL run names as `parent_run_id` (a live fork's source — see
+   * `listRunIdsWithLiveDependents`), and every run of a tenant in
+   * `opts.heldTenantIds` (legal hold). The caller reads the holds
+   * (`listHeldTenantsFrom`); the pin and fork guards are unconditional.
    */
-  pruneTerminalRuns(cutoffIso: string, limit: number): Promise<{ runs: number; childRows: number }>;
+  pruneTerminalRuns(cutoffIso: string, limit: number, opts?: { heldTenantIds?: readonly string[] }): Promise<{ runs: number; childRows: number }>;
   /** Prune webhook deliveries in a TERMINAL status (`delivered`/`dead`) whose
    *  `updated_at` (epoch ms) is older than `cutoffMs`. Pending/retrying rows are
    *  never touched. Returns rows deleted. */
@@ -1059,7 +1286,7 @@ export interface Storage {
   /** Retention dry run (`OPENWOP_RETENTION_SWEEP_DRY_RUN`): how many rows the two
    *  prunes above WOULD delete at these cutoffs (terminal runs, not batched, and
    *  terminal deliveries). Read-only. */
-  countPrunableEngineRows(cutoffIso: string, cutoffMs: number): Promise<{ terminalRuns: number; webhookDeliveries: number }>;
+  countPrunableEngineRows(cutoffIso: string, cutoffMs: number, opts?: { heldTenantIds?: readonly string[] }): Promise<{ terminalRuns: number; webhookDeliveries: number }>;
 
   // ── tenant hard delete (account deletion) ──
   /**
@@ -1117,7 +1344,7 @@ export interface Storage {
    * `tenantMigration.ts`. The four named counts are retained for callers + the
    * audit log; `tables` is the full per-table breakdown, `hostExt` the KV rows.
    */
-  reassignTenant(fromTenant: string, toTenant: string): Promise<ReassignTenantResult>;
+  reassignTenant(fromTenant: string, toTenant: string, opts?: ReassignTenantOptions): Promise<ReassignTenantResult>;
 
   // ── managed-provider per-day usage ──
   /**
@@ -1190,6 +1417,14 @@ export interface Storage {
    *  DSAR done — which is the same "regression, not a partial success" the ADR
    *  refuses for the token half. NOT a normative protocol surface. */
   deleteMediaUsageForTenant(tenantId: string, alsoLike?: UsageLikeMatcher): Promise<number>;
+  /** ADR 1170 P2 — the read half of the two deletes above, for ONE bucket id (no
+   *  `alsoLike`): every managed-token and media-usage row keyed exactly by it, across
+   *  dates and providers, sorted by date. The subject-access export of a per-subject
+   *  bucket reads this; nothing else should. NOT a normative protocol surface. */
+  listUsageForBucket(bucket: string): Promise<{
+    managed: { providerId: string; dateUtc: string; inputTokens: number; outputTokens: number }[];
+    media: { dateUtc: string; ttsChars: number; sttBytes: number }[];
+  }>;
 
   // ── media-generation usage (ADR 0106 — per-org cost governance) ──
   /** Accumulate a tenant's media-generation usage for a UTC date — `ttsChars`
@@ -1359,6 +1594,11 @@ export interface Storage {
    *  to `at`, so the search index (watermarked on `messageCount:updatedAt`)
    *  re-indexes. Returns the number of messages rewritten. Idempotent. */
   redactChatMessagesByAuthor(tenantId: string, authorRefs: readonly string[], replacementAuthor: string, at: string): Promise<number>;
+  /** ADR 1170 P2 — the READ mirror of `redactChatMessagesByAuthor`: the messages
+   *  it would rewrite (a session in `tenantId`, `author_subject` in `authorRefs`,
+   *  exact match), oldest first, at most `limit` (default 10,001, one past the
+   *  export cap so the export can report truncation). Empty refs return nothing. */
+  listChatMessagesByAuthor(tenantId: string, authorRefs: readonly string[], limit?: number): Promise<readonly ChatMessageRecord[]>;
   /** The `author_subject` of a single message (for the edit-authz gate, ADR 0102
    *  Phase 2), or `undefined` if no such message exists. A present row with a null
    *  author returns `{ authorSubject: null }` (legacy/anon ⇒ owner-writable). */
@@ -1464,6 +1704,14 @@ export interface Storage {
    * rather than a silent void.
    */
   deleteNotificationsForSubject(tenantId: string, subjectKey: string): Promise<number>;
+  /**
+   * ADR 1170 P2 — the READ mirror of `deleteNotificationsForSubject`: the rows it
+   * would delete (same tenant, same three columns, exact match), newest first,
+   * archived included, at most `limit` (default 10,001, one past the export cap so
+   * the export can report truncation). Fail-closed: a falsy tenant or subject
+   * returns nothing.
+   */
+  listNotificationsForSubject(tenantId: string, subjectKey: string, limit?: number): Promise<readonly NotificationRecord[]>;
 
   // ── Web Push subscriptions (PR #174) ──
   /**
@@ -1581,8 +1829,11 @@ export interface Storage {
    *  key) and return the new count. `windowStart` (epoch ms) is stamped on
    *  insert so rolled-over windows can be pruned. Multi-instance-safe (single
    *  upsert) — concurrent callers get distinct monotonically-increasing counts,
-   *  so a ceiling compared against the returned value is enforced exactly once. */
-  consumeRunBudget(bucket: string, windowStart: number): Promise<number>;
+   *  so a ceiling compared against the returned value is enforced exactly once.
+   *  `tenantId` (ADR 1185 ISO-9) stamps the row's `tenant_id`; a row stamped
+   *  once keeps its stamp. Optional so a caller that cannot name the tenant
+   *  writes NULL, never a guess. */
+  consumeRunBudget(bucket: string, windowStart: number, tenantId?: string): Promise<number>;
   /** Delete run-budget rows for windows older than `olderThanWindowStart`
    *  (epoch ms). Best-effort housekeeping; returns the count removed. */
   pruneRunBudget(olderThanWindowStart: number): Promise<number>;
@@ -1662,12 +1913,32 @@ export interface Storage {
   // Postgres backends. Generic on purpose — a host-ext service serializes its
   // whole collection to one key, rather than the core Storage interface
   // fanning out a method per entity. NOT a normative protocol surface.
-  kvGet(key: string): Promise<string | null>;
-  kvSet(key: string, value: string): Promise<void>;
+  /**
+   * Read one row's value. ADR 1180 P5 — when `onVersion` is given and the row
+   * exists, it is called (before the promise resolves) with the row's
+   * database-bumped `version`, read by the same single-row SELECT. A row written
+   * before the column existed reports `0` until its next write.
+   * `DurableCollection` passes it so a later compare-and-swap can check the
+   * version as well as the text. A caller (or a test double) that does not call
+   * it just leaves that CAS text-only.
+   */
+  kvGet(key: string, onVersion?: (version: number) => void): Promise<string | null>;
+  /**
+   * Upsert one row. ADR 1180 P2 — the database also bumps the row's `version`
+   * column on every write (1 on insert, +1 on update) and stamps the optional
+   * `meta` columns. A write WITHOUT a given `meta` field keeps the row's stored
+   * value for it (COALESCE), so a raw caller never erases a collection's stamp.
+   */
+  kvSet(key: string, value: string, meta?: KvWriteMeta): Promise<void>;
   /** Read-through scan of every (key,value) whose key starts with `keyPrefix`.
    *  Backs the per-entity host-ext collections (one row per board/card/roster
    *  entry/...), so a list reads live rows rather than a per-instance cache. */
-  kvList(keyPrefix: string): Promise<ReadonlyArray<{ key: string; value: string }>>;
+  kvList(
+    keyPrefix: string,
+    /** ADR 1180 P5 — called once per returned row with its `version`, from the
+     *  same scan (one more column, no second query). */
+    onVersion?: (key: string, version: number) => void,
+  ): Promise<ReadonlyArray<{ key: string; value: string }>>;
   /**
    * `kvList` narrowed in the DATABASE to rows whose raw value CONTAINS `needle`
    * (a literal substring — LIKE metacharacters are escaped). A SUPERSET filter by
@@ -1675,8 +1946,35 @@ export interface Storage {
    * that needs rows whose JSON holds a given string value loses nothing, and still
    * applies its exact filter to what comes back. OPTIONAL: callers fall back to
    * `kvList` (complete, just slower) where a backend lacks it.
+   *
+   * `limit` (optional, ADR 1188 review HIGH-2): at most that many rows, the
+   * FIRST in key order (`ORDER BY k LIMIT n`). A caller that needs to know
+   * whether more matched asks for one more than it will use. Omitted: every
+   * matching row, as before.
    */
-  kvListContaining?(keyPrefix: string, needle: string): Promise<ReadonlyArray<{ key: string; value: string }>>;
+  kvListContaining?(keyPrefix: string, needle: string, limit?: number): Promise<ReadonlyArray<{ key: string; value: string }>>;
+  /**
+   * ADR 1191 review H3 — `kvListContaining` with the SCAN bounded, not only the
+   * result. `kvListContaining`'s LIMIT stops after `limit` MATCHES, so a prefix
+   * with few matches is still read whole. Here the database reads at most
+   * `scanCap` keys under `keyPrefix` (an ordered index range, first in key
+   * order), filters THOSE by `needle` (the same superset filter), and returns
+   * at most `limit` of them. `scanned` is how many keys the range held, read up
+   * to `scanCap + 1`: `scanned > scanCap` means the range was cut, so rows past
+   * it were not looked at.
+   *
+   * `timeoutMs` (optional): where the backend can, the probe runs under a
+   * statement timeout that long (Postgres `SET LOCAL statement_timeout` in a
+   * short transaction); a timeout throws. OPTIONAL method.
+   *
+   * ADR 1188/1191 grade fixes (DEL-9, TDW-5), both optional and both applied
+   * INSIDE the capped range, so neither spends the cap:
+   *  - `tenantId`: only rows whose ADR 1180 `tenant_id` stamp is that tenant OR
+   *    is NULL (an unstamped row is kept: a superset, never narrower than the
+   *    tenant's rows). The range then covers the tenant's rows, not the store's.
+   *  - `excludePrefixes`: key prefixes left out (a child namespace's range).
+   */
+  kvScanContaining?(keyPrefix: string, needle: string, opts: { limit: number; scanCap: number; timeoutMs?: number; tenantId?: string; excludePrefixes?: readonly string[] }): Promise<{ rows: ReadonlyArray<{ key: string; value: string }>; scanned: number }>;
   /**
    * ADR 0868 — one PAGE of `kvList`: at most `limit` rows under `keyPrefix`
    * whose key is strictly greater than `after`, in BYTE order of the UTF-8 key
@@ -1692,6 +1990,10 @@ export interface Storage {
   /** ADR 0868 — the number of keys under `keyPrefix`, counted in the database
    *  (no values transferred). OPTIONAL: falls back to `kvList(...).length`. */
   kvCount?(keyPrefix: string): Promise<number>;
+  /** ADR 1177 — keys under `keyPrefix` last written before `beforeIso`, counted
+   *  in the database. The retention-class report's age test. OPTIONAL: the
+   *  report says "not counted" on a backend without it. */
+  kvCountOlderThan?(keyPrefix: string, beforeIso: string): Promise<number>;
   /**
    * ADR 0871 — growth of the durable host surfaces, one row per family. Groups
    * the `hostsurf:<family>:<encoded tenant>:` keys by family and tenant in the
@@ -1701,11 +2003,96 @@ export interface Storage {
    * gauge skips a backend without it.
    */
   surfaceRowStats?(minTenantRows: number): Promise<ReadonlyArray<SurfaceFamilyRowStats>>;
+  /**
+   * ADR 1180 P1 — the shape of `host_ext_kv` per namespace: rows, value bytes,
+   * largest value and oldest write, grouped by key prefix IN THE DATABASE (one
+   * query; only the groups come back, never a value). `collectionPrefixes` are the
+   * registered `hostext:<name>:` prefixes (`registeredHostExtPrefixes()`); each
+   * key is attributed to the LONGEST one it starts with. Read-only. It reads every
+   * row, so it is an on-demand measurement, not a gauge. OPTIONAL.
+   */
+  kvNamespaceStats?(collectionPrefixes: readonly string[]): Promise<KvNamespaceStats>;
+  /**
+   * ADR 1185 ISO-12 (observe half) — the database login's isolation posture:
+   * superuser, `BYPASSRLS`, `rolinherit`, and each mapped table's owner and
+   * row-level-security flags, from the catalog. Read-only; no row is read.
+   * SQLite reports `{ backend: 'sqlite' }` (no row-level security). OPTIONAL:
+   * Data Health reports `not-applicable` for a backend without it.
+   */
+  dbIsolationPosture?(): Promise<DbIsolationPosture>;
+  /**
+   * ADR 1180 P3 — one page of rows whose `ns` is NULL, keys strictly after
+   * `after`, in byte order of the key (the `kvListPage` order), values included.
+   * Read by the stamp backfill. OPTIONAL: the backfill is not registered on a
+   * backend without it.
+   */
+  kvListUnstamped?(opts: {
+    after?: string;
+    limit: number;
+    /** KV-3 (grade-data) — ALSO list rows whose `ns` is one of these and whose
+     *  `tenant_id` is NULL: stamped with a namespace but not a tenant (a write
+     *  that passed `ns` only, or a stamp whose tenant half was refused). */
+    tenantNamespaces?: readonly string[];
+    /** With `tenantNamespaces`: list ONLY those tenant-missing rows. */
+    tenantOnly?: boolean;
+    /** KV-NEW-1 — a value over this many bytes is not returned (`oversize`,
+     *  `value` ''): inline media rows reach several MB, and a 200-row page of
+     *  them OOMed the process at the same cursor on every boot. */
+    maxBytes?: number;
+  }): Promise<ReadonlyArray<KvUnstampedRow>>;
+  /**
+   * ADR 1180 P3 — fill `ns` / `tenant_id` on existing rows WITHOUT writing the
+   * value: `v`, `updated_at` and `version` are untouched. Only NULL columns are
+   * filled (`COALESCE`), so a stamp a concurrent writer made always survives;
+   * the tenant half also requires the row to be unchanged since it was read
+   * (`expect`). Returns the number of rows the statement matched. OPTIONAL.
+   */
+  kvStampBatch?(stamps: readonly KvStamp[]): Promise<number>;
+  /** ADR 1180 P3 — rows with a NULL `ns` whose key starts with one of
+   *  `collectionPrefixes`: what the stamp backfill has left to do. OPTIONAL. */
+  kvCountUnstamped?(collectionPrefixes: readonly string[]): Promise<number>;
+  /**
+   * ADR 1180 P7 — one page of rows whose `v_json` is NULL, keys strictly after
+   * `after`, in byte order of the key (the `kvListPage` order), values
+   * included. Read by the `kv-json-copy` backfill. OPTIONAL, and Postgres only:
+   * SQLite has no `v_json` column (it reads `v` with json_extract), so the
+   * backfill is not registered there.
+   */
+  kvListWithoutJsonCopy?(opts: { after?: string; limit: number; maxBytes?: number }): Promise<ReadonlyArray<KvUnstampedRow>>;
+  /**
+   * ADR 1180 grade fix KVJ-1 — with `maxBytes`, the page above leaves out rows
+   * whose value is over the cap (`octet_length(v) > maxBytes`), so a page never
+   * carries a multi-MB value into the process. This counts those rows in the
+   * page's own key range: strictly after `after`, up to and including `upTo`
+   * (the page's last key; omitted for the final, short page, which runs to the
+   * end). OPTIONAL.
+   */
+  kvCountJsonCopyTooLarge?(opts: { after?: string; upTo?: string; maxBytes: number }): Promise<number>;
+  /**
+   * ADR 1180 P7 — set `v_json` from each row's own CURRENT `v` WITHOUT writing
+   * the row: `v`, `updated_at` and `version` are untouched (a copy is not a
+   * write, like the P3 stamp). Only a NULL `v_json` is filled. The cast reads
+   * `v` inside the same UPDATE, so the copy is of whatever the row holds when
+   * it is filled, never of the value the job read: a row rewritten since then
+   * is copied correctly or (not JSON) refused, and needs no version guard.
+   * Returns how many rows were filled. A batch Postgres refuses to cast is
+   * retried row by row, and a row it still refuses stays NULL, uncounted.
+   * OPTIONAL.
+   */
+  kvFillJsonCopyBatch?(keys: readonly string[]): Promise<number>;
+  /** ADR 1180 P7 — rows the JSONB-copy backfill has left to do: `v_json` NULL
+   *  and `v` starting with `{` or `[` (every `DurableCollection` value). A
+   *  scalar JSON value is filled by a batch but not counted here, and a value
+   *  that starts like JSON but is refused stays counted (one re-check pass and
+   *  a `backfill_done_with_remainder` warning, never a stuck job). OPTIONAL. */
+  kvCountWithoutJsonCopy?(): Promise<number>;
   /** Delete one key. Returns true if a row existed. */
   kvDelete(key: string): Promise<boolean>;
   /** Atomically delete only if the stored bytes still equal `expected`.
-   *  A concurrent replacement survives. True only for an actual deletion. */
-  kvCompareAndDelete(key: string, expected: string): Promise<boolean>;
+   *  A concurrent replacement survives. True only for an actual deletion.
+   *  ADR 1180 P5 — with `expectedVersion`, the row's `version` must ALSO equal
+   *  it (text AND version); omitted, the compare is text only, as before. */
+  kvCompareAndDelete(key: string, expected: string, expectedVersion?: number): Promise<boolean>;
   /** Atomically set `key` to `next` iff its current stored value equals
    *  `expected` (`expected: null` ⇒ swap only if the key is absent). Returns
    *  whether the swap occurred and the value observed at the call. This is the
@@ -1717,7 +2104,45 @@ export interface Storage {
     key: string,
     expected: string | null,
     next: string,
+    /** ADR 1180 P2 — stamped on a successful swap, same COALESCE rule as
+     *  `kvSet`. */
+    meta?: KvWriteMeta,
+    /** ADR 1180 P5 (D4 step 2) — when given and `expected` is not null, the
+     *  swap also requires the row's `version` to equal it: `v = expected AND
+     *  version = expectedVersion`. Both must match, so passing it can only
+     *  refuse a swap the text alone would have allowed (a text ABA), never
+     *  allow one it would have refused. Omitted, the compare is text only, as
+     *  before. Ignored for `expected: null` (insert-if-absent has no row). On a
+     *  version-guarded success the row's version is `expectedVersion + 1`. */
+    expectedVersion?: number,
   ): Promise<{ swapped: boolean; actual: string | null }>;
+
+  // ── ADR 1203 — typed tables (the `tables` port) ──
+  // Generic over the frozen declaration `defineTable` returns
+  // (`host/typedTables.ts`); its handle is the only caller outside the adapters
+  // and tests (the D1 ratchet in `adr1203-typed-table-ratchets.test.ts`). SQL is built
+  // only from `def` by the shared planner (`storage/typedTable.ts`); every
+  // method is scoped by `tenant_id` and refuses an empty or non-keyable tenant.
+  // `version` is issued by the database and is monotonic per table (D6), so a
+  // compare-and-swap compares the version only. NOT a normative protocol surface.
+  /** One row, or null. */
+  tableGet(def: TableDef, tenantId: string, id: string): Promise<TableRecord | null>;
+  /** Insert-if-absent. The written row, or null when the id already exists (a
+   *  lost insert writes nothing and issues no row version). */
+  tableInsert(def: TableDef, row: TableRow): Promise<TableRecord | null>;
+  /** Upsert (no `expectedVersion`; `createdAt` survives an update), or a
+   *  version compare-and-swap of an existing row. The written row, or null when
+   *  the swap lost (nothing written). */
+  tablePut(def: TableDef, row: TableRow, opts?: { expectedVersion?: number }): Promise<TableRecord | null>;
+  /** Delete, or a versioned delete. True only when a row was deleted. */
+  tableDelete(def: TableDef, tenantId: string, id: string, opts?: { expectedVersion?: number }): Promise<boolean>;
+  /** The closed-world, index-shaped, keyset-paged query (ADR 1203 D4). */
+  tableQuery(def: TableDef, tenantId: string, query: TableQuery): Promise<TablePage>;
+  /** A count under the same filter and index rule as a query. */
+  tableCount(def: TableDef, tenantId: string, filter?: TableFilter): Promise<number>;
+  /** Delete at most `limit` of the tenant's rows whose `timeColumn` is
+   *  strictly before `cutoff`, oldest first. Returns how many were deleted. */
+  tablePurgeBefore(def: TableDef, tenantId: string, cutoff: string, opts: { limit: number }): Promise<number>;
 
   // ── cross-instance pub/sub (host-ext live fan-out) ──
   // Publishes a small payload to a logical channel and delivers it to every
@@ -1738,6 +2163,19 @@ export interface Storage {
   getAppMeta(key: string): Promise<string | null>;
   /** Upsert an `__app_meta` value (stamps `updated_at`). */
   setAppMeta(key: string, value: string): Promise<void>;
+  /**
+   * Run `fn` while holding the cross-instance APP-MIGRATION lock (ADR 1163).
+   *
+   * Postgres: a session advisory lock on a dedicated connection, so a second
+   * instance booting at the same time waits here instead of running the same
+   * pending app migrations. SQLite: an in-process mutex (one process owns the
+   * file). Optional so a hand-written test double need not implement it; the
+   * runner falls back to the unlocked, idempotency-only path when it is absent.
+   *
+   * Throws `MigrationLockTimeoutError` when the lock is not acquired within
+   * `timeoutMs`. `fn` has NOT run in that case.
+   */
+  withMigrationLock?<T>(fn: () => Promise<T>, opts?: { timeoutMs?: number }): Promise<T>;
 
   // ── lifecycle ──
   close(): Promise<void>;
@@ -1754,4 +2192,18 @@ export interface RunSummaryRow {
   completedAt?: string;
   tenantId: string;
   metadata: Record<string, unknown>;
+}
+
+/** ADR 1163 — the migration lock was not acquired in time. Neutral home (not
+ *  the Postgres adapter) so `host/appMigrations.ts` can catch it without
+ *  importing an adapter. */
+export class MigrationLockTimeoutError extends Error {
+  constructor(public readonly waitedMs: number) {
+    super(
+      `Timed out after ${Math.round(waitedMs / 1000)}s waiting for another instance to finish schema migrations. ` +
+        `Refusing to boot against a schema that may be mid-migration. If no other instance is running, a ` +
+        `crashed session may still hold the lock: it is released when that connection closes.`,
+    );
+    this.name = 'MigrationLockTimeoutError';
+  }
 }

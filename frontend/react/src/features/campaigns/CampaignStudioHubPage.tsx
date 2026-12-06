@@ -28,6 +28,7 @@ import { StateCard } from '../../ui/StateCard.js';
 import { Tabs, TabPanel, useUrlTab, type TabItem } from '../../ui/Tabs.js';
 import { tabIdOf, visibleHubRoutes } from '../../chrome/hubProjection.js';
 import { navLabel } from '../../chrome/navText.js';
+import { CampaignStudioHome, type HomeLibraryLink } from './CampaignStudioHome.js';
 
 export function CampaignStudioHubPage(): JSX.Element {
   const { t } = useTranslation('campaigns');
@@ -38,11 +39,38 @@ export function CampaignStudioHubPage(): JSX.Element {
   const ids = routes.map(tabIdOf);
   const [active, setActive] = useUrlTab('tab', ids, ids[0] ?? '');
 
-  const items: TabItem[] = routes.map((r) => {
+  const labels: string[] = routes.map((r) => {
     const id = tabIdOf(r);
-    return { id, label: t(`tab_${id}`, { defaultValue: (r.nav ? navLabel(r.nav) : '') || id }) };
+    return t(`tab_${id}`, { defaultValue: (r.nav ? navLabel(r.nav) : '') || id });
   });
+  const items: TabItem[] = routes.map((r, i) => ({ id: tabIdOf(r), label: labels[i] ?? tabIdOf(r) }));
   const activeRoute = routes.find((r) => tabIdOf(r) === active);
+
+  // ADR 1154 D9 — with the guided flow on, this page is the home, not six tabs.
+  // The home is one read under the campaign-orchestration toggle, so it needs
+  // that feature too. The Library is projected from the SAME hub routes the
+  // tabs are (no second registry); each stays reachable at its own path.
+  const guided = isVisible('campaigns.guided') && isVisible('campaign-orchestration');
+  const library: HomeLibraryLink[] = [
+    ...routes.map((r, i) => ({ to: r.path, label: labels[i] ?? tabIdOf(r) })),
+    // Personas are a tab of the brief page, so they get their own Library link
+    // whenever that page is one of the hub's routes.
+    ...(routes.some((r) => r.path === '/campaign-brief') ? [{ to: '/campaign-brief?tab=personas', label: t('libraryPersonas') }] : []),
+    { to: '/brand', label: t('libraryBrand') },
+    { to: '/team', label: t('libraryTeam') },
+    { to: '/connections', label: t('libraryConnections') },
+  ];
+  if (guided) {
+    return (
+      <section className="u-grid u-gap-4" data-walkthrough="campaign-studio.page">
+        <PageHeader eyebrow={t('eyebrow')} title={t('title')} lede={t('homeLede')} />
+        {/* No panel boundary here: the home has no tabs and is not lazy, so a render
+            throw reaches the page boundary, which keys on the pathname. Every link
+            on the home changes the pathname, so that boundary recovers (ADR 0715). */}
+        <CampaignStudioHome library={library} />
+      </section>
+    );
+  }
 
   return (
     <section className="campaign-studio-hub u-grid u-gap-4" data-walkthrough="campaign-studio.page">

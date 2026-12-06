@@ -20,9 +20,12 @@ import { getBrief, validateBrief } from '../campaign-brief/briefService.js';
 import { setupOf } from './agentTools.js';
 import type { MarketingCampaign } from './types.js';
 import { adAccountsForOrg } from '../../host/adsAdapter.js';
+import { NODE_FEATURE_REQUIREMENTS } from '../../host/nodeFeatureRequirements.js';
+import { getToggleDefault } from '../../host/featureToggles/registry.js';
+import type { CampaignChannel } from '../campaign-brief/types.js';
 
 /** The closed set of checklist item ids (P0; `ad-account` P1). */
-export const PREFLIGHT_ITEM_IDS = ['brief', 'brief-complete', 'brief-setup', 'ad-account', 'goal'] as const;
+export const PREFLIGHT_ITEM_IDS = ['brief', 'brief-complete', 'brief-setup', 'ad-account', 'channel-features', 'goal'] as const;
 export type PreflightItemId = (typeof PREFLIGHT_ITEM_IDS)[number];
 
 export interface PreflightItem {
@@ -41,8 +44,52 @@ export interface PreflightResult {
   items: PreflightItem[];
 }
 
-/** Run the checklist for one campaign. Pure read. */
-export async function runPreflight(tenantId: string, campaign: MarketingCampaign): Promise<PreflightResult> {
+/**
+ * ISS-060 (setup leg) — the node each channel chain runs AFTER its approval gate
+ * (`examples/workflow-chain-packs/campaign-channels`, `approve → <node>`; pinned
+ * by `test/preflight-channel-features.test.ts`). The features that node reads
+ * come from the one per-node table, `NODE_FEATURE_REQUIREMENTS`, never a copy.
+ */
+export const CHANNEL_POST_APPROVAL_NODE: Readonly<Record<CampaignChannel, string>> = {
+  landing_page: 'feature.campaign-channels.nodes.publish-landing-page',
+  ad_variants: 'feature.campaign-channels.nodes.publish-ad-variants',
+  email_sequence: 'feature.campaign-channels.nodes.publish-email-sequence',
+  creative_briefs: 'feature.campaign-channels.nodes.create-creative-briefs',
+  social_posts: 'feature.campaign-channels.nodes.publish-social-posts',
+};
+
+/**
+ * Optional reads the checklist does not ask about: `campaign-brief` (every
+ * channel already has its brief, the `brief` item), and ad variants' Documents,
+ * which is only the fallback when there is no ad account (the `ad-account` item
+ * already blocks that case).
+ */
+const NOT_ASKED: Readonly<Record<string, readonly string[]>> = {
+  '*': ['campaign-brief'],
+  'feature.campaign-channels.nodes.publish-ad-variants': ['documents'],
+};
+
+/** What one enabled channel needs after approval: `required` reads fail the
+ *  step when off; `optional` ones make it skip (no output for the spend). */
+export function channelFeatureNeeds(channel: CampaignChannel): { required: string[]; optional: string[] } {
+  const node = CHANNEL_POST_APPROVAL_NODE[channel];
+  const entry = node ? NODE_FEATURE_REQUIREMENTS[node] : undefined;
+  const skip = new Set([...(NOT_ASKED['*'] ?? []), ...(NOT_ASKED[node] ?? [])]);
+  return {
+    required: (entry?.required ?? []).filter((f) => !skip.has(f)),
+    optional: (entry?.optional ?? []).filter((f) => !skip.has(f)),
+  };
+}
+
+/** Whether a feature is on for the person asking (the route's or the run's subject). */
+export type FeatureEnabled = (featureId: string) => Promise<boolean>;
+
+/**
+ * Run the checklist for one campaign. Pure read. `isEnabled` answers for the
+ * caller's own subject, so the checklist names a channel whose feature is off
+ * for THIS person before any run spends on it.
+ */
+export async function runPreflight(tenantId: string, campaign: MarketingCampaign, isEnabled: FeatureEnabled): Promise<PreflightResult> {
   const items: PreflightItem[] = [];
   const brief = campaign.briefId ? await getBrief(tenantId, campaign.briefId) : null;
   // A brief of another client is no brief for this campaign.
@@ -65,6 +112,36 @@ export async function runPreflight(tenantId: string, campaign: MarketingCampaign
       items.push(ads.active.length > 0
         ? { id: 'ad-account', status: 'ok', blocking: true }
         : { id: 'ad-account', status: 'missing', blocking: true, ...(ads.inactive.length ? { missing: ads.inactive.map((p) => `reconnect:${p}`) } : {}) });
+    }
+    // ISS-060 — each enabled channel's post-approval feature. Without this, a
+    // channel whose feature is off drafts (at the person's AI spend), raises an
+    // approval card, and is skipped or refused only after the approval. A
+    // required feature blocks the launch; an optional one (the channel would
+    // skip) is a warning. Codes are `<channel>:<featureId>`.
+    const required: string[] = [];
+    const optional: string[] = [];
+    const asked = new Map<string, Promise<boolean>>();
+    const on = (f: string): Promise<boolean> => {
+      let p = asked.get(f);
+      // A feature with no toggle is always on (CMS, ADR 0027): the run
+      // admission preflight drops it the same way (runInsert.ts).
+      if (!p) { p = getToggleDefault(f) ? isEnabled(f).catch(() => false) : Promise.resolve(true); asked.set(f, p); }
+      return p;
+    };
+    let any = false;
+    for (const ch of own.channels) {
+      if (!ch.enabled) continue;
+      const needs = channelFeatureNeeds(ch.type);
+      if (needs.required.length + needs.optional.length > 0) any = true;
+      for (const f of needs.required) if (!(await on(f))) required.push(`${ch.type}:${f}`);
+      for (const f of needs.optional) if (!(await on(f))) optional.push(`${ch.type}:${f}`);
+    }
+    if (any) {
+      items.push(required.length > 0
+        ? { id: 'channel-features', status: 'missing', blocking: true, missing: [...required, ...optional] }
+        : optional.length > 0
+          ? { id: 'channel-features', status: 'warn', blocking: false, missing: optional }
+          : { id: 'channel-features', status: 'ok', blocking: true });
     }
   }
   items.push(campaign.goal ? { id: 'goal', status: 'ok', blocking: false } : { id: 'goal', status: 'warn', blocking: false });

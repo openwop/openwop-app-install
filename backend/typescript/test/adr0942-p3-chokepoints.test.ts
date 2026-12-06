@@ -35,6 +35,8 @@ import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { createMember, createOrg } from '../src/host/accessControlService.js';
 import { __putDispatchRecordForTests, makeAdsAdapter } from '../src/host/adsAdapter.js';
 import { makeSmsAdapter } from '../src/host/smsAdapter.js';
+import { makeSocialAdapter } from '../src/host/socialAdapter.js';
+import { createAsset } from '../src/features/media/mediaService.js';
 import { pushCatalogItems } from '../src/host/catalogPushAdapter.js';
 import { getChain, expandChain } from '../src/host/workflowChainPackLoader.js';
 import { createProduct } from '../src/features/commerce/commerceService.js';
@@ -511,5 +513,66 @@ describe('ADR 0942 × ADR 0952 P7 — a catalog push is ads.publish, on the Pend
     const again = await pushCatalog(adapterDeps(run.runId), T, orgId, 'meta', 'https://shop.example');
     expect(again).toMatchObject({ outcome: 'pushed', sent: 0, removed: 0 });
     expect(hits).toBe(before + 1);
+  });
+});
+
+describe('ADR 0953 P1a — social.post (interrupt lane): the policy decides a campaign run\'s Page post', () => {
+  let metaConn: string;
+  let imageId: string;
+  const post = (runId: string, text = 'Spring is here.', media?: Array<{ mediaAssetId: string; kind: 'image' }>) => makeSocialAdapter({ storage, tenantId: T, runId, actingUserId: 'u1', orgId }).publishPost({
+    platform: 'facebook-page', accountRef: '1234567890', connectionId: metaConn, text, aiDisclosure: { aiGenerated: false }, idempotencyKey: `social-${n++}:h`, ...(media ? { media } : {}),
+  });
+  beforeAll(async () => {
+    process.env.OPENWOP_SOCIAL_VERIFIED_PLATFORMS = 'facebook-page';
+    process.env.OPENWOP_META_API_BASE = `http://127.0.0.1:${(srv.address() as AddressInfo).port}/meta`;
+    registerProvider({ id: 'meta-ads', label: 'meta-ads', kind: 'oauth2', authFlow: 'manual', reach: 'openapi', scopes: { read: [] }, refreshable: true, defaultScopes: [], consumerNodes: [], apiHosts: ['127.0.0.1'] });
+    metaConn = (await createSecretConnection({ tenantId: T, provider: 'meta-ads', kind: 'bearer', secret: 'META-TOK', scope: 'org', orgId })).connectionId;
+    process.env.OPENWOP_PUBLIC_BASE_URL = 'https://app.example.test';
+    imageId = (await createAsset({ tenantId: T, orgId, name: 'spring.png', contentType: 'image/png', sizeBytes: 2048, storageRef: 'mem://spring', serveToken: 'tok-spring', uploadedBy: 'u1', bytes: Buffer.alloc(8) })).assetId;
+  });
+  afterAll(() => { delete process.env.OPENWOP_SOCIAL_VERIFIED_PLATFORMS; delete process.env.OPENWOP_META_API_BASE; delete process.env.OPENWOP_PUBLIC_BASE_URL; });
+
+  it('a blocked class fails typed before any request, and the decision is audited', async () => {
+    await setCampaignPolicy(presetRules('guarded@1').map((x) => (x.actionClass === 'social.post' ? { actionClass: 'social.post', default: { outcome: 'blocked', reason: 'No posts this week' } } : x)));
+    const run = await campaignRun();
+    const before = hits;
+    expect(await post(run.runId)).toEqual({ outcome: 'failed', error: 'autonomy_blocked' });
+    expect(hits).toBe(before);
+    expect((await autonomyAudits()).at(-1)).toMatchObject({ actionClass: 'social.post', outcome: 'blocked', runId: run.runId });
+  });
+
+  it('the guarded default needs a covering grant; without one nothing is sent', async () => {
+    await setCampaignPolicy('guarded@1');
+    const run = await campaignRun();
+    const before = hits;
+    expect(await post(run.runId)).toEqual({ outcome: 'failed', error: 'autonomy_approval_required' });
+    expect(hits).toBe(before);
+  });
+
+  it('positive control: auto reaches the Graph API and is audited', async () => {
+    await setCampaignPolicy(presetRules('guarded@1').map((x) => (x.actionClass === 'social.post' ? { actionClass: 'social.post', default: { outcome: 'auto' } } : x)));
+    const run = await campaignRun();
+    const before = hits;
+    await post(run.runId);
+    expect(hits).toBeGreaterThan(before); // the shared fake returns no Page token, so only the exchange leg runs
+    expect((await autonomyAudits()).at(-1)).toMatchObject({ actionClass: 'social.post', outcome: 'auto', runId: run.runId });
+  });
+
+  it('P1b: a grant for the text alone does not cover the same text with an image', async () => {
+    await setCampaignPolicy('guarded@1');
+    const run = await campaignRun();
+    const interruptId = `int-social-${n++}`;
+    const now = new Date().toISOString();
+    await storage.insertInterrupt({
+      interruptId, runId: run.runId, nodeId: 'social-gate', kind: 'approval', token: `tok-${interruptId}`, createdAt: now,
+      data: { autonomy: { actionClass: 'social.post', facts: {}, contentHash: contentHashOf(JSON.stringify({ accountRef: '1234567890', message: 'Spring is here.', link: null })) } },
+    });
+    await storage.resolveInterrupt(interruptId, { action: 'approve' }, now);
+    await getEventLog().append({ runId: run.runId, type: 'interrupt.resolved', payload: { interruptId, kind: 'approval', decision: 'accepted', action: 'accept' } });
+    const before = hits;
+    expect(await post(run.runId, 'Spring is here.', [{ mediaAssetId: imageId, kind: 'image' }])).toEqual({ outcome: 'failed', error: 'autonomy_approval_required' });
+    expect(hits).toBe(before);
+    await post(run.runId); // positive control: the same grant covers the text post it was given for
+    expect(hits).toBeGreaterThan(before);
   });
 });

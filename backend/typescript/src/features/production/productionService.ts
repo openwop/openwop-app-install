@@ -26,8 +26,13 @@ import { randomUUID } from 'node:crypto';
 import { createLogger } from '../../observability/logger.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { cleanString, optionalCleanString, cleanTagList } from '../../host/boundedStrings.js';
+import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
+import { subjectKeyForms, ERASED, mentionsSubject } from '../../host/subjectErasureRedaction.js';
+import { reattributeSubjectActors, exportRowsNamingSubject } from '../../host/subjectActorReattribution.js';
 
 const log = createLogger('production');
 
@@ -121,13 +126,18 @@ export interface Vendor {
 
 // PROD2-M6 (R3) — `contactEmail` is an EXTERNAL person's address; `contact_email`
 // matches neither PII_EXACT nor PII_COMPOUND, so without this declaration it was
-// structurally invisible to the classification tooling. (Excluding vendors from
-// ERASURE stays deliberate — the CRM third-party-record precedent — but an
-// undeclared PII field is not a posture, it's a blind spot.)
+// structurally invisible to the classification tooling. (CAT-11: erasure now
+// ANONYMIZES a matching address and the creator, never the vendor — the CRM
+// third-party-record precedent; see `eraseProductionSubject`.)
 declarePiiFields('production.vendor', ['contactEmail']);
 
 
 const vendors = new DurableCollection<Vendor>('production:vendor', (v) => v.vendorId, undefined, (v) => v.tenantId);
+declareCollection('production:vendor', { // ADR 1169 P2
+  owner: 'production', description: 'A production vendor of an org: type, name, CRM company, contact email, website, region, capabilities, prices, past projects, portfolio assets, contract status, notes and the creating user', tenantKey: 'indexed', pii: ['contactEmail', 'notes', 'createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the vendor; subject erasure anonymizes the creator and a matching contact email, never the vendor' }, references: [{ field: 'companyId', target: 'crm:company', onDelete: 'keep' }, { field: 'portfolioAssetTokens', target: 'media:asset', onDelete: 'keep' }],
+});
+// Census wave G — a vendor's contact person; eraseProductionSubject removes a matching contact email and keeps the vendor.
+declarePiiFields('production:vendor', ['contactEmail'], { maskGloballyByFieldName: false });
 
 function cleanCapabilities(raw: unknown): VendorCapability[] {
   if (!Array.isArray(raw)) return [];
@@ -358,6 +368,11 @@ export interface ProductionPlan {
 }
 
 const plans = new DurableCollection<ProductionPlan>('production:plan', (p) => p.planId, undefined, (p) => p.tenantId);
+declareCollection('production:plan', { // ADR 1169 P2
+  owner: 'production', description: 'A production plan of an org: brief and run provenance, strategy summary, per asset recommendations with suggested team members and vendors, budget, timeline, capability assessment, status and the last editor', tenantKey: 'indexed', pii: ['updatedBy', 'recommendations'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'never deleted outside tenant teardown' }, references: [{ field: 'briefId', target: 'campaign-brief:brief', onDelete: 'keep' }, { field: 'recommendations.matchingVendors.vendorId', target: 'production:vendor', onDelete: 'keep' }],
+});
+// Census wave G — `updatedBy` is the member who last moved the plan's status; eraseProductionSubject re-attributes it.
+declarePiiFields('production:plan', ['updatedBy'], { maskGloballyByFieldName: false });
 
 export async function listPlans(tenantId: string, orgId: string): Promise<ProductionPlan[]> {
   return (await plans.listForTenantIndexed(tenantId))
@@ -678,3 +693,76 @@ export async function __resetProduction(): Promise<void> {
   await vendors.__clear();
   await plans.__clear();
 }
+
+// ── CAT-11 (ADR 1169/1170) — subject erasure and access export ──────────────
+// Vendors and plans are org business records (the CRM third-party-record
+// precedent), so erasure ANONYMIZES and never deletes:
+//  - `createdBy` (vendor) and `updatedBy` (plan) that hold a spelling of the
+//    subject's key become `ERASED_USER_REF`;
+//  - a vendor whose `contactEmail` IS the subject's email (an email-shaped key,
+//    compared case-folded) loses the address, and its free-text `notes` become
+//    `[erased]` when they mention that address: the vendor stays, the person
+//    does not.
+// RESIDUAL: a plan's AI-written recommendations name suggested team members by
+// display name only, which no subject key matches; they are not reached.
+const VENDOR_ACTOR_FIELDS = ['createdBy'] as const;
+const PLAN_ACTOR_FIELDS = ['updatedBy'] as const;
+const VENDOR_CAS_ATTEMPTS = 5;
+const emailFormsOf = (forms: ReadonlySet<string>): Set<string> => new Set([...forms].filter((f) => f.includes('@')).map((f) => f.trim().toLowerCase()));
+const vendorNamesEmail = (v: Vendor, emails: ReadonlySet<string>): boolean => !!v.contactEmail && emails.has(v.contactEmail.trim().toLowerCase());
+
+export async function eraseProductionSubject(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
+  if (!tenantId || !subjectKey) return { rowsTouched: 0 };
+  const { forms } = subjectKeyForms(subjectKey);
+  const vendorRows = (await vendors.listForTenantIndexed(tenantId)).filter((v) => v.tenantId === tenantId);
+  let touched = await reattributeSubjectActors(vendors, (v) => v.vendorId, vendorRows, VENDOR_ACTOR_FIELDS, forms, 'production:vendor');
+  const emails = emailFormsOf(forms);
+  if (emails.size > 0) {
+    for (const listed of vendorRows.filter((v) => vendorNamesEmail(v, emails))) {
+      let cur: Vendor | null = listed;
+      let done = false;
+      for (let attempt = 0; attempt < VENDOR_CAS_ATTEMPTS && cur; attempt += 1) {
+        if (!vendorNamesEmail(cur, emails)) { done = true; break; }
+        const next: Vendor = { ...cur };
+        delete next.contactEmail;
+        const notes = next.notes;
+        // Token-boundary match (the shared free-text rule): erasing bob@x.com never
+        // blanks notes about jimbob@x.com.
+        if (notes && mentionsSubject(notes, [...emails])) next.notes = ERASED;
+        if (await vendors.compareAndSwap(cur, next)) { touched += 1; done = true; break; }
+        cur = await vendors.get(listed.vendorId);
+      }
+      if (!cur) done = true;
+      if (!done) throw new Error(`production:vendor: vendor ${listed.vendorId} still holds the subject's email after ${VENDOR_CAS_ATTEMPTS} attempts`);
+    }
+  }
+  const planRows = (await plans.listForTenantIndexed(tenantId)).filter((p) => p.tenantId === tenantId);
+  touched += await reattributeSubjectActors(plans, (p) => p.planId, planRows, PLAN_ACTOR_FIELDS, forms, 'production:plan');
+  return { rowsTouched: touched };
+}
+registerSubjectEraser(eraseProductionSubject);
+
+/** ADR 1170 — the mirror of `eraseProductionSubject`: vendors the person
+ *  created or whose contact address is theirs (id, org, name, type, contact
+ *  email, when) and plans they last edited (id, org, status, when). Read only. */
+export async function exportProductionSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const emails = emailFormsOf(forms);
+  const vendorRows = (await vendors.listForTenantIndexed(tenantId)).filter((v) => v.tenantId === tenantId);
+  const project = (v: Vendor): Record<string, unknown> => ({ vendorId: v.vendorId, orgId: v.orgId, name: v.name, type: v.type, createdBy: v.createdBy, createdAt: v.createdAt, updatedAt: v.updatedAt });
+  const byActor = exportRowsNamingSubject(vendorRows, VENDOR_ACTOR_FIELDS, forms, project);
+  const actorIds = new Set(rowsIds(byActor));
+  const byEmail = vendorRows.filter((v) => !actorIds.has(v.vendorId) && vendorNamesEmail(v, emails))
+    .map((v) => ({ ...project(v), createdBy: 'other-participant', contactEmail: v.contactEmail }));
+  const withEmail = byActor.map((r) => {
+    const v = vendorRows.find((x) => x.vendorId === r.vendorId);
+    return v && vendorNamesEmail(v, emails) ? { ...r, contactEmail: v.contactEmail } : r;
+  });
+  const vendorOut = [...withEmail, ...byEmail];
+  const planOut = exportRowsNamingSubject((await plans.listForTenantIndexed(tenantId)).filter((p) => p.tenantId === tenantId), PLAN_ACTOR_FIELDS, forms,
+    (p) => ({ planId: p.planId, orgId: p.orgId, status: p.status, updatedBy: p.updatedBy, updatedAt: p.updatedAt }));
+  return { ...(vendorOut.length ? { productionVendors: vendorOut } : {}), ...(planOut.length ? { productionPlans: planOut } : {}) };
+}
+const rowsIds = (rows: readonly Record<string, unknown>[]): string[] => rows.map((r) => String(r.vendorId));
+registerSubjectExporter(exportProductionSubject, { mirrors: ['eraseProductionSubject'] });

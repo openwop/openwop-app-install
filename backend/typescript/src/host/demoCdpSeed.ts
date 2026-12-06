@@ -48,7 +48,8 @@ const sess = (n: number): string => `demo-cdp-sess-${n}`;
 // the no-delete / no-createdBy stores.
 const collectedStore = new DurableCollection<{ eventId: string; tenantId: string; eventType: string; payload: Record<string, unknown>; piiFields: string[]; schemaVersion?: number; at: string }>('cdp:collected-event', (e) => e.eventId, undefined, (e) => e.tenantId);
 const analyticsStore = new DurableCollection<{ eventId: string; tenantId: string; orgId: string; type: string; ts: string; sessionKey?: string; path?: string; name?: string; utm?: Record<string, string>; clickIds?: Record<string, string>; props?: Record<string, unknown> }>('analytics:event', (e) => e.eventId, undefined, (e) => e.tenantId);
-const identityStore = new DurableCollection<{ key: string; tenantId: string; sessionKey: string; contactId: string; source: string; at: string }>('analytics:identity-link', (l) => l.key, undefined, (l) => l.tenantId);
+// ADR 1179 — no tenantOf: the owning feature's handle builds no index, and two handles that disagree make teardown depend on import order.
+const identityStore = new DurableCollection<{ key: string; tenantId: string; sessionKey: string; contactId: string; source: string; at: string }>('analytics:identity-link', (l) => l.key);
 const eventSchemaStore = new DurableCollection<{ key: string; tenantId: string; eventType: string }>('cdp:event-schema', (s) => s.key, undefined, (s) => s.tenantId);
 const devkeyStore = new DurableCollection<{ keyId: string; tenantId: string; createdBy?: string; tokenHash?: string }>('devkey:record', (k) => k.keyId, undefined, (k) => k.tenantId);
 const devkeyHashStore = new DurableCollection<{ tokenHash: string; keyId?: string; tenantId?: string }>('devkey:hashidx', (h) => h.tokenHash, undefined, (h) => h.tenantId ?? '');
@@ -128,7 +129,7 @@ export async function seedDemoCdp(tenantId: string): Promise<{ created: number; 
       }
     }
     // Identity links: stitch the first LINK_COUNT sessions to real contacts.
-    if (demoContacts.length && !(await identityStore.listForTenantIndexed(tenantId)).some((l) => l.sessionKey.startsWith('demo-cdp-sess-'))) {
+    if (demoContacts.length && !(await identityStore.listByPrefix(`${tenantId}::`)).some((l) => l.sessionKey.startsWith('demo-cdp-sess-'))) {
       for (let i = 0; i < LINK_COUNT; i += 1) {
         const sessionKey = sess(i);
         await identityStore.put({ key: `${tenantId}::${sessionKey}`, tenantId, sessionKey, contactId: demoContacts[i % demoContacts.length]!, source: i % 2 ? 'email-click' : 'form-submit', at: ago(nowMs, i % 30) });
@@ -206,7 +207,7 @@ export async function clearDemoCdp(tenantId: string): Promise<{ cleared: number;
   let cleared = 0;
   for (const e of (await collectedStore.listForTenantIndexed(tenantId)).filter((x) => isLiveCollectedEvent(x) && x.eventId.startsWith('evt:demo-cdp-c-'))) { if (await deleteCollectedEvent(tenantId, e.eventId)) cleared += 1; }
   for (const e of (await analyticsStore.listForTenantIndexed(tenantId)).filter((x) => x.eventId.startsWith('evt:demo-cdp-a-'))) { await analyticsStore.delete(e.eventId); cleared += 1; }
-  for (const l of (await identityStore.listForTenantIndexed(tenantId)).filter((x) => x.sessionKey.startsWith('demo-cdp-sess-'))) { await identityStore.delete(l.key); cleared += 1; }
+  for (const l of (await identityStore.listByPrefix(`${tenantId}::`)).filter((x) => x.sessionKey.startsWith('demo-cdp-sess-'))) { await identityStore.delete(l.key); cleared += 1; }
   for (const s of (await eventSchemaStore.listForTenantIndexed(tenantId)).filter((x) => DEMO_EVENT_TYPES.includes(x.eventType))) { await eventSchemaStore.delete(s.key); cleared += 1; }
   // Consent records (deleteSubject fans to erasers); policy has no delete API — left.
   // ADR 0657 D10 — a DSAR leaves a tombstone that is a WRITE BARRIER, so a re-seed would be

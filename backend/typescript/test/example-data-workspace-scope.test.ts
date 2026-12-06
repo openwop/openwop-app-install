@@ -283,6 +283,53 @@ describe('ADR 1158 — the direct stream carries the active workspace', () => {
     expect((await direct('/me/workspaces')).body.active).toBe(home);
   });
 
+  /** A direct-host caller that authenticates by THIS host's cookie alone (no bearer):
+   *  a deployment whose direct origin signs in by cookie. The cookie is first minted
+   *  by one bearer request on the direct host, so it names the PERSONAL workspace. */
+  async function cookieOnlyDirect(bearer: string) {
+    let cookie = '';
+    const mint = await fetch(`${base}${H}/me/workspaces`, { headers: { authorization: `Bearer ${bearer}` } });
+    for (const header of mint.headers.getSetCookie()) { const m = /(__session=[^;]+)/.exec(header); if (m) cookie = m[1]; }
+    if (!cookie) throw new Error('The direct host minted no session cookie');
+    return async (path: string, body?: Record<string, unknown>, accept?: string, extra: Record<string, string> = {}): Promise<Reply> => {
+      const response = await fetch(`${base}${H}${path}`, {
+        method: body ? 'POST' : 'GET',
+        headers: { cookie, 'content-type': 'application/json', ...(accept ? { accept } : {}), ...extra },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      });
+      const text = await response.text();
+      const contentType = response.headers.get('content-type') ?? '';
+      const parsed: unknown = JSON.parse(contentType.includes('application/x-ndjson') ? text.trim().split('\n')[0] : text);
+      return { status: response.status, body: readBody(parsed), contentType };
+    };
+  }
+
+  it('ISS-029: a cookie-only direct caller carries the selection too; a non-member token falls back to personal', async () => {
+    // CasaVoga: on a split-origin deploy whose direct host authenticates by cookie,
+    // every shared-workspace example-data clear returned 409 example_data_workspace_mismatch:
+    // only the bearer lane read the selection token. Red without the cookie-lane read.
+    const { bearer, home, ws, selectionToken } = await sharedWorkspace('direct-cookie-owner');
+    const direct = await cookieOnlyDirect(bearer);
+    expect((await direct('/me/workspaces')).body.active, 'the direct cookie names the personal workspace').toBe(home);
+    const withSel = { [SEL]: selectionToken };
+    const ran = await direct('/example-data/run', { steps: ['demo-walkthroughs'], expectedTenantId: ws }, 'application/x-ndjson', withSel);
+    expect(ran.status).toBe(200);
+    expect(await getOwned(ws, tour)).toMatchObject({ workflowId: tour });
+    expect(await getOwned(home, tour)).toBeNull();
+    const cleared = await direct('/example-data/clear', { steps: ['demo-walkthroughs'], expectedTenantId: ws }, 'application/x-ndjson', withSel);
+    expect(cleared.status).toBe(200);
+    expect(await getOwned(ws, tour)).toBeNull();
+    // Per request: without the header the same cookie still resolves personal.
+    expect((await direct('/me/workspaces')).body.active).toBe(home);
+    // A validly signed selection of a workspace this person is not a member of.
+    const { mintWorkspaceSelection } = await import('../src/host/workspaceSelectionToken.js');
+    const other = await sharedWorkspace('direct-cookie-stranger');
+    const forged = mintWorkspaceSelection(home, other.ws);
+    const refused = await direct('/example-data/run', { steps: ['demo-walkthroughs'], expectedTenantId: other.ws }, 'application/x-ndjson', { [SEL]: forged });
+    expect(refused.status).toBe(409);
+    expect(await getOwned(other.ws, tour)).toBeNull();
+  });
+
   it('a token is only the selection of the person it was minted for: another person, a tampered token and a non-member are refused', async () => {
     const a = await sharedWorkspace('direct-member');
     const otherBearer = token('direct-outsider');
@@ -313,3 +360,217 @@ describe('ADR 1158 — the direct stream carries the active workspace', () => {
     expect(await getOwned(outsiderPersonal, tour)).toBeNull();
   });
 });
+
+/**
+ * ADR 1187 P1/P3 — a person BOUND to a durable user (the OIDC bind re-keyed their
+ * membership rows to `user:<userId>`) calls the direct host with a bearer only, no
+ * cookie there yet. The bearer lane learned the `userId` only from a cookie, so it
+ * resolved `oidc:<sub>`, the membership check missed, the selection fell back to
+ * personal, and every shared-workspace clear answered 409 (CasaVoga ISS-029, R-0277).
+ * The canonical read the lane already runs now names the `userId`.
+ *
+ * Corrected during P1: a durable row is NOT proof of a bind (rows are also made
+ * lazily; an unbound human's member rows stay `oidc:<sub>`), so the row's id is the
+ * canonical subject only for a shared workspace `oidc:<sub>` is not a member of and
+ * `user:<userId>` is. Everything else keeps today's `oidc:<sub>` lane.
+ *
+ * Sabotage-witnessed: discarding the returned `userId` in `assertPersonalSubjectLive`
+ * reds the first case (409) and the cookie-carries-userId case.
+ */
+describe('ADR 1187 — a bound person\'s bearer-only direct request keeps its shared workspace', () => {
+  const SEL = 'x-openwop-workspace-selection';
+  async function boundSharedWorkspace(sub: string) {
+    const bearer = token(sub);
+    const owner = caller(bearer);
+    const bound = await owner('/users/auth/oidc/bind', {});
+    expect(bound.status, 'the OIDC bind succeeds').toBe(200);
+    const home = (await owner('/me/workspaces')).body.active;
+    if (!home) throw new Error('Personal host workspace is missing');
+    const ws = (await owner('/workspaces', { name: `Bound direct ${sub}` })).body.workspaceId;
+    if (!ws) throw new Error('Shared workspace was not created');
+    expect((await owner(`/workspaces/${encodeURIComponent(ws)}/switch`, {})).status).toBe(200);
+    const now = await owner('/me/workspaces');
+    expect(now.body.active).toBe(ws);
+    if (!now.body.selectionToken) throw new Error('No selection token for the active shared workspace');
+    return { bearer, home, ws, selectionToken: now.body.selectionToken };
+  }
+
+  it('a bound member\'s bearer-only direct run and clear land in the shared workspace (was 409)', async () => {
+    const { bearer, home, ws, selectionToken } = await boundSharedWorkspace('bound-direct-owner');
+    const direct = caller(bearer, false); // a fresh direct host: no cookie, ever
+    const withSel = { [SEL]: selectionToken };
+    expect((await direct('/me/workspaces', undefined, undefined, withSel)).body.active).toBe(ws);
+    const ran = await direct('/example-data/run', { steps: ['demo-walkthroughs'], expectedTenantId: ws }, 'application/x-ndjson', withSel);
+    expect(ran.status).toBe(200);
+    expect(await getOwned(ws, tour)).toMatchObject({ workflowId: tour });
+    expect(await getOwned(home, tour)).toBeNull();
+    const cleared = await direct('/example-data/clear', { steps: ['demo-walkthroughs'], expectedTenantId: ws }, 'application/x-ndjson', withSel);
+    expect(cleared.status).toBe(200);
+    expect(await getOwned(ws, tour)).toBeNull();
+    // The guard is unchanged: a wrong assertion is still refused.
+    const wrong = await direct('/example-data/clear', { steps: ['demo-walkthroughs'], expectedTenantId: home }, 'application/x-ndjson', withSel);
+    expect(wrong.status).toBe(409);
+  });
+
+  it('the cookie a selected bearer request mints carries the userId, so a cookie-only follow-up resolves the shared workspace too', async () => {
+    const { bearer, home, ws, selectionToken } = await boundSharedWorkspace('bound-direct-cookie');
+    const withSel = { [SEL]: selectionToken };
+    const direct = await cookieOnly(bearer, withSel);
+    expect((await direct('/me/workspaces')).body.active, 'the cookie still names personal').toBe(home);
+    expect((await direct('/me/workspaces', undefined, undefined, withSel)).body.active).toBe(ws);
+    const ran = await direct('/example-data/run', { steps: ['demo-walkthroughs'], expectedTenantId: ws }, 'application/x-ndjson', withSel);
+    expect(ran.status).toBe(200);
+    expect(await getOwned(ws, tour)).toMatchObject({ workflowId: tour });
+    const cleared = await direct('/example-data/clear', { steps: ['demo-walkthroughs'], expectedTenantId: ws }, 'application/x-ndjson', withSel);
+    expect(cleared.status).toBe(200);
+  });
+
+  it('a bound person in their PERSONAL workspace keeps the oidc:<sub> principal and an unbound cookie; another person\'s token is still refused', async () => {
+    const a = await boundSharedWorkspace('bound-direct-member');
+    // No selection: nothing about this request changed, so the cookie stays unbound.
+    const plain = await fetch(`${base}${H}/me/workspaces`, { headers: { authorization: `Bearer ${a.bearer}` } });
+    const minted = plain.headers.getSetCookie().map((h) => /__session=([^;]+)/.exec(h)?.[1]).find(Boolean);
+    if (!minted) throw new Error('No cookie minted');
+    const payload: unknown = JSON.parse(Buffer.from(minted.split('.')[0] ?? '', 'base64url').toString('utf8'));
+    expect(isRecord(payload) ? payload.userId : 'not-a-record', 'a personal-workspace request never binds on the fly').toBeUndefined();
+    const stranger = caller(token('unbound-direct-stranger'), false); // never bound
+    const body = { steps: ['demo-walkthroughs'], expectedTenantId: a.ws };
+    const borrowed = await stranger('/example-data/run', body, 'application/x-ndjson', { [SEL]: a.selectionToken });
+    expect(borrowed.status).toBe(409);
+    expect(await getOwned(a.ws, tour)).toBeNull();
+  });
+
+  it('D3: the fallback cookie a selected bearer-only request mints names the same identity as the bind\'s own cookie, field by field', async () => {
+    // ADR 1187 D3 follow-up. The P1 case above proves the fallback cookie WORKS;
+    // this proves it says the same thing as the cookie the OIDC bind itself
+    // minted, so the direct host cannot drift from the /api origin's identity.
+    const bearer = token('bound-direct-parity');
+    let cookie = '';
+    const call = async (path: string, body?: Record<string, unknown>) => {
+      const response = await fetch(`${base}${H}${path}`, {
+        method: body ? 'POST' : 'GET',
+        headers: { authorization: `Bearer ${bearer}`, 'content-type': 'application/json', ...(cookie ? { cookie } : {}) },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      });
+      for (const header of response.headers.getSetCookie()) { const m = /(__session=[^;]+)/.exec(header); if (m) cookie = m[1]; }
+      return { status: response.status, body: readBody(JSON.parse(await response.text())) };
+    };
+    expect((await call('/users/auth/oidc/bind', {})).status, 'the OIDC bind succeeds').toBe(200);
+    const bindCookie = cookie;
+    const ws = (await call('/workspaces', { name: 'Bound direct parity' })).body.workspaceId;
+    if (!ws) throw new Error('Shared workspace was not created');
+    expect((await call(`/workspaces/${encodeURIComponent(ws)}/switch`, {})).status).toBe(200);
+    const selectionToken = (await call('/me/workspaces')).body.selectionToken;
+    if (!selectionToken) throw new Error('No selection token for the active shared workspace');
+
+    const fresh = await fetch(`${base}${H}/me/workspaces`, { headers: { authorization: `Bearer ${bearer}`, [SEL]: selectionToken } });
+    const fallback = fresh.headers.getSetCookie().map((h) => /__session=([^;]+)/.exec(h)?.[1]).find(Boolean);
+    if (!fallback) throw new Error('The selected bearer-only request minted no cookie');
+    const decode = (raw: string): Record<string, unknown> => {
+      const value = raw.startsWith('__session=') ? raw.slice('__session='.length) : raw;
+      const parsed: unknown = JSON.parse(Buffer.from(value.split('.')[0] ?? '', 'base64url').toString('utf8'));
+      if (!isRecord(parsed)) throw new Error('Session payload is not a record');
+      return parsed;
+    };
+    const bound = decode(bindCookie);
+    const minted = decode(fallback);
+    expect(typeof bound.userId, 'the bind cookie names the durable user').toBe('string');
+    for (const field of ['userId', 'subject', 'personalTenant', 'epoch', 'tier'] as const) {
+      expect(minted[field], `fallback cookie ${field} matches the bind's cookie`).toEqual(bound[field]);
+    }
+  });
+
+  it('P2: an UNBOUND cookie (minted with no selection, as before P1) plus the token resolves the shared workspace; without the token it stays personal', async () => {
+    // ADR 1187 P2. The cookie names no userId (a personal-workspace mint, asserted
+    // in the case above), so the cookie lane resolved `oidc:<sub>`, missed the
+    // re-keyed member row and refused the shared-workspace write (409).
+    const { bearer, home, ws, selectionToken } = await boundSharedWorkspace('bound-unbound-cookie');
+    const direct = await cookieOnly(bearer);
+    const withSel = { [SEL]: selectionToken };
+    expect((await direct('/me/workspaces')).body.active, 'no token: personal').toBe(home);
+    expect((await direct('/me/workspaces', undefined, undefined, withSel)).body.active).toBe(ws);
+    const ran = await direct('/example-data/run', { steps: ['demo-walkthroughs'], expectedTenantId: ws }, 'application/x-ndjson', withSel);
+    expect(ran.status).toBe(200);
+    expect(await getOwned(ws, tour)).toMatchObject({ workflowId: tour });
+    expect(await getOwned(home, tour)).toBeNull();
+    const cleared = await direct('/example-data/clear', { steps: ['demo-walkthroughs'], expectedTenantId: ws }, 'application/x-ndjson', withSel);
+    expect(cleared.status).toBe(200);
+    expect(await getOwned(ws, tour)).toBeNull();
+    // Per request: the cookie is not changed by the token.
+    expect((await direct('/me/workspaces')).body.active).toBe(home);
+    // Another person's unbound cookie cannot borrow this token.
+    const stranger = await cookieOnly(token('unbound-cookie-stranger'));
+    const borrowed = await stranger('/example-data/run', { steps: ['demo-walkthroughs'], expectedTenantId: ws }, 'application/x-ndjson', withSel);
+    expect(borrowed.status).toBe(409);
+    expect(await getOwned(ws, tour)).toBeNull();
+  });
+
+  it('P2: a disabled canonical row refuses the unbound cookie too (401), and grants nothing', async () => {
+    const { getUserByPrincipal, setUserStatus, listUsers } = await import('../src/features/users/usersService.js');
+    const a = await boundSharedWorkspace('bound-unbound-cookie-disabled');
+    const direct = await cookieOnly(a.bearer);
+    const personal = (await direct('/me/workspaces')).body.personal;
+    if (!personal) throw new Error('No personal workspace');
+    const row = (await listUsers(personal))[0] ?? await getUserByPrincipal(personal, 'oidc:bound-unbound-cookie-disabled');
+    if (!row) throw new Error('No durable row');
+    await setUserStatus(row.userId, 'disabled', { reason: 'admin' });
+    const refused = await direct('/example-data/run', { steps: ['demo-walkthroughs'], expectedTenantId: a.ws }, 'application/x-ndjson', { [SEL]: a.selectionToken });
+    expect(refused.status).toBe(401);
+    expect(await getOwned(a.ws, tour)).toBeNull();
+  });
+
+  it('a disabled or erased canonical row is still refused on the bearer-only request; an authority fault is 503 and grants nothing', async () => {
+    const { getUserByPrincipal, setUserStatus, deleteUser } = await import('../src/features/users/usersService.js');
+    const { registerPersonalTenantSessionAuthority } = await import('../src/host/sessionAuthority.js');
+    const { usersPersonalTenantSessionAuthority } = await import('../src/features/users/feature.js');
+    const disabled = await boundSharedWorkspace('bound-direct-disabled');
+    const personal = (await caller(disabled.bearer, false)('/me/workspaces')).body.personal;
+    if (!personal) throw new Error('No personal workspace');
+    const { listUsers } = await import('../src/features/users/usersService.js');
+    const row = (await listUsers(personal))[0] ?? await getUserByPrincipal(personal, 'oidc:bound-direct-disabled');
+    if (!row) throw new Error('No durable row for the bound person');
+    await setUserStatus(row.userId, 'disabled', { reason: 'admin' });
+    const body = { steps: ['demo-walkthroughs'], expectedTenantId: disabled.ws };
+    const refused = await caller(disabled.bearer, false)('/example-data/run', body, 'application/x-ndjson', { [SEL]: disabled.selectionToken });
+    expect(refused.status).toBe(401);
+    expect(await getOwned(disabled.ws, tour)).toBeNull();
+
+    const erased = await boundSharedWorkspace('bound-direct-erased');
+    const erasedPersonal = (await caller(erased.bearer, false)('/me/workspaces')).body.personal;
+    const erasedRow = erasedPersonal ? (await listUsers(erasedPersonal))[0] : undefined;
+    if (!erasedRow) throw new Error('No durable row for the erased person');
+    await deleteUser(erasedRow.userId);
+    const gone = await caller(erased.bearer, false)('/example-data/run', { steps: ['demo-walkthroughs'], expectedTenantId: erased.ws }, 'application/x-ndjson', { [SEL]: erased.selectionToken });
+    expect(gone.status).toBe(401);
+    expect(await getOwned(erased.ws, tour)).toBeNull();
+
+    const live = await boundSharedWorkspace('bound-direct-fault');
+    registerPersonalTenantSessionAuthority(async () => { throw new Error('authority down'); });
+    try {
+      const fault = await caller(live.bearer, false)('/example-data/run', { steps: ['demo-walkthroughs'], expectedTenantId: live.ws }, 'application/x-ndjson', { [SEL]: live.selectionToken });
+      expect(fault.status).toBe(503);
+      expect(await getOwned(live.ws, tour)).toBeNull();
+    } finally {
+      registerPersonalTenantSessionAuthority(usersPersonalTenantSessionAuthority);
+    }
+  });
+});
+
+/** A caller that authenticates by the cookie one bearer request minted, then no bearer. */
+async function cookieOnly(bearer: string, mintHeaders: Record<string, string> = {}) {
+  let cookie = '';
+  const mint = await fetch(`${base}${H}/me/workspaces`, { headers: { authorization: `Bearer ${bearer}`, ...mintHeaders } });
+  for (const header of mint.headers.getSetCookie()) { const m = /(__session=[^;]+)/.exec(header); if (m) cookie = m[1]; }
+  if (!cookie) throw new Error('The direct host minted no session cookie');
+  return async (path: string, body?: Record<string, unknown>, accept?: string, extra: Record<string, string> = {}): Promise<Reply> => {
+    const response = await fetch(`${base}${H}${path}`, {
+      method: body ? 'POST' : 'GET',
+      headers: { cookie, 'content-type': 'application/json', ...(accept ? { accept } : {}), ...extra },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    });
+    const text = await response.text();
+    const contentType = response.headers.get('content-type') ?? '';
+    const parsed: unknown = JSON.parse(contentType.includes('application/x-ndjson') ? text.trim().split('\n')[0] : text);
+    return { status: response.status, body: readBody(parsed), contentType };
+  };
+}

@@ -23,6 +23,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { assertOrgScope, hasDistinctScopeHolder } from '../../host/accessControlService.js';
 import { canonicalDecider } from '../../host/delegatedSubject.js';
 import { createPlaybookRolloutApprovalOnce, getApproval, registerPlaybookRolloutApprovalHandler, resolveApproval, type PendingApproval } from '../../host/approvalService.js';
@@ -89,6 +90,9 @@ export interface PlaybookRollout {
 }
 
 const rollouts = new DurableCollection<PlaybookRollout>('campaign-playbooks:rollout', (r) => r.key, undefined, (r) => r.tenantId);
+declareCollection('campaign-playbooks:rollout', { // ADR 1169 P2
+  owner: 'campaign-playbooks', description: 'A playbook version rollout: target plan and hash, status, approval, rings, halt state, per org target status and the requesting, deciding and applying users', tenantKey: 'indexed', pii: ['requestedBy', 'decidedBy', 'targets'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no delete path in code' },
+});
 const rolloutKey = (tenantId: string, rolloutId: string): string => `${tenantId}::${rolloutId}`;
 export const rolloutApprovalIdOf = (tenantId: string, rolloutId: string): string =>
   `appr:pbro:${createHash('sha256').update(JSON.stringify([tenantId, rolloutId])).digest('hex').slice(0, 32)}`;
@@ -510,6 +514,22 @@ export async function rollbackRolloutTarget(input: { tenantId: string; rolloutId
 }
 
 /** ADR 0464 — a person's erasure tombstones who requested, decided and applied. */
+/** ADR 1170 P2 — the read half of `eraseRolloutPeople`: each rollout a form
+ *  requested, decided or moved a target of, with only the person's own target
+ *  moves. A requester or decider who is someone else is `other-participant`. */
+export async function rolloutPeopleRows(tenantId: string, forms: ReadonlySet<string>): Promise<Array<Record<string, unknown>>> {
+  const mask = (s: string): string => (forms.has(s) ? s : 'other-participant');
+  return (await rollouts.listForTenant(tenantId))
+    .filter((r) => r.tenantId === tenantId && (forms.has(r.requestedBy) || (r.decidedBy !== undefined && forms.has(r.decidedBy)) || Object.values(r.targets).some((t) => t.by !== undefined && forms.has(t.by))))
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.rolloutId.localeCompare(b.rolloutId))
+    .map((r) => ({
+      rolloutId: r.rolloutId, playbookId: r.playbookId, toVersion: r.toVersion, status: r.status,
+      requestedBy: mask(r.requestedBy), createdAt: r.createdAt,
+      ...(r.decidedBy !== undefined ? { decidedBy: mask(r.decidedBy), ...(r.decidedAt ? { decidedAt: r.decidedAt } : {}) } : {}),
+      targetsMoved: Object.entries(r.targets).flatMap(([orgId, t]) => (t.by !== undefined && forms.has(t.by) ? [{ orgId, status: t.status, ...(t.at ? { at: t.at } : {}), by: t.by }] : [])),
+    }));
+}
+
 export async function eraseRolloutPeople(tenantId: string, forms: ReadonlySet<string>, tombstone: string): Promise<number> {
   return redactRows(rollouts, tenantId, (r) => {
     const touches = forms.has(r.requestedBy) || (r.decidedBy !== undefined && forms.has(r.decidedBy)) || Object.values(r.targets).some((t) => t.by !== undefined && forms.has(t.by));

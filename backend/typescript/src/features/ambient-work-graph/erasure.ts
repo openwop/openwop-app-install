@@ -21,11 +21,12 @@
  * (an unbound bearer's `oidc:<sub>`) is not reached by a DSAR keyed on the userId.
  */
 import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { opaquePrincipal } from '../../host/runOwner.js';
-import { forgetOwner, purgeLegacySuggestions } from './suggestionStore.js';
-import { setSuppression } from './pauseStore.js';
+import { forgetOwner, listOwnerSuggestions, purgeLegacySuggestions } from './suggestionStore.js';
+import { getSuppression, setSuppression } from './pauseStore.js';
 
 // `sampleGoal` is run-metadata user text. The field name is already in the global log-mask
 // union (intent-ledger's declaration); this names the entity for entity-aware callers.
@@ -43,4 +44,30 @@ export async function eraseAmbientWorkGraphSubject(tenantId: string, subjectKey:
   return { rowsTouched: touched };
 }
 
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseAmbientWorkGraphSubject`, matched
+ * the SAME way (`opaquePrincipal` of every `subjectKeyForms` form, this tenant):
+ *  - `workGraphSuggestions`: each workflow suggestion mined from the person's runs
+ *    (the repeated tool sequence, their sample goal, example run ids, status).
+ *  - `workGraphPause`: their pause, when they set one.
+ * Not the legacy tenant-wide rows the eraser also purges: they have no owner and can
+ * hold anyone's goal text (ADR 0930 D6). Read only.
+ */
+export async function exportAmbientWorkGraphSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const principals = [...new Set([...subjectKeyForms(subjectKey).forms].map((f) => opaquePrincipal(f)))].sort();
+  const suggestions: unknown[] = [];
+  const pauses: unknown[] = [];
+  for (const principal of principals) {
+    for (const row of await listOwnerSuggestions(tenantId, principal)) if (row.tenantId === tenantId) suggestions.push(row);
+    const pause = await getSuppression(tenantId, principal);
+    if (pause && pause.tenantId === tenantId) pauses.push({ reason: pause.reason, updatedAt: pause.updatedAt });
+  }
+  return { ...(suggestions.length ? { workGraphSuggestions: suggestions } : {}), ...(pauses.length ? { workGraphPause: pauses } : {}) };
+}
+
 registerSubjectEraser(eraseAmbientWorkGraphSubject);
+
+// Census wave G — the owner (hashed), the goal text and run ids; forgetOwner deletes the rows.
+declarePiiFields('ambient-work-graph:suggestions', ['ownerPrincipal', 'sampleGoal', 'exampleRunIds'], { maskGloballyByFieldName: false });
+registerSubjectExporter(exportAmbientWorkGraphSubject, { mirrors: ['eraseAmbientWorkGraphSubject'] });

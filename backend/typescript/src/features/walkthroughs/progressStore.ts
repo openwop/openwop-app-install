@@ -25,7 +25,10 @@
  * ':' (`user:<hash>`), so any future parser must split on FIELDS, not the key.
  */
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 
 export interface WalkthroughProgressRecord {
   key: string;
@@ -44,6 +47,10 @@ const progress = new DurableCollection<WalkthroughProgressRecord>(
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('walkthrough-progress', { // ADR 1169 P2
+  owner: 'walkthroughs', description: 'The started or completed status of one walkthrough for a user (or, on legacy rows, for the whole tenant) with its run', tenantKey: 'indexed', pii: ['userId', 'key'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the user is erased; legacy tenant rows have no person' },
+  references: [{ field: 'runId', target: 'run', onDelete: 'keep' }],
+});
 
 /** The caller's progress rows: their OWN per-user rows ∪ legacy tenant-level
  *  rows (fallback only — a per-user row for the same walkthrough wins). With no
@@ -91,12 +98,36 @@ export async function putWalkthroughProgress(rec: Omit<WalkthroughProgressRecord
  * Filters on the `userId` FIELD, never by parsing the key.
  */
 export async function eraseWalkthroughProgressForSubject(tenantId: string, subjectKey: string): Promise<void> {
-  const rows = (await progress.listByPrefix(`${tenantId}:${subjectKey}:`))
-    .filter((r) => r.tenantId === tenantId && r.userId === subjectKey);
-  for (const row of rows) await progress.delete(row.key);
+  if (!tenantId || !subjectKey) return;
+  // CAT-11 — every spelling of the key: a row written under `user:<id>` is the
+  // same person's, and lives under that spelling's key prefix.
+  for (const form of subjectKeyForms(subjectKey).forms) {
+    const rows = (await progress.listByPrefix(`${tenantId}:${form}:`))
+      .filter((r) => r.tenantId === tenantId && r.userId === form);
+    for (const row of rows) await progress.delete(row.key);
+  }
 }
 
 registerSubjectEraser(eraseWalkthroughProgressForSubject);
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseWalkthroughProgressForSubject`,
+ * matched the SAME way (each key form's prefix, then the `userId` field).
+ * Legacy tenant-level rows (no `userId`) are shared tenant state and are left
+ * out, as the eraser leaves them.
+ *  - `walkthroughProgress`: walkthrough id, status, run id, last update. Read only.
+ */
+export async function exportWalkthroughProgressForSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const rows: WalkthroughProgressRecord[] = [];
+  for (const form of subjectKeyForms(subjectKey).forms) {
+    rows.push(...(await progress.listByPrefix(`${tenantId}:${form}:`)).filter((r) => r.tenantId === tenantId && r.userId === form));
+  }
+  const out = rows
+    .map((r) => ({ walkthroughId: r.walkthroughId, userId: r.userId, status: r.status, runId: r.runId, updatedAt: r.updatedAt }));
+  return out.length ? { walkthroughProgress: out } : {};
+}
+registerSubjectExporter(exportWalkthroughProgressForSubject, { mirrors: ['eraseWalkthroughProgressForSubject'] });
 
 /** Test-only. */
 export async function __clearWalkthroughProgressForTests(): Promise<void> {

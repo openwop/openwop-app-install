@@ -12,7 +12,7 @@ import { buildDiscoverySurface } from './surface.js';
 import { registerDiscoveryAgentTools } from './agentTools.js';
 import { onProductDeleted } from '../commerce/productLifecycleSeam.js';
 import { pruneProductRefs } from './discoveryService.js';
-import { startEmbeddingRefreshSweep } from './productEmbeddingIndex.js';
+import { startEmbeddingRefreshSweep, registerProductEmbeddingCleanup } from './productEmbeddingIndex.js';
 
 export const discoveryFeature: BackendFeature = {
   id: 'discovery',
@@ -26,6 +26,8 @@ export const discoveryFeature: BackendFeature = {
     onProductDeleted('discovery', async ({ tenantId, orgId, productId }) => {
       await pruneProductRefs(tenantId, orgId, productId);
     });
+    // GEN-W3-5 (grade-data, ADR 1184) — and the product's vector, in its own slot.
+    registerProductEmbeddingCleanup();
     // ADR 1110 P3 — re-embed catalogs too large to rebuild inside a search request.
     startEmbeddingRefreshSweep();
   },

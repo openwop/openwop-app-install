@@ -11,6 +11,7 @@
  * @see docs/adr/0118-llm-observability-otel.md
  */
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { computeCostUsd } from '../../providers/usageEmitter.js';
 import { createLogger } from '../../observability/logger.js';
 
@@ -27,6 +28,9 @@ export interface UsageRollup {
 }
 
 const rollups = new DurableCollection<UsageRollup>('usage:rollup', (r) => `${r.tenantId}:${r.provider}:${r.model}`);
+declareCollection('usage:rollup', { // ADR 1169 P2
+  owner: 'usage-analytics', description: 'The running AI usage total of a tenant for one provider and model: input and output tokens and call count', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one cumulative row per provider and model; no delete path or age-out' },
+});
 
 /** Matches `host/workflowBudgets.ts` — enough to absorb a realistic turn burst
  *  without spinning when a key is genuinely hot. */

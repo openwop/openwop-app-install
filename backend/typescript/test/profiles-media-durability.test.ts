@@ -248,7 +248,7 @@ describe('F4 — migration 18 backfills pre-fix rows', () => {
 
     const tenantId = `org:mig18-${Date.now()}-${n++}`;
     const userId = `user:mig18-${n}`;
-    const scratch = await storeMediaAsset(tenantId, { contentBase64: PNG_1x1, contentType: 'image/png', ttlSeconds: 7 * 24 * 60 * 60 });
+    const scratch = await storeMediaAsset(tenantId, { owner: { orgId: tenantId }, contentBase64: PNG_1x1, contentType: 'image/png', ttlSeconds: 7 * 24 * 60 * 60 });
     const deadToken = `tok-dead-${Date.now()}`; // never stored — the asset is "already gone"
     const ts = new Date().toISOString();
     // A pre-fix row, written raw (the service would promote on write today).
@@ -279,8 +279,8 @@ describe('PROF-1 — the ADR 0579 orphan sweep honors profile references', () =>
     const tenantId = `org:sweep-${Date.now()}-${n++}`;
     const userId = `user:sweep-${n}`;
     const durableTtl = 100 * 365 * 24 * 60 * 60;
-    const referenced = await storeMediaAsset(tenantId, { contentBase64: PNG_1x1, contentType: 'image/png', ttlSeconds: durableTtl });
-    const orphan = await storeMediaAsset(tenantId, { contentBase64: PNG_1x1, contentType: 'image/png', ttlSeconds: durableTtl });
+    const referenced = await storeMediaAsset(tenantId, { owner: { orgId: tenantId }, contentBase64: PNG_1x1, contentType: 'image/png', ttlSeconds: durableTtl });
+    const orphan = await storeMediaAsset(tenantId, { owner: { orgId: tenantId }, contentBase64: PNG_1x1, contentType: 'image/png', ttlSeconds: durableTtl });
     await getOrCreateProfile(tenantId, userId);
     await setAvatarToken(tenantId, userId, referenced.token);
 
@@ -305,7 +305,7 @@ describe('PROF-1 — the ADR 0579 orphan sweep honors profile references', () =>
     const { sweepOrphanedMediaBytes } = await import('../src/features/media/erasure.js');
 
     const tenantId = `org:sweepfail-${Date.now()}-${n++}`;
-    const orphan = await storeMediaAsset(tenantId, { contentBase64: PNG_1x1, contentType: 'image/png', ttlSeconds: 100 * 365 * 24 * 60 * 60 });
+    const orphan = await storeMediaAsset(tenantId, { owner: { orgId: tenantId }, contentBase64: PNG_1x1, contentType: 'image/png', ttlSeconds: 100 * 365 * 24 * 60 * 60 });
     registerExternalByteRefProvider(async (t) => {
       if (t === tenantId) throw new Error('enumeration unavailable');
       return [];

@@ -161,7 +161,7 @@ const OWN_CONNECTIONS_PATH = '/profile?tab=connections';
  * The labels match `features/connections/i18n/en.ts` ("Connect {{label}}",
  * "Reconnect", "Grant write access").
  */
-export function credentialFixSteps(kind: ProviderActionKind, status: 'missing' | 'expired' | 'insufficient_scope'): string {
+export function credentialFixSteps(kind: ProviderActionKind, status: 'missing' | 'expired' | 'insufficient_scope' | 'unavailable'): string {
   const { consentLine } = WRITE_GROUP_BY_KIND[kind];
   const what = kind === 'email.send' ? 'send email' : 'change your calendar';
   const open = `1) open Profile → Connections (${OWN_CONNECTIONS_PATH})`;
@@ -174,6 +174,10 @@ export function credentialFixSteps(kind: ProviderActionKind, status: 'missing' |
       return `your Google connection has expired. To fix it: ${open}; 2) on the Google Workspace row, click “Reconnect” and sign in; 3) if “Grant write access” then appears on that row, ${grant}; 4) ${retry}.`;
     case 'insufficient_scope':
       return `your Google connection is not allowed to ${what}. To fix it: ${open}; 2) on the Google Workspace row, ${grant}; 3) ${retry}.`;
+    // ADR 1214 D2 — the grant is fine; Google could not be reached to refresh it.
+    // Reconnecting would hit the same outage, so the steps say to wait.
+    case 'unavailable':
+      return `Google could not be reached to refresh your connection, so nothing was sent. Your connection is fine and does not need reconnecting. To fix it: wait a few minutes, then ${retry}.`;
   }
 }
 

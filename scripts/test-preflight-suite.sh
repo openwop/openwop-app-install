@@ -72,12 +72,16 @@ trap cleanup EXIT
 # so it is the scratch dir, never the caller's checkout (a run started from the
 # shared checkout once left dummies there that peers' detectors could see).
 cd "$TMP" || exit 2
-# HARD WATCHDOG: the whole file normally takes ~25s; a hang must fail fast and
-# loud instead of lingering. A signal alone is NOT enough: bash defers a trap
+# HARD WATCHDOG: a hang must fail loud instead of lingering.
+# CORRECTED 2026-12-03: this said "normally ~25s" with a 240 s limit. MEASURED:
+# 102 s alone on a quiet machine, and over 240 s inside two gates in a row
+# (trains v40 and v41) whose first minutes shared the machine with another
+# job. Both gates were red on this limit alone, with every arm passing. The
+# limit detects a hang; it is not a time budget. 900 s is still a failure. A signal alone is NOT enough: bash defers a trap
 # until the foreground command returns, and the hang IS a foreground command.
 # So the watchdog kills this script's other children first (which unblocks it),
 # then signals it. The EXIT trap still reaps everything.
-WATCHDOG_S="${OPENWOP_PREFLIGHT_TEST_TIMEOUT_S:-240}"
+WATCHDOG_S="${OPENWOP_PREFLIGHT_TEST_TIMEOUT_S:-900}"
 (
   me="$(sh -c 'echo $PPID')"   # bash 3.2 has no $BASHPID
   sleep "$WATCHDOG_S"
@@ -247,6 +251,83 @@ n_lines=$(printf '%s' "$out" | grep -c "$FAKE_WT" || true)
 [ "$n_lines" -eq 1 ] && ok "reports ONE competitor per worktree, not one per process ($n_lines line)" \
                      || bad "expected 1 line for the fake worktree, got $n_lines"
 for p in "${PIDS[@]:-}"; do [ -n "${p:-}" ] && kill "$p" 2>/dev/null; done
+for p in "${PIDS[@]:-}"; do [ -n "${p:-}" ] && wait "$p" 2>/dev/null; done
+PIDS=()
+
+# --- arm 1d (2026-11-30): a heavy.sh WAITER is not a running suite -----------
+# A waiter's argv carries the command it will run (`heavy.sh owner -- node …vitest.mjs
+# run`), so the detector counted it. MEASURED: a train holding the heavy slot sat
+# 40+ min in this wait on two such waiters, which were themselves waiting for the
+# slot that train held — a deadlock that only the 90-min cap broke. Once a waiter
+# holds the slot its CHILD runs the suite and is still detected (arm 1).
+HDIR="$TMP/fake-heavy/scripts"; mkdir -p "$HDIR"
+printf 'sleep 600 & c=$!; trap '"'"'kill $c 2>/dev/null; exit 0'"'"' TERM INT; wait $c\n' > "$HDIR/heavy.sh"
+( cd "$FAKE_WT" && exec bash "$HDIR/heavy.sh" peer:waiting -- node node_modules/vitest/vitest.mjs run ) &
+LAST_PID="$!"; PIDS+=("$LAST_PID")
+for _ in $(seq 1 40); do ps -o command= -p "$LAST_PID" 2>/dev/null | grep -q 'vitest.mjs run' && break; sleep 0.25; done
+ps -ww -o command= -p "$LAST_PID" 2>/dev/null | grep -q 'heavy.sh peer:waiting -- node node_modules/vitest/vitest.mjs run' \
+  || bad "fake heavy.sh waiter never became visible in ps"
+out="$("$PF" 2>&1)"
+if awk '/^  competing :/{on=1; next} /^  [a-z]/{on=0} on' <<<"$out" | grep -q "$FAKE_WT"; then
+  bad "a heavy.sh WAITER was counted as a running suite (the slot deadlock)"; printf '%s\n' "$out" | sed 's/^/      /'
+else
+  ok "a heavy.sh waiter whose queued command is a vitest run is NOT a competitor"
+fi
+for p in "${PIDS[@]:-}"; do [ -n "${p:-}" ] && kill "$p" 2>/dev/null; done
+for p in "${PIDS[@]:-}"; do [ -n "${p:-}" ] && wait "$p" 2>/dev/null; done
+PIDS=()
+
+# --- arm 1d'' (2026-12-03): another repo's slot script lives at .git/probes/heavy.sh
+# CasaVoga's waiter (`…/probes/heavy.sh owner -- …vitest.mjs run`), started from a
+# session whose cwd is THIS repo, waited on the openwop slot that train v39 held
+# while v39's preflight waited on it: 90 minutes, broken only by the cap.
+PDIR="$TMP/fake-heavy/probes"; mkdir -p "$PDIR"; cp "$HDIR/heavy.sh" "$PDIR/heavy.sh"
+( cd "$FAKE_WT" && exec bash "$PDIR/heavy.sh" peer:foreign -- node node_modules/vitest/vitest.mjs run ) &
+LAST_PID="$!"; PIDS+=("$LAST_PID")
+for _ in $(seq 1 40); do ps -o command= -p "$LAST_PID" 2>/dev/null | grep -q 'vitest.mjs run' && break; sleep 0.25; done
+ps -ww -o command= -p "$LAST_PID" 2>/dev/null | grep -q 'probes/heavy.sh peer:foreign' \
+  || bad "fake probes/heavy.sh waiter never became visible in ps"
+out="$("$PF" 2>&1)"
+if awk '/^  competing :/{on=1; next} /^  [a-z]/{on=0} on' <<<"$out" | grep -q "$FAKE_WT"; then
+  bad "a probes/heavy.sh WAITER was counted as a running suite"; printf '%s\n' "$out" | sed 's/^/      /'
+else
+  ok "another repo's probes/heavy.sh waiter is NOT a competitor"
+fi
+for p in "${PIDS[@]:-}"; do [ -n "${p:-}" ] && kill "$p" 2>/dev/null; done
+for p in "${PIDS[@]:-}"; do [ -n "${p:-}" ] && wait "$p" 2>/dev/null; done
+PIDS=()
+
+# --- arm 1d' (ADR 1166 D2): a full vitest PARKED on the heavy slot ------------
+# A full backend vitest takes the heavy slot from its globalSetup, so while it
+# waits it is a real `vitest run` process with a heavy.sh WAITER child. Counted,
+# it would deadlock a gate holding the slot. Once its child owns the slot it is
+# a running suite again, so the arm also proves the exclusion is not blanket.
+PBIN="$TMP/nm-parked/node_modules/.bin"; mkdir -p "$PBIN"
+cat > "$PBIN/vitest" <<'JS'
+require('child_process').spawn('bash', [process.env.FAKE_HEAVY, 'vitest:full-backend', '--', 'true'], { stdio: 'ignore' });
+setTimeout(() => {}, 600000);
+JS
+export OPENWOP_HEAVY_SLOT_DIR="$TMP/heavy-slot"
+( cd "$FAKE_WT" && FAKE_HEAVY="$HDIR/heavy.sh" exec node "$PBIN/vitest" run ) &
+LAST_PID="$!"; PIDS+=("$LAST_PID")
+child=""
+for _ in $(seq 1 40); do child="$(pgrep -P "$LAST_PID" 2>/dev/null | head -1)"; [ -n "$child" ] && break; sleep 0.25; done
+[ -n "$child" ] || bad "fake parked vitest never spawned its heavy.sh child"
+out="$("$PF" 2>&1)"
+if awk '/^  competing :/{on=1; next} /^  [a-z]/{on=0} on' <<<"$out" | grep -q "$FAKE_WT"; then
+  bad "a vitest parked on the heavy slot was counted as a running suite"; printf '%s\n' "$out" | sed 's/^/      /'
+else
+  ok "a full vitest parked on the heavy slot is NOT a competitor"
+fi
+mkdir -p "$OPENWOP_HEAVY_SLOT_DIR"; printf 'owner=vitest:full-backend\npid=%s\n' "$child" > "$OPENWOP_HEAVY_SLOT_DIR/owner"
+out="$("$PF" 2>&1)"
+if awk '/^  competing :/{on=1; next} /^  [a-z]/{on=0} on' <<<"$out" | grep -q "$FAKE_WT"; then
+  ok "the same vitest is a competitor once its child holds the slot"
+else
+  bad "a vitest whose child HOLDS the slot was not counted"; printf '%s\n' "$out" | sed 's/^/      /'
+fi
+unset OPENWOP_HEAVY_SLOT_DIR
+for p in "${PIDS[@]:-}"; do [ -n "${p:-}" ] && kill_tree "$p"; done
 for p in "${PIDS[@]:-}"; do [ -n "${p:-}" ] && wait "$p" 2>/dev/null; done
 PIDS=()
 

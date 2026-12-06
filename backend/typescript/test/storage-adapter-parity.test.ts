@@ -29,6 +29,13 @@
  *   - tenant reassign (ADR 0003 Phase 4c, incl. the 2026-11-03 bounded fold read)
  *   - request-notification retirement (ADR 1114)
  *
+ * ADR 1200 SEC-7 (end of this file): the method-complete contract suite. Its
+ * cases live in `test/support/storageContractCases.ts`, organised by the SEC-5
+ * ports, and run here on SQLite and pg-mem and on a real Postgres in
+ * `storage-contract-postgres-live.test.ts` (the SEC-6 lane). A coverage ratchet
+ * keyed on `STORAGE_PORT_METHODS` holds every `Storage` method to a case or a
+ * shrink-only, reasoned not-yet-covered entry.
+ *
  * Sabotage probes (grade-tests wave 119, `w119g2-sap-*`): each named statement
  * broken in ONE adapter reds that adapter's case — e.g. the title claim's
  * source guard, the ADR 1114 interrupt / archived / already-stamped / request-only
@@ -64,6 +71,8 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
+import ts from 'typescript';
 
 // Inject pg-mem as the `pg` module BEFORE any import of the storage
 // adapter resolves the real `pg`. `vi.hoisted` lets us create the
@@ -84,6 +93,8 @@ import { openSqliteStorage } from '../src/storage/sqlite/index.js';
 import { openPostgresStorage } from '../src/storage/postgres/index.js';
 import type { Storage } from '../src/storage/storage.js';
 import type { RunRecord, InterruptRecord, WebhookSubscriptionRecord } from '../src/types.js';
+import { STORAGE_PORT_METHODS, type StoragePortMethod } from '../src/storage/ports.js';
+import { registerStorageContractCases, STORAGE_CONTRACT_CASE_TITLES } from './support/storageContractCases.js';
 
 const baseTime = '2026-05-18T10:00:00.000Z';
 
@@ -936,3 +947,147 @@ describe('Storage parity: PG_MEM_INCOMPAT skip-set integrity guard', () => {
     expect(await s.kvGet(`hostext:runartifact:${doomed.runId}:node-a`)).toBeNull();
     expect(await s.kvGet(`hostext:runartifact:${kept.runId}:node-a`)).not.toBeNull();
   });
+
+// ── ADR 1200 SEC-7: the method-complete contract suite ───────────────────────
+//
+// The port-organised cases live in `test/support/storageContractCases.ts` so the
+// SEC-6 real-Postgres lane runs the SAME list (`storage-contract-postgres-live`).
+// Here they run on SQLite and on pg-mem.
+
+/** Contract cases pg-mem cannot run; each one's pg-mem half reports SKIPPED. The
+ *  real-Postgres leg runs every one of them. Keys are case titles. */
+const CONTRACT_PG_MEM_INCOMPAT: ReadonlyMap<string, string> = new Map([
+  ['managed usage: sum over alsoLike buckets, bucket listing, erasure with alsoLike', 'pg-mem cannot parse `LIKE … ESCAPE` (the literal-prefix match)'],
+  ['managed usage: an escaped LIKE wildcard in alsoLike matches only literally', 'pg-mem cannot parse `LIKE … ESCAPE` (the literal-prefix match)'],
+  ['getRunsByIds returns the found runs only; empty in, empty out', 'pg-mem silently matches nothing for `= ANY($1)`'],
+  ['mergeRunMetadata merges top-level keys, null deletes, ifAbsentKey refuses an overwrite', 'pg-mem has no jsonb `?` operator'],
+  ['listTenantActivity: run-anchored, scheduler runs are not human activity', 'pg-mem has no `timestamptz AT TIME ZONE text`'],
+  ['removal stamps: past-removal feed, live dependents, clearRunRemoval', 'pg-mem silently matches nothing for `= ANY($1)` / the removal_at range read'],
+  ['countAdmissionHolding counts admitted pending/running runs only', 'pg-mem has no hashtext() (the per-key advisory lock)'],
+  ['claimOrphanedRuns claims stale unleased pending/running runs and leases them', 'pg-mem rejects `FOR UPDATE SKIP LOCKED`'],
+  ['dispatch outbox: dead rows list, stats count them, redrive is a one-shot CAS', 'pg-mem miscounts the FILTER aggregate in dispatchOutboxStats'],
+  ['appendEventsBatch continues the sequence; runLogClosedBy reports the closer', 'pg-mem has no hashtext() (the per-key advisory lock)'],
+  ['HTTP ledger: claim → in-flight → complete → replay; mismatch; release; tenant-keyed', 'pg-mem has no hashtext() (the per-key advisory lock)'],
+  ['HTTP ledger prune and fire-once prune remove only rows older than the cutoff', 'pg-mem has no hashtext() (the per-key advisory lock)'],
+  ['invocation log: put → get by attempt, latest, cache key, run effects', 'pg-mem does not see the migrated unique index the ON CONFLICT names'],
+  ['invocation claim: one winner, takeover only when stale and unresolved, release', 'pg-mem `INSERT … ON CONFLICT DO UPDATE … WHERE` admits a held claim'],
+  ['workspace files: CAS put, owner-scoped get/list/delete', 'pg-mem cannot parse `LIKE … ESCAPE` (the literal-prefix match)'],
+  ['chat messages: append, page, count, get, edit, search, tenant-scoped delete', 'pg-mem has no hashtext() (the per-key advisory lock)'],
+  ['chat DSAR: list by author, redact to tombstones, other authors and tenants kept', 'pg-mem has no hashtext() (the per-key advisory lock)'],
+  ['request rows: unstamped listing and the host-wide stamp by kind', 'pg-mem joins `jsonb || jsonb` as text (invalid input syntax for type json)'],
+  ['kvList / kvListPage / kvCount: prefix-bounded, byte-ordered, cursor resumes exactly', 'pg-mem cannot parse `LIKE … ESCAPE` (the literal-prefix match)'],
+  ['kvListContaining / kvScanContaining: literal needle, limit, scan cap, tenant + exclude', 'pg-mem cannot parse `LIKE … ESCAPE` (the literal-prefix match)'],
+  ['kvCompareAndSwap / kvCompareAndDelete: text and version guards', 'pg-mem `INSERT … ON CONFLICT DO NOTHING` inserts over an existing key'],
+  ['kvCountOlderThan counts by last write time under the prefix', 'pg-mem cannot parse `LIKE … ESCAPE` (the literal-prefix match)'],
+  ['kvNamespaceStats groups by the longest registered prefix', 'pg-mem cannot parse the grouped `unnest(ARRAY[…])` statement'],
+  ['stamp backfill: unstamped page, stamp batch, count drops to zero', 'pg-mem cannot parse the keyset page (`ORDER BY k USING ~<~`)'],
+  ['JSON copy backfill (Postgres only): list, count over cap, fill, count', 'pg-mem cannot parse the size-capped page (`null::bigint` CASE)'],
+  ['listHostExtTenantActivity anchors tenants on a JSON tenantId', 'pg-mem has no `timestamptz AT TIME ZONE text`'],
+  ['relay outbound queue: oldest first, ack, delete, prune honours legal hold', 'pg-mem silently matches nothing for `= ANY($2)` (the ack)'],
+  ['user agents: insert, tenant-scoped get/list, CAS update, delete', 'pg-mem cannot parse the null-safe CAS `IS NOT DISTINCT FROM` update'],
+  ['agent run activity: attributed runs by roster, orphans removed', 'pg-mem cannot resolve the correlated `a.run_id` in the join'],
+  ['withMigrationLock runs the callback and returns its value, serially', 'pg-mem has no advisory locks, so the lock cannot serialize'],
+  ['ADR 1165 backfills drain to a null cursor and leave no derivable tenant missing', 'pg-mem has no jsonb_typeof()'],
+  ['surfaceRowStats aggregates hostsurf rows per family without naming tenants', 'pg-mem cannot parse `count(*) FILTER (WHERE …)`'],
+  ['append dedupes, pending → exported → pruned, tenant presence, tenant delete', 'pg-mem `INSERT … ON CONFLICT DO NOTHING` inserts the duplicate dedupe key'],
+  ['outbox claim → complete: due rows only, leased rows hidden, complete is idempotent', 'pg-mem rejects `FOR UPDATE SKIP LOCKED`'],
+  ['findFirstEventByPayload: first of the type, newest-first, node filter, key grammar', 'pg-mem has no hashtext() (the per-key advisory lock)'],
+  ['fire-once: claim inserts once, putOnce upgrades the placeholder', 'pg-mem `INSERT … ON CONFLICT DO NOTHING RETURNING` reports a second insert'],
+  ['list by tenant, recipient and status; request rows stamped per interrupt', 'pg-mem joins `jsonb || jsonb` as text (invalid input syntax for type json)'],
+  ['delivery queue: claim leases, reschedule, dead blanks the secret, backfill, prune keeps pending', 'pg-mem rejects `FOR UPDATE SKIP LOCKED`'],
+  ['listAudit reads back by resource, action prefix and tenant', 'pg-mem has no jsonb_typeof()'],
+  ['deleteAllTenantData removes the tenant across tables, other tenants untouched', 'pg-mem has no hashtext() (the per-key advisory lock)'],
+  ['pruneTerminalRuns retires old terminal runs with their children; holds and live runs stay', 'pg-mem silently matches nothing for `DELETE … WHERE x = ANY($1)`'],
+  ['publish reaches a subscriber of the channel only; unsubscribe stops it', 'pg-mem has no LISTEN/NOTIFY'],
+]);
+
+registerStorageContractCases({ label: 'sqlite', kind: 'sqlite', storage: () => S('sqlite') });
+registerStorageContractCases({
+  label: 'postgres (pg-mem)', kind: 'postgres', storage: () => S('postgres'),
+  skipCase: (title) => CONTRACT_PG_MEM_INCOMPAT.has(title),
+});
+
+/**
+ * The SHRINK-ONLY list of `Storage` methods the contract suite does not yet
+ * exercise, each with its reason. A method leaves this list when a case calls
+ * it; the ratchet below fails while a listed method is already called, so the
+ * list cannot keep an entry the suite has outgrown. A new `Storage` method must
+ * be covered by a case or added here with a reason (SEC-5 maps it to a port).
+ *
+ * A reason starting `divergence:` records a SQLite/Postgres behaviour
+ * difference the suite found but does not repair itself.
+ */
+const TYPED_TABLES_COVERED =
+  'ADR 1203 tables port: needs the test-only typed_test_event DDL, which the shared contract backends do not create; covered method-complete by typedTableContract (test/helpers/adr1203TypedTableFixture.ts) on SQLite and pg-mem (adr1203-typed-tables.test.ts) and real Postgres (adr1203-typed-tables-postgres-live.test.ts)';
+
+const STORAGE_CONTRACT_NOT_YET_COVERED: Readonly<Partial<Record<StoragePortMethod, string>>> = {
+  close: 'the backends are shared by every case; each registering file closes its storage in afterAll',
+  // SP-1 (grade fix) — the seven typed-table methods share one reason.
+  tableGet: TYPED_TABLES_COVERED,
+  tableInsert: TYPED_TABLES_COVERED,
+  tablePut: TYPED_TABLES_COVERED,
+  tableDelete: TYPED_TABLES_COVERED,
+  tableQuery: TYPED_TABLES_COVERED,
+  tableCount: TYPED_TABLES_COVERED,
+  tablePurgeBefore: TYPED_TABLES_COVERED,
+};
+
+/** Methods called on the storage under test (`s.<m>(` / `s.<m>!(`) in the
+ *  contract module, read from its source (AST, so a comment or a string cannot
+ *  count). Only the contract module counts: its cases are the ones the SEC-6
+ *  real-Postgres leg runs too. The older cases above, in this file, run on
+ *  SQLite and pg-mem only (real Postgres in the testcontainers twin). */
+function contractCalledMethods(): Set<string> {
+  const files = [join(process.cwd(), 'test/support/storageContractCases.ts')];
+  const called = new Set<string>();
+  for (const file of files) {
+    const sf = ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);
+    const visit = (node: ts.Node): void => {
+      if (ts.isCallExpression(node)) {
+        let callee: ts.Expression = node.expression;
+        if (ts.isNonNullExpression(callee)) callee = callee.expression;
+        if (ts.isPropertyAccessExpression(callee)) {
+          const recv = callee.expression;
+          const isS = ts.isIdentifier(recv) && recv.text === 's';
+          if (isS) called.add(callee.name.text);
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+  }
+  return called;
+}
+
+describe('Storage contract coverage ratchet (ADR 1200 SEC-7)', () => {
+  const all = Object.values(STORAGE_PORT_METHODS).flat() as string[];
+  const called = contractCalledMethods();
+  const allow = STORAGE_CONTRACT_NOT_YET_COVERED as Record<string, string>;
+
+  it('reads the port map and finds calls', () => {
+    // Floors, so a parse that finds nothing cannot pass the checks below.
+    expect(all.length).toBeGreaterThan(200);
+    expect(called.size).toBeGreaterThan(50);
+  });
+
+  it('every Storage method is exercised by the suite or allowlisted with a reason', () => {
+    const neither = all.filter((m) => !called.has(m) && !(m in allow));
+    expect(neither, `cover these in test/support/storageContractCases.ts, or allowlist them with a reason: ${neither.join(', ')}`).toEqual([]);
+    const noReason = Object.entries(allow).filter(([, why]) => why.trim().length < 10).map(([m]) => m);
+    expect(noReason).toEqual([]);
+  });
+
+  it('the not-yet-covered list only shrinks: no listed method is already exercised', () => {
+    const stale = Object.keys(allow).filter((m) => called.has(m));
+    expect(stale, `remove these from STORAGE_CONTRACT_NOT_YET_COVERED, the suite covers them: ${stale.join(', ')}`).toEqual([]);
+    const unknown = Object.keys(allow).filter((m) => !all.includes(m));
+    expect(unknown).toEqual([]);
+  });
+
+  it('every CONTRACT_PG_MEM_INCOMPAT key names a registered contract case, with a reason', () => {
+    expect(STORAGE_CONTRACT_CASE_TITLES.size).toBeGreaterThan(20);
+    const orphaned = [...CONTRACT_PG_MEM_INCOMPAT.keys()].filter((k) => !STORAGE_CONTRACT_CASE_TITLES.has(k));
+    expect(orphaned).toEqual([]);
+    expect([...CONTRACT_PG_MEM_INCOMPAT.values()].filter((why) => why.length < 10)).toEqual([]);
+  });
+});

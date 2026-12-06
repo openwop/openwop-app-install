@@ -21,6 +21,9 @@
  */
 
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
+import { ERASED } from './subjectErasureRedaction.js';
+import { rewriteRowsWithCas } from './subjectActorReattribution.js';
 
 export type ActionKindPolicy = 'disabled' | 'draft-only' | 'approval-required';
 
@@ -155,6 +158,9 @@ export interface GovernancePolicy {
 }
 
 const policies = new DurableCollection<GovernancePolicy>('governance:policy', (p) => p.tenantId);
+declareCollection('governance:policy', { // ADR 1169 P2
+  owner: 'host', description: 'The governance policy of one tenant: retention windows, spend caps, brand compliance, MFA requirement and the operator who last changed it', tenantKey: 'id-prefix', pii: ['updatedByUserId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per tenant, overwritten in place' },
+});
 
 export async function getGovernancePolicy(tenantId: string): Promise<GovernancePolicy | null> {
   return policies.get(tenantId);
@@ -165,6 +171,25 @@ export async function getGovernancePolicy(tenantId: string): Promise<GovernanceP
  *  swept. */
 export async function listGovernedTenants(): Promise<string[]> {
   return (await policies.list()).map((p) => p.tenantId);
+}
+
+/** ADR 1169/1170 CAT-10 — DSAR erasure: the tenant's policy is KEPT; an
+ *  `updatedByUserId` naming the subject becomes `[erased]`. Returns rows touched. */
+export async function eraseGovernancePolicySubject(tenantId: string, forms: ReadonlySet<string>): Promise<number> {
+  const p = await policies.get(tenantId);
+  if (!p) return 0;
+  // Compare-and-swap: a policy change (an MFA toggle) between the read and the
+  // write is re-read and kept, never reverted to the stale row.
+  return rewriteRowsWithCas(policies, (r) => r.tenantId, [p], (cur) =>
+    (cur.tenantId === tenantId && cur.updatedByUserId !== undefined && forms.has(cur.updatedByUserId) ? { ...cur, updatedByUserId: ERASED } : null),
+  'governance policy erasure');
+}
+
+/** ADR 1170 — the read twin of `eraseGovernancePolicySubject`. Read only. */
+export async function governancePolicyForSubjectExport(tenantId: string, forms: ReadonlySet<string>): Promise<unknown[]> {
+  const p = await policies.get(tenantId);
+  if (!p || p.tenantId !== tenantId || p.updatedByUserId === undefined || !forms.has(p.updatedByUserId)) return [];
+  return [{ tenantId: p.tenantId, updatedByUserId: p.updatedByUserId, updatedAt: p.updatedAt }];
 }
 
 /** The editable policy fields — ONE list, so no route can drift a hand-kept

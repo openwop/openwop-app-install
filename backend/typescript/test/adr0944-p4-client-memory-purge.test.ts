@@ -37,6 +37,7 @@ import { getReadReceipt, recordingRecall } from '../src/host/memoryReadReceipts.
 import { insertRunWithStartContext } from '../src/host/runInsert.js';
 import { createCollection } from '../src/features/kb/kbService.js';
 import { clientContextForRun, getClientContextSources, setClientContextSources } from '../src/features/campaign-ops/clientContext.js';
+import { localEmbedderId } from '../src/host/vector/embedderIdentity.js';
 
 let BASE: string;
 let server: http.Server;
@@ -62,7 +63,7 @@ async function call<T = Record<string, unknown>>(who: string, method: string, pa
 }
 
 const vectorHits = async (orgId: string): Promise<number> => {
-  const result = await buildHostSurfaceBundle({ tenantId: TENANT }).db.vector.query({ namespace: `org:${orgId}`, vector: embedText('anything', effectiveEmbedDims()), topK: 50 });
+  const result = await buildHostSurfaceBundle({ tenantId: TENANT }).db.vector.query({ namespace: `org:${orgId}`, vector: embedText('anything', effectiveEmbedDims()), topK: 50, embedderId: localEmbedderId(effectiveEmbedDims()) });
   if (!Array.isArray(result.matches)) throw new Error('Vector query did not return matches');
   return result.matches.length;
 };

@@ -11,6 +11,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { bootPlanningApp, makeClient, enableToggle, uniqEmail, type Client } from './planningHarness.js';
 import { buildStrategySurface } from '../src/features/strategy/surface.js';
 import { recordEvent } from '../src/features/analytics/analyticsService.js';
+import type { Strategy } from '../src/features/strategy/types.js';
+import type { Organization } from '../src/host/accessControlService.js';
 
 let BASE = '';
 let closeApp: () => Promise<void>;
@@ -29,8 +31,8 @@ async function setup(): Promise<{ owner: Client; orgId: string; tenantId: string
   const tenantId = `org:ac-${Date.now()}-${n++}`;
   const owner = makeClient(() => BASE);
   expect((await owner.post('/host/openwop-app/test/login', { email: uniqEmail('ac'), tenantId })).status).toBe(201);
-  const orgId = (await owner.post('/host/openwop-app/orgs', { name: 'Site' })).body.orgId;
-  const s = (await owner.post(S, {
+  const orgId = (await owner.post<Organization>('/host/openwop-app/orgs', { name: 'Site' })).body.orgId;
+  const s = (await owner.post<Strategy>(S, {
     orgId, title: 'Conversion plan', scope: 'org',
     objectives: [{ title: 'Convert', weight: 1, keyResults: [{ title: 'Conversions', weight: 1, measure: { kind: 'numeric', baseline: 0, target: 100, source: { kind: 'analytics-conversions', orgId } } }] }],
   })).body;

@@ -13,6 +13,7 @@
  * @see docs/adr/0114-sandboxed-code-execution-node.md
  */
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 
 // GEN-6: `tenantId` is carried in CONTENT (not just the `${tenantId}:${day}` key) so
 // tenant teardown (`purgeTenantRows`'s content-match) can find and reap these rows —
@@ -22,6 +23,9 @@ import { DurableCollection } from './hostExtPersistence.js';
 // already moves these via GEN-1b's key-rewrite (the tenant is in the key).
 interface ExecCount { key: string; tenantId: string; count: number }
 const counts = new DurableCollection<ExecCount>('codeexec:budget', (c) => c.key);
+declareCollection('codeexec:budget', { // ADR 1169 P2
+  owner: 'host', description: 'The number of sandboxed code executions one tenant ran on one day, reserved against the daily budget', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per tenant per day, never deleted' },
+});
 
 export function codeExecMaxPerDay(): number {
   const n = parseInt(process.env.OPENWOP_CODE_EXEC_MAX_PER_DAY ?? '100', 10);

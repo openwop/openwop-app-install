@@ -60,6 +60,7 @@ import { resolveToggle } from './featureToggles/service.js';
 import { isSellableBundleFeature } from './featureBundles.js';
 import { checkTenantEntitlement } from './entitlementSeam.js';
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 
 const log = createLogger('host.public-lapse');
 
@@ -99,6 +100,9 @@ export function registerEntitlementEndedAtSource(fn: EntitlementEndedAtSource | 
  *  subject data (a tenant id, a feature id and a timestamp). */
 interface ObservedLapse { id: string; tenantId: string; featureId: string; firstRefusedAt: string }
 const observed = new DurableCollection<ObservedLapse>('public-lapse:observed', (r) => r.id, undefined, (r) => r.tenantId);
+declareCollection('public-lapse:observed', { // ADR 1169 P2
+  owner: 'host', description: 'When the host first saw one owner tenant lose its entitlement to one public feature, the start of its grace clock', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept while the lapse lasts; deleted when the owner is entitled again' },
+});
 const observedId = (tenantId: string, featureId: string): string => `${tenantId}:${featureId}`;
 
 export type LapseReason =

@@ -36,7 +36,7 @@ import { renderMarkdownPreview } from './safeMarkdown.js';
 import { diffText } from '../../host/textDiff.js';
 import { resolveEligibleApprovers } from '../../host/approverResolution.js';
 import { submitForReview, withdrawReview } from './sendApproval.js';
-import { setTopicOptOut, listTopicOptOuts } from '../consent/topicOptOuts.js';
+import { setTopicOptOut, listTopicOptOuts, deleteTopicOptOutsForTopic } from '../consent/topicOptOuts.js';
 
 /** ADR 0256 — narrow an untrusted body field to a known body format (else undefined). */
 const parseFormat = (v: unknown): EmailBodyFormat | undefined => (v === 'markdown' ? 'markdown' : v === 'text' ? 'text' : v === 'sms' ? 'sms' : undefined);
@@ -451,6 +451,8 @@ export function registerEmailRoutes(deps: RouteDeps): void {
     try {
       const { orgId, tenantId } = await authz(req, 'workspace:write');
       if (!(await deleteTopic(tenantId, orgId, req.params.topicId))) throw new OpenwopError('not_found', 'Topic not found.', 404, { topicId: req.params.topicId });
+      // The topic is gone first, so a failure here leaves unread rows, never a live opt-out lost.
+      await deleteTopicOptOutsForTopic(tenantId, orgId, req.params.topicId);
       res.status(204).end();
     } catch (err) { next(err); }
   });

@@ -153,9 +153,9 @@ describe('host-sample-test-seams.md §21 — the compensation unwind seam', () =
   });
 
   it('every emitted payload validates against the CORPUS run-event-payloads schema', async () => {
-    // Not the vendored copy — the pinned `@openwop/openwop-conformance`
-    // package, which is where the six `compensation.*` `$defs` actually landed
-    // (openwop#1007). The repo's `schemas/` copy has none of them, so
+    // Not the vendored copy — the pinned `@openwop/spec-artifacts` package's
+    // v2 tree (RFC 0266 §D), which is where the six `compensation.*` `$defs`
+    // live (they landed in the corpus at openwop#1007). The repo's `schemas/` copy has none of them, so
     // validating against it would certify these events against a contract that
     // does not mention them: green, and meaningless.
     //
@@ -163,10 +163,10 @@ describe('host-sample-test-seams.md §21 — the compensation unwind seam', () =
     // enum, which makes this the assertion that would catch an open reason
     // string or a stray field leaking provider detail onto the durable log —
     // the §D/§G failure the content-free leg above only spot-checks by keyword.
-    const { corpusSchema } = await import('./support/corpusSchema.js');
+    const { corpusSchema, corpusSchemaId, registerCorpusSchemas } = await import('./support/corpusSchema.js');
     const { Ajv2020 } = await import('ajv/dist/2020.js');
     const schema = corpusSchema('run-event-payloads.schema.json') as { $defs: Record<string, object> };
-    const ajv = new Ajv2020({ strict: false, allErrors: true });
+    const ajv = registerCorpusSchemas(new Ajv2020({ strict: false, allErrors: true }));
 
     const body = await unwind(3);
     const events = body.events ?? [];
@@ -177,7 +177,7 @@ describe('host-sample-test-seams.md §21 — the compensation unwind seam', () =
       const key = e.type.replace(/\.([a-z_])/g, (_m, c: string) => c.toUpperCase()).replace(/_([a-z])/g, (_m, c: string) => c.toUpperCase());
       const def = schema.$defs[key];
       expect(def, `no $defs entry for ${e.type} (looked up '${key}')`).toBeDefined();
-      const validate = ajv.compile(def!);
+      const validate = ajv.getSchema(corpusSchemaId('run-event-payloads.schema.json', `/$defs/${key}`))!;
       const ok = validate(e.payload);
       expect(ok, `${e.type} payload invalid: ${ajv.errorsText(validate.errors)}`).toBe(true);
     }

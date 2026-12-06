@@ -25,7 +25,11 @@
  * Cost: the migration takes a `Storage` and reads raw KV, so this file opens a
  * memory store directly instead of booting the app.
  */
-import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import Database from 'better-sqlite3';
 import { DurableCollection, initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { openStorage } from '../src/storage/index.js';
 import type { Storage } from '../src/storage/storage.js';
@@ -157,5 +161,38 @@ describe('B3 — re-tenanting the misfiled CRM rows', () => {
     expect(r.skippedNoOrg, 'exactly the one tenant-scoped contact row').toBe(1);
     expect(r.rewritten).toBe(0);
     await contacts.__clear();
+  });
+});
+
+describe('KV-1 (ADR 1180 P2, grade-data) — the move restamps the tenant_id COLUMN, not only the value', () => {
+  // A file database, so a second raw connection can read the column the Storage
+  // read API does not return. Restores the shared memory store afterwards.
+  let dir = '';
+  let fileStorage: Storage;
+  let raw: Database.Database;
+  beforeAll(async () => {
+    dir = mkdtempSync(join(tmpdir(), 'crm-retenant-kv1-'));
+    fileStorage = await openStorage(`sqlite://${join(dir, 'kv.db')}`);
+    raw = new Database(join(dir, 'kv.db'), { readonly: true });
+    initHostExtPersistence(fileStorage);
+  });
+  afterAll(async () => {
+    raw.close();
+    await fileStorage.close();
+    rmSync(dir, { recursive: true, force: true });
+    initHostExtPersistence(storage);
+  });
+
+  it('the moved row\'s tenant_id column names the org owner', async () => {
+    const { wsOrg } = await seedOrgs();
+    await tasks.put({ taskId: 'task:stamped', tenantId: HOME, orgId: wsOrg, title: 'Belongs to the workspace' });
+    const col = () => raw.prepare(`SELECT ns, tenant_id FROM host_ext_kv WHERE k = 'hostext:crm:task:task:stamped'`).get();
+    expect(col(), 'precondition: put stamped the home tenant').toEqual({ ns: 'crm:task', tenant_id: HOME });
+
+    const r = await retenantMisfiledCrmRows(fileStorage);
+
+    expect(r.rewritten).toBe(1);
+    expect((await tasks.get('task:stamped'))!.tenantId).toBe(WS);
+    expect(col(), 'the column must follow the value to the workspace').toEqual({ ns: 'crm:task', tenant_id: WS });
   });
 });

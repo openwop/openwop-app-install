@@ -39,6 +39,7 @@ import {
 } from '../src/host/vector/vectorTenantPurge.js';
 import { purgeTenantSql, deleteSql } from '../src/host/vector/pgVectorVector.js';
 import { collectionNamespace, createCollection, getCollection, ingestDocument, search } from '../src/features/kb/kbService.js';
+import { localEmbedderId } from '../src/host/vector/embedderIdentity.js';
 
 const SECRET = 'Termination letter for employee 44120, effective immediately, code RRV-9033.';
 
@@ -67,7 +68,7 @@ describe('KB-2 — the vector mirror is reachable by tenant teardown', () => {
     // The namespace the product actually writes (it folds `activeSignature` when set).
     const ns = collectionNamespace((await getCollection(tenantId, orgId, col.collectionId))!);
     const vector = buildHostSurfaceBundle({ tenantId }).db.vector;
-    const seeded = await vector.query({ namespace: ns, vector: new Array(256).fill(0.01), topK: 50 });
+    const seeded = await vector.query({ namespace: ns, vector: new Array(256).fill(0.01), topK: 50, embedderId: localEmbedderId(256) });
     expect((seeded.matches as unknown[]).length).toBeGreaterThan(0);
 
     const result = await purgeTenantVectors(tenantId);
@@ -77,7 +78,7 @@ describe('KB-2 — the vector mirror is reachable by tenant teardown', () => {
     // Probe the STORE. A post-teardown search would rebuild the namespace from the
     // durable documents (which teardown deletes separately), so asking search would
     // conflate two mechanisms; ask the vector store what it still holds.
-    const after = await vector.query({ namespace: ns, vector: new Array(256).fill(0.01), topK: 50 });
+    const after = await vector.query({ namespace: ns, vector: new Array(256).fill(0.01), topK: 50, embedderId: localEmbedderId(256) });
     const texts = (after.matches as Array<{ metadata?: { text?: string } }>).map((m) => m.metadata?.text ?? '');
     expect(after.matches as unknown[]).toEqual([]);
     expect(texts.join(' ')).not.toContain('RRV-9033');
@@ -95,7 +96,7 @@ describe('KB-2 — the vector mirror is reachable by tenant teardown', () => {
     await purgeTenantVectors(drop);
 
     const keptNs = collectionNamespace((await getCollection(keep, orgId, kept.collectionId))!);
-    const still = await buildHostSurfaceBundle({ tenantId: keep }).db.vector.query({ namespace: keptNs, vector: new Array(256).fill(0.01), topK: 50 });
+    const still = await buildHostSurfaceBundle({ tenantId: keep }).db.vector.query({ namespace: keptNs, vector: new Array(256).fill(0.01), topK: 50, embedderId: localEmbedderId(256) });
     expect((still.matches as unknown[]).length).toBeGreaterThan(0);
   });
 

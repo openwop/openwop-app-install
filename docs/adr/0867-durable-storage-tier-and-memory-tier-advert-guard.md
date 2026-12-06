@@ -136,6 +136,12 @@ and exits on failure. A bad DSN, missing extension, wrong bucket or credential
 therefore fails the new revision's startup probe, and `update-env.sh` / `deploy.sh`
 never shift traffic to it.
 
+> **CORRECTED 2026-12-03 (ADR 1225 D5, Proposed, not built):** a missing `vector`
+> extension is to be told apart from every other pgvector boot failure. It stays fatal
+> by default. With `OPENWOP_VECTOR_PG_ON_MISSING_EXTENSION=keyword` the host will boot,
+> vector calls fail typed, and the KB serves keyword search. It never falls back to the
+> memory store.
+
 **D4 — The connection budget counts every pool.** The sql and pgvector adapters
 each open their own `pg` pool, sized by `OPENWOP_SQL_PG_POOL_MAX` /
 `OPENWOP_VECTOR_PG_POOL_MAX` (default 10, as before). `preflight-deploy.sh`

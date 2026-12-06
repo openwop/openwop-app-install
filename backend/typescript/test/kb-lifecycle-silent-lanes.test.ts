@@ -191,7 +191,7 @@ describe('ADR 0643 D3 (R4 Should 2) — the media-collection bridge is a silent 
     const kb = await createCollection(tenantId, orgId, 'actor', { name: 'From media' });
     const media = await createMediaCollection(tenantId, orgId, 'Uploads', 'actor');
     for (let i = 0; i < 3; i++) {
-      const stored = await storeMediaAsset(tenantId, { contentBase64: Buffer.from(`Asset ${i} body: FlashPick robots pick frozen goods with accuracy ${i}.`).toString('base64'), contentType: 'text/plain' });
+      const stored = await storeMediaAsset(tenantId, { owner: { orgId: tenantId }, contentBase64: Buffer.from(`Asset ${i} body: FlashPick robots pick frozen goods with accuracy ${i}.`).toString('base64'), contentType: 'text/plain' });
       await createAsset({ tenantId, orgId, collectionId: media.collectionId, name: `asset-${i}.txt`, contentType: 'text/plain', sizeBytes: stored.bytes, storageRef: stored.token, serveToken: stored.token, uploadedBy: 'actor' });
     }
     delivered = [];

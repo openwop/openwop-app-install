@@ -145,7 +145,7 @@ describe('Meta ads-dispatch adapter (ADR 0167 Phase 1)', () => {
 
   it('uploads a media asset to adimages and threads the image_hash into the creative (ADR 0223 media leg)', async () => {
     const base64 = Buffer.from('png-bytes').toString('base64');
-    const { token } = await storeMediaAsset('tads', { contentBase64: base64, contentType: 'image/png' });
+    const { token } = await storeMediaAsset('tads', { owner: { orgId: 'tads' }, contentBase64: base64, contentType: 'image/png' });
     const out = await adapter('run-1').publishAd({ ...args('brief-MEDIA'), mediaAssetId: token });
     expect(out.outcome).toBe('published');
 
@@ -349,7 +349,7 @@ describe('Meta ads-dispatch adapter (ADR 0167 Phase 1)', () => {
       expect(hits.find((hit) => hit.path.endsWith('/adsets'))?.body.daily_budget).toBe(5000);
       hits = []; platformRequests.length = 0; currencyReads.length = 0;
       fixtureCurrency.value = 'BHD';
-      const { token } = await storeMediaAsset('tads', { contentBase64: Buffer.from('png').toString('base64'), contentType: 'image/png' });
+      const { token } = await storeMediaAsset('tads', { owner: { orgId: 'tads' }, contentBase64: Buffer.from('png').toString('base64'), contentType: 'image/png' });
       expect(await adapter('run-1').publishAd({ ...args('brief-currency-invalid'), mediaAssetId: token, dailyBudgetMinor: 5005 })).toEqual({ outcome: 'failed', error: 'budget_not_representable' });
       expect(hits).toHaveLength(0);
       expect(platformRequests).toHaveLength(1);

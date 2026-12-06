@@ -23,8 +23,10 @@
  * @see docs/adr/0272-sales-territory-management.md
  */
 
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
+import { fireTerritoriesDeleted } from '../../../host/territoryLifecycle.js';
 import { OpenwopError } from '../../../types.js';
 import { cleanString, cleanOpaqueToken } from '../../../host/boundedStrings.js';
 import { validateTerritoryType, validateTerritoryModel, validateTerritory, isObj, isStr, isNeStr } from './rowGuards.js';
@@ -101,9 +103,23 @@ const isActivePointer = (v: unknown): v is ActivePointer =>
 const validatePointer = (v: unknown): ActivePointer | null => (isActivePointer(v) ? v : null);
 
 const types = new DurableCollection<TerritoryType>('crm:territory-type', (t) => t.territoryTypeId, validateTerritoryType, (t) => t.tenantId);
+declareCollection('crm:territory-type', { // ADR 1169 P2
+  owner: 'territories', description: 'A territory type: name and priority', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'workspace configuration; no code deletes it' },
+});
 const models = new DurableCollection<TerritoryModel>('crm:territory-model', (m) => m.modelId, validateTerritoryModel, (m) => m.tenantId);
+declareCollection('crm:territory-model', { // ADR 1169 P2
+  owner: 'territories', description: 'A territory model: name, lifecycle state and its author', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until an archived model is purged; an erasure redacts the author' },
+});
 const territories = new DurableCollection<Territory>('crm:territory', (t) => t.territoryId, validateTerritory, (t) => t.tenantId);
+declareCollection('crm:territory', { // ADR 1169 P2
+  owner: 'territories', description: 'A territory in a model: name, type, parent, region, manager and members', tenantKey: 'indexed', pii: ['managerSubjectId', 'memberSubjectIds'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept with its model; deleted when an archived model is purged' },
+  references: [{ field: 'modelId', target: 'crm:territory-model', onDelete: 'cascade' }],
+});
 const activePointers = new DurableCollection<ActivePointer>('crm:territory-active', (p) => p.pointerId, validatePointer, (p) => p.tenantId);
+declareCollection('crm:territory-active', { // ADR 1169 P2
+  owner: 'territories', description: 'The pointer from one org to its active territory model, with an assignment version', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one pointer per org' },
+  references: [{ field: 'modelId', target: 'crm:territory-model', onDelete: 'refuse' }],
+});
 
 const nowIso = (): string => new Date().toISOString();
 // Length-prefixed composite key so ('a::b','c') and ('a','b::c') can't collide (L4).
@@ -436,7 +452,10 @@ export async function deleteArchivedModel(tenantId: string, orgId: string, model
   void actor;
   await assertModelPurgeable(tenantId, orgId, modelId); // defense-in-depth (routes.ts also gates before the child cascade)
   let removed = 0;
-  for (const t of scoped(await territories.listForTenantIndexed(tenantId), tenantId, orgId).filter((t) => t.modelId === modelId)) {
+  const doomed = scoped(await territories.listForTenantIndexed(tenantId), tenantId, orgId).filter((t) => t.modelId === modelId);
+  // ADR 1169 — referrers (dealers) clear their territoryId first, so a failure leaves the model retryable.
+  await fireTerritoriesDeleted(tenantId, orgId, doomed.map((t) => t.territoryId));
+  for (const t of doomed) {
     await territories.delete(t.territoryId);
     removed += 1;
   }

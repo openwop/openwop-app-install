@@ -35,6 +35,7 @@ import { fileURLToPath } from 'node:url';
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import { locateRepoSchemasV2Dir } from '../host/_repoPath.js';
 import { runUnderContract } from '../storage/eventEraAdapter.js';
+import { requestDbScope } from '../storage/tenantTxContext.js';
 import { projectV2RunIds, toWireRunId } from '../host/v2Ids.js';
 import { createLogger } from '../observability/logger.js';
 import { apiPathPrefixOf } from './authChallenge.js';
@@ -853,7 +854,8 @@ export function protocolVersionMiddleware(opts: ProtocolVersionOptions = {}): Re
     if (isVendorPath(path)) {
       (req as Negotiated)[MAJOR] = 1;
       // ADR 0812 P3b: vendor routes are registered unversioned; no rewrite.
-      runUnderContract(1, next);
+      // ADR 1189: the request's tenant, read lazily, and none once the response ends.
+      runUnderContract(1, next, requestDbScope(req, res));
       return;
     }
     const sharedName = isV2MountedPath(path);
@@ -941,6 +943,7 @@ export function protocolVersionMiddleware(opts: ProtocolVersionOptions = {}): Re
     // binds EVERY reader (poll, SSE, fork, replay, debug bundle); running the
     // rest of the request inside the contract's async context is what makes that
     // true without a per-call-site opt-in a v2 route could forget.
-    runUnderContract(2, next);
+    // ADR 1189: the request's tenant, read lazily, and none once the response ends.
+    runUnderContract(2, next, requestDbScope(req, res));
   };
 }

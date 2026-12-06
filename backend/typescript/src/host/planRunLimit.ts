@@ -30,6 +30,8 @@
  * limit — and ONLY from limits and credits; the feature paywall never reads it.
  */
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
+import { registerKvAgeOut } from './kvAgeOut.js';
 import { OpenwopError } from '../types.js';
 import { createLogger } from '../observability/logger.js';
 import { isBillingExemptTenant, PLAN_LIMIT_WORKFLOW_RUNS, resolvePlanLimit } from './planLimitsSeam.js';
@@ -52,6 +54,15 @@ const runMonths = new DurableCollection<RunMonthCount>(
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('runs:plan-month-count', { // ADR 1169 P2
+  owner: 'host', description: 'One tenant and UTC month: the number of workflow runs admitted against the plan run limit', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 62 },
+});
+
+// RI-11 — one row per tenant per UTC month; only the current month is ever read.
+// Aged on the last write, 62 days keeps the previous month too (a previous-month
+// row last written on its 1st is at most 61 days old on the current month's last
+// day) — the same window as `managed:plan-allowance-month`.
+registerKvAgeOut({ id: 'runs:plan-month-count', prefix: 'hostext:runs:plan-month-count:', ttlDays: 62, timestampField: 'updatedAt', acceptIndexed: true });
 
 const CAS_ATTEMPTS = 8;
 

@@ -17,7 +17,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Document, HeadingLevel, Packer, Paragraph, Table, TableCell, TableRow, TextRun } from 'docx';
-import { mammothHtmlToMarkdown, extractDocxMarkdown } from '../src/features/kb/parsers/docx.js';
+import { mammothHtmlToMarkdown, extractDocxMarkdown } from '../src/host/fileText/docx.js';
 import { createCollection, ingestDocument, getDocument, searchDetailed } from '../src/features/kb/kbService.js';
 import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { initInMemorySurfaces } from '../src/host/inMemorySurfaces.js';

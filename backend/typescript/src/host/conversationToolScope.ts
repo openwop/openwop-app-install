@@ -20,7 +20,7 @@ import { getConversationMeta, type ConversationCapabilityScope } from './convers
 import { collectConversationScopes } from './conversationScopeContributors.js';
 import { resolveCapabilityScope, isNarrowing, applyApprovalDecisions, intersectScopes } from '../features/conversation-tools/scopeResolver.js';
 import { computeCapabilityScopeStamp } from '../features/conversation-tools/capabilityScopeStamp.js';
-import type { ToolApprovalRecord } from '../features/conversation-tools/approvalLedger.js';
+import { approvalAuthorityHolds, type ToolApprovalRecord } from '../features/conversation-tools/approvalLedger.js';
 import { ledgerToScope, readApprovalStamp, withApprovalStamp, INTENT_LEDGER_APPROVALS_KEY } from '../features/intent-ledger/ledgerProjection.js';
 import { getLedger, writeLedger } from '../features/intent-ledger/ledgerStore.js';
 import type { RunRecord } from '../types.js';
@@ -144,7 +144,10 @@ export async function resolveConversationToolGate(input: ConversationToolGateInp
   const owner = meta?.ownerUserId ? { ownerUserId: meta.ownerUserId } : {};
   if (!isNarrowing(ceiling, scopeConfig)) return owner;
   const fold = input.foldApprovalsOnlyFor === undefined || input.foldApprovalsOnlyFor === meta?.ownerUserId;
-  const scope = applyApprovalDecisions(resolveCapabilityScope(ceiling, scopeConfig), fold ? approvals : []);
+  // ADR 1169 RI-12 — an approval folds only while its approver still holds the authority
+  // it spends (the approve route's own predicate, against the CURRENT owner).
+  const held = fold ? approvals.filter((a) => approvalAuthorityHolds(a, meta?.ownerUserId)) : [];
+  const scope = applyApprovalDecisions(resolveCapabilityScope(ceiling, scopeConfig), held);
   if (run && storage) {
     const md = computeCapabilityScopeStamp(run.metadata ?? {}, scope, new Date().toISOString());
     if (md) {

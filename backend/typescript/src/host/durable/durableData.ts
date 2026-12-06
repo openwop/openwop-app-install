@@ -19,6 +19,7 @@ import type {
   BundleScope, VectorSurface, SearchSurface, NoSqlSurface,
 } from '../inMemorySurfaces.js';
 import { requireDurableStorage, scanPrefix } from './durableStore.js';
+import { readEmbedderId, selectComparable } from '../vector/embedderIdentity.js';
 import { cosine, tokenize, assertSafeFilter, matchesFilter, project, applySort } from './queryHelpers.js';
 import { createLogger } from '../../observability/logger.js';
 
@@ -26,7 +27,8 @@ const log = createLogger('host.durable.data');
 const enc = encodeURIComponent;
 type Doc = Record<string, unknown>;
 
-interface VectorEntry { id: string; vector: number[]; metadata?: Record<string, unknown> }
+/** `embedderId` — ADR 1184: absent = a legacy row (see `vector/embedderIdentity.ts`). */
+interface VectorEntry { id: string; vector: number[]; metadata?: Record<string, unknown>; embedderId?: string }
 interface SearchDoc { id: string; fields: Record<string, string | number | boolean> }
 
 /**
@@ -80,18 +82,27 @@ export function createDurableVector(scope: BundleScope): VectorSurface {
   const prefix = (namespace: unknown) => `hostsurf:vector:${t}:${enc(String(namespace ?? 'default'))}:`;
   const storage = () => requireDurableStorage();
   return {
-    async upsert({ namespace, items }) {
+    async upsert({ namespace, items, embedderId }) {
       const arr = items as VectorEntry[];
-      for (const it of arr) await storage().kvSet(`${prefix(namespace)}${enc(it.id)}`, JSON.stringify(it));
+      // ADR 1184 — the CALL's embedder stamps every row; a per-item value is never trusted.
+      const eid = readEmbedderId(embedderId);
+      for (const it of arr) {
+        const row: VectorEntry = { id: it.id, vector: it.vector, metadata: it.metadata, ...(eid ? { embedderId: eid } : {}) };
+        await storage().kvSet(`${prefix(namespace)}${enc(it.id)}`, JSON.stringify(row));
+      }
       return { upserted: arr.length };
     },
-    async query({ namespace, vector, topK }) {
+    async query({ namespace, vector, topK, embedderId }) {
       const q = vector as number[];
+      const eid = readEmbedderId(embedderId);
       const entries = await listParsed<VectorEntry>(prefix(namespace), 'vector.query');
-      const results = entries.map(({ value: e }) => ({ id: e.id, score: cosine(q, e.vector), metadata: e.metadata }));
+      // A stored row with a non-string embedderId is treated as unstamped (legacy).
+      const rows = entries.map(({ value: e }) => (typeof e.embedderId === 'string' ? e : { ...e, embedderId: undefined }));
+      const { eligible, reembedNeeded } = selectComparable(rows, eid);
+      const results = eligible.map((e) => ({ id: e.id, score: cosine(q, e.vector), metadata: e.metadata }));
       results.sort((a, b) => b.score - a.score);
       const k = typeof topK === 'number' && topK > 0 ? topK : 10;
-      return { matches: results.slice(0, k) };
+      return { matches: results.slice(0, k), ...(reembedNeeded ? { reembedNeeded: true } : {}) };
     },
     async delete({ namespace, ids }) {
       let n = 0;

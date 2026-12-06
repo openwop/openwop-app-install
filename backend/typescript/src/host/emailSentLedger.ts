@@ -30,6 +30,7 @@
  * `sweepExpiredApprovalGates`.
  */
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { createLogger } from '../observability/logger.js';
 
 const log = createLogger('host.emailSentLedger');
@@ -43,6 +44,9 @@ export interface EmailSentRecord {
 }
 
 const ledger = new DurableCollection<EmailSentRecord>('email:sent', (r) => r.key);
+declareCollection('email:sent', { // ADR 1169 P2
+  owner: 'host', description: 'A send idempotency record: the provider and message id of an accepted send, keyed by tenant and a caller key that can embed a contact id or a recipient address', tenantKey: 'id-prefix', pii: ['key'], erasure: 'tenant-only', retention: { kind: 'operational', days: 30 },
+});
 
 /** The recorded accepted send for `key`, or null. */
 export function priorSend(key: string): Promise<EmailSentRecord | null> {

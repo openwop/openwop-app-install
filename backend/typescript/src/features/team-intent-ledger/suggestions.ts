@@ -12,9 +12,11 @@
  */
 import { randomUUID } from 'node:crypto';
 import { DurableCollection, hostExtStorage } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
 import { ERASED, subjectKeyForms } from '../../host/subjectErasureRedaction.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { scrubSecretShaped } from '../../host/redactSecrets.js';
 import { createLogger } from '../../observability/logger.js';
 import { OpenwopError } from '../../types.js';
@@ -53,6 +55,9 @@ declarePiiFields('teamLedger.suggestion', ['text', 'title', 'reason']);
 declarePiiFields('team-ledger:suggestions', ['text', 'title', 'reason', 'decidedBy', 'sourceAuthorUserId'], { maskGloballyByFieldName: false });
 
 const rows = new DurableCollection<DecisionSuggestion>('team-ledger:suggestions', (s) => s.suggestionId, undefined, (s) => s.tenantId);
+declareCollection('team-ledger:suggestions', { // ADR 1169 P2
+  owner: 'team-intent-ledger', description: 'A decision suggestion for a project: title, text, source, who or what suggested it, the author of the source message, status, who decided and why', tenantKey: 'indexed', pii: ['title', 'text', 'reason', 'decidedBy', 'sourceAuthorUserId', 'suggestedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the project is deleted; erasure blanks the person\'s text and decider identity' }, references: [{ field: 'projectId', target: 'projects:project', onDelete: 'cascade' }],
+});
 
 const nowIso = (): string => new Date().toISOString();
 const bound = (s: string, max: number): string => {
@@ -184,7 +189,46 @@ export async function eraseSuggestionSubject(tenantId: string, subjectKey: strin
     });
   }
 }
-export function registerSuggestionErasure(): void { registerSubjectEraser(eraseSuggestionSubject); }
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSuggestionSubject`, matched the
+ * SAME way (the tenant index; a person suggester, the source message's author, or
+ * the decider in `subjectKeyForms`, with the same best-effort read of a legacy
+ * row's source message, a read with no write).
+ *  - `teamLedgerSuggestions`: each decision suggestion the person made, that
+ *    summarised their own message, or that they decided: project, source kind,
+ *    status, when. Title and text only when they are the person's words (they
+ *    suggested it, or it summarises their message); `reason` only when they
+ *    decided. Another decider is `other-participant`.
+ * Read only.
+ */
+export async function exportSuggestionSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const out: unknown[] = [];
+  for (const s of await rows.listForTenantIndexed(tenantId)) {
+    if (s.tenantId !== tenantId) continue;
+    const suggested = s.suggestedBy.kind === 'user' && forms.has(s.suggestedBy.id);
+    const decided = s.decidedBy !== undefined && forms.has(s.decidedBy);
+    const authored = (s.sourceAuthorUserId !== undefined && forms.has(s.sourceAuthorUserId))
+      || (await legacySourceIsSubjects(s, forms));
+    if (!suggested && !decided && !authored) continue;
+    out.push({
+      suggestionId: s.suggestionId, projectId: s.projectId, sourceKind: s.source.kind, status: s.status, createdAt: s.createdAt,
+      ...(suggested ? { suggestedBy: s.suggestedBy.id } : {}),
+      ...(authored && s.sourceAuthorUserId !== undefined ? { sourceAuthorUserId: s.sourceAuthorUserId } : {}),
+      ...(suggested || authored ? { title: s.title, text: s.text } : {}),
+      ...(s.decidedBy !== undefined ? { decidedBy: decided ? s.decidedBy : 'other-participant' } : {}),
+      ...(s.decidedAt ? { decidedAt: s.decidedAt } : {}),
+      ...(decided && s.reason ? { reason: s.reason } : {}),
+    });
+  }
+  return out.length ? { teamLedgerSuggestions: out } : {};
+}
+
+export function registerSuggestionErasure(): void {
+  registerSubjectEraser(eraseSuggestionSubject);
+  registerSubjectExporter(exportSuggestionSubject, { mirrors: ['eraseSuggestionSubject'] });
+}
 
 /** ADR 0839 D2 — the project-delete cascade. */
 export async function countSuggestionsForProject(tenantId: string, projectId: string): Promise<number> {

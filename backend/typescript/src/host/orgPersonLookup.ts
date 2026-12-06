@@ -14,6 +14,7 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { readSessionSecret } from '../middleware/cookieSession.js';
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { registerKvAgeOut } from './kvAgeOut.js';
 
 /** Long enough to pick roles and press Add; short enough to bound a leaked token. */
@@ -24,6 +25,9 @@ interface UsedLookup { jti: string; tenantId: string; expiresAt: string }
 // Holds no subject (the id and an expiry only), so it is outside subject
 // erasure. Aged out once the token it burns could no longer verify anyway.
 const used = new DurableCollection<UsedLookup>('orgs:person-lookup-used', (r) => r.jti, undefined, (r) => r.tenantId);
+declareCollection('orgs:person-lookup-used', { // ADR 1169 P2
+  owner: 'host', description: 'The burned id of one single-use superadmin person-lookup token and its expiry, so the token cannot be replayed', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 1 },
+});
 registerKvAgeOut({ id: 'orgs:person-lookup-used', prefix: 'hostext:orgs:person-lookup-used:', ttlDays: 1, timestampField: 'expiresAt' });
 
 const actorHash = (subject: string): string => createHash('sha256').update(subject).digest('base64url').slice(0, 22);

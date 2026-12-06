@@ -1,6 +1,6 @@
 # ADR 1154 — Campaign Studio guided flow
 
-Status: Accepted (P1 backend records and P2 progress reads built 2026-11-21, with one P1 part still owed, the D4 channel chain step; P3, the step rail on the campaign page, built 2026-11-22 behind `campaigns.guided`, default OFF)
+Status: Accepted (P1 backend records and P2 progress reads built 2026-11-21, with one P1 part still owed, the D4 channel chain step; P3, the step rail on the campaign page, and P4, the home, built 2026-11-22 behind `campaigns.guided`, default OFF; the P5 step panels built 2026-11-27, D8 still owed; the nav entry rule moved to P6)
 
 Date: 2026-11-20. Extends `campaigns` (ADR 0200) and `campaign-orchestration`
 (ADRs 0158, 0941, 0960). Source: an in-conversation design, drawn at
@@ -110,6 +110,32 @@ through the feature surface.
 Campaigns whose channels ran before this have no `channelState`. Their Create
 and Review steps read `unknown` until a channel is run again.
 
+> **Correction, 2026-11-27 (the chain step).** Three things differ from the text
+> above, each because of what the chains and the executor are.
+> - **The node is in the channel pack**, `feature.campaign-channels.nodes.record-outcome`,
+>   not in `feature.campaign-orchestration.nodes`. A node of the orchestration
+>   pack requires the orchestration feature at run admission, and a channel
+>   chain must still run with orchestration off. The channel pack already reads
+>   the orchestration surface as optional. With orchestration off, or in a run
+>   that is not a campaign run, the node records nothing and succeeds.
+> - **A chain notes two states**: `awaiting-review` once a draft exists (a step
+>   beside the approval, feeding nothing into it, so the approval card is
+>   unchanged) and `approved` after the post-approval step has created the draft
+>   in its tool. `published` is left for D8, when something goes live.
+>   The first note feeds the second. A node with no outgoing edge is a
+>   terminal, and a run with any completed terminal ends `completed`
+>   (`inspectDisposition`), so a terminal first note would have let a rejected
+>   draft's run end `completed`. The checks caught exactly that.
+> - **A chain cannot note `rejected`.** A rejected `core.approvalGate` fails the
+>   run, and a chain has no step that runs after a failure. So the read does
+>   two things. The fold treats `awaiting-review` as a waiting decision only
+>   while a review is in fact waiting; with none waiting the step is in
+>   progress. And the per-campaign detail checks each unsettled note against its
+>   own run (one point read per channel) and names the channels whose run ended:
+>   `rejected` when the run failed with `approval_rejected`, `stopped` otherwise.
+>   The home list does not make that read, so it shows such a campaign as in
+>   progress, and the `redo-rejected` next action is not reached from a chain.
+
 ### D5 — Approvals carry the campaign
 
 `ReviewRequest` gains an optional `campaignId`, and `listReviews` gains a
@@ -154,6 +180,54 @@ This depends on publishing an approved channel draft, which is on
 Launch step ships as preflight plus an honest launch state. Social posts never
 publish (ADR 0953); the step says they are handed to the user.
 
+> **Correction, 2026-11-27 (D8 built).** Three parts of D8 did not survive the
+> code read.
+>
+> - **There is no publish step to call, and a run may not publish or send.**
+>   Every channel chain already runs its post-approval step inside the channel
+>   run, and each one makes a draft: a draft CMS page, draft email campaigns,
+>   PAUSED platform ad objects, managed creative briefs, a social calendar
+>   document. The cms and email surfaces deliberately let a run draft and
+>   submit, never publish or send (`cms/surface.ts`, `email/surface.ts`). So
+>   launch publishes and sends **through the review a person decides**:
+>   `launch-pages` submits each drafted landing page for review (in the CMS,
+>   approving a submitted page publishes it), and `launch-emails` submits each
+>   draft email campaign for send review marked `sendOnApproval`. That flag is
+>   new (user decision, 2026-11-27: "Launch should also publish landing pages
+>   and send emails"): approving such a review also sends the campaign, through
+>   the same `assertSendAllowed` → brokered connection → `sendCampaign` path as
+>   the Send button, under the approver's own connection. The flag is part of
+>   the review digest and the card says so, so the approver approves a send
+>   they were shown. A send that cannot happen leaves the campaign `approved`
+>   for a person to send from Email. The run does not wait on these reviews:
+>   nothing resumes a run on a content or email decision, and adding that
+>   would reverse the same design choice. Social posts stay a document to post
+>   (ADR 0953).
+> - **Not an `AUTOPILOT_STAGES` entry.** A stage is started by the autopilot
+>   spine, and the spine completes as soon as the drafting stage starts, days
+>   before any draft is approved. Launch is a person's decision at the Launch
+>   step. It is its own chain, `campaign-studio.campaign-launch` (in the
+>   autopilot chain pack, 0.3.0), started by `POST
+>   …/campaign-autopilot/campaigns/:id/go-live` the way the spine is started:
+>   tagged by the one tag writer (role `stage`), one live launch run per
+>   campaign, refused typed `launch_not_ready` with its blockers.
+> - **Turning ads on is the only spend step, and it is gated twice.** The chain
+>   is `launch-check` (read), `launch-ads`, `launch-pages`, `launch-emails`,
+>   then `mark-active`.
+>   `launch-ads` calls `ctx.ads.setDeliveryStatus(active)`, which the adapter
+>   gates as `ads.launch`: caps first, then the spend approval (approval by
+>   default). The run waits on that approval. The live status writer is still
+>   not sandbox-verified, so today every ad reads `unsupported` and stays
+>   paused, and the step reports it (`notActivated`). A refusal or failure fails
+>   the step, so the campaign is not marked active. `mark-active` is the only
+>   writer of `status: 'active'` besides the status menu, and the surface allows
+>   it only from the launch run.
+>
+> A channel no run has recorded (D4) does not block: the plan cannot tell it
+> from an approved one, so it shows as `unknown`. D4's `published` state is
+> still unwritten, because publishing happens at a review, not in the run. The
+> frontend (the Launch step's button and plan) lands after P5.
+
 ### D9 — Routes, navigation and the toggle
 
 - Workspace routes are `/campaign-studio/campaigns/:campaignId/:step`, with no
@@ -177,6 +251,14 @@ No new chat surface and no new agent. Buttons deep-link the one chat with
 tool returns the same read as the route, through one shared helper, and returns
 nothing without an acting user. One of the two agents both labelled "Campaign
 Strategist" is relabelled.
+
+> **Decided 2026-11-26 (user).** The orchestrator
+> (`vendor.openwop-app.campaign-orchestration.agents`) keeps "Campaign
+> Strategist". The canvas author (`vendor.openwop-app.campaign-studio.agents`,
+> agent `default`) is now "Campaign Planner", pack 1.2.1. Its agent id, prompt
+> file name and tools are unchanged, so deep links and saved lineups still
+> resolve. `backend/typescript/test/agent-pack-labels-unique.test.ts` refuses a
+> shared label across every vendored agent pack.
 
 ## Corrections to the design
 
@@ -212,7 +294,7 @@ to the existing console (`campaigns`) and campaign-scoped work belongs to
 | 1 | Feature package | Extends `campaigns` (home, shell) and `campaign-orchestration` (read, write-back, preflight). Touches `campaign-brief`, `campaign-channels`, `campaign-intel`, `campaign-autopilot` and `host/reviewProjection.ts`. No new package. |
 | 2 | Toggle | Sub-toggle `campaigns.guided`, off, tenant. No other new id. |
 | 3 | Workflow surface | One new op, `recordChannelOutcome`, on `ctx.features['campaign-orchestration']`. |
-| 4 | Node pack | The op's node in `feature.campaign-orchestration.nodes`; chain pack bumps for `campaign-channels`, `campaign-brief` and `campaign-autopilot`. |
+| 4 | Node pack | The op's node (in `feature.campaign-channels.nodes`, see the D4 correction); chain pack bumps for `campaign-channels`, `campaign-brief` and `campaign-autopilot`. |
 | 5 | Chat | Existing tools; `.status` returns the D1 read. A row in `docs/steward/LLM-EXCHANGE-AUDIT.md`. |
 | 6 | Agent pack | None new. One label change. |
 | 7 | Public surface | None. |
@@ -242,7 +324,7 @@ P1–P2 and P3 can run in parallel once the shape of the P2 read is fixed.
 | Decision | Built in P1 (2026-11-21) | Still owed |
 |---|---|---|
 | D3 | `POST …/campaign-studio/campaigns` creates a brief and its draft campaign together; `POST …/campaigns/for-brief` creates or returns the campaign for an existing brief; brief research runs carry the campaign run tag with role `brief`. The existing brief route is unchanged. | — |
-| D4 | `channelState` on the campaign row; `recordChannelOutcome` on the workflow surface. The campaign and run id come from the run tag only, never from an argument; the same run and state writes nothing. | No chain calls it yet. The channel chains are also edited by the unmerged channel-publish work, so the node and the chain step follow that. |
+| D4 | `channelState` on the campaign row; `recordChannelOutcome` on the workflow surface. The campaign and run id come from the run tag only, never from an argument; the same run and state writes nothing. | Built 2026-11-27, after channel publish landed (#6200): the `record-outcome` node and two steps in each of the five channel chains. See the correction under D4. `published` waits for D8. |
 | D5 | `campaignId` on `ReviewRequest`; `GET /reviews?campaignId=`. A workflow gate takes its id from the run tag. `creative-publish-review` stores it. A `campaign-spend` approval stores it when a campaign run's policy asked for it, or when a reallocation plan was made for one campaign (added 2026-11-21; a label only, never part of the spend key). | A `campaign-spend` approval raised outside a campaign run (the threshold gate, brand compliance, audience upload) carries none: that code knows only the brief. |
 | D6 | `runPreflight` lives in `campaign-orchestration`; `GET …/campaigns/:id/preflight` works with autopilot off; autopilot re-exports it. See the correction under D6. | — |
 | D7 | `campaignId` on `/anomalies`, `/overview` and `/reallocations`. On `/attribution` it keeps only that campaign's row, after the whole client's join (added 2026-11-21); the client-level sections are unchanged. | — |
@@ -262,6 +344,17 @@ change a step. Measure detail stays with the campaign-intel routes.
 
 Until a channel chain calls `recordChannelOutcome` (owed from D4), the Create
 step reads `not-started` for a draft campaign and `unknown` for a finalized one.
+
+**D4 chain step (built 2026-11-27).** Node pack `feature.campaign-channels.nodes`
+1.21.0 adds `record-outcome`; chain pack `campaign-channels` 1.6.0 calls it twice
+in each channel chain. `progress.ts` gains the `channelRuns` detail and the
+waiting rule in the fold. A campaign whose channels ran before this still reads
+`unknown` or `not-started` on Create until a channel runs again.
+
+Tests: the node cases in `adr1154-p1-campaign-records.test.ts`, the notes in
+`campaign-channels-publish-after-approval.test.ts` (each chain, approve, reject
+and skipped), the chain shape in `campaign-channels.test.ts`, and the fold and
+detail cases in `adr1154-p2-campaign-progress.test.ts`.
 
 Tests: `backend/typescript/test/adr1154-p2-campaign-progress.test.ts` (13 cases).
 Sabotage-witnessed red on four mechanisms: the other-client brief rule, the
@@ -294,6 +387,114 @@ two-toggle rule and the step-only sections.
 Not in P3: the home, the nav entry rule and the tour (P4); no browser pass yet
 (P6).
 
+**P4 (built 2026-11-22).** Behind the same sub-toggle. With `campaigns.guided`
+and `campaign-orchestration` both on, `/campaign-studio` is the home and not six
+tabs:
+
+- **The home** (`features/campaigns/CampaignStudioHome.tsx`) is one read,
+  `getCampaignHome`. It shows what needs the user (linked to Review, with the
+  inbox link), each campaign on its six steps with the server's states and a
+  Next link, briefs that have no campaign yet, and the Library. A section the
+  server calls `unknown` is drawn as a failure with a retry, and a failed read is
+  a failure, never an empty home.
+- **The Library** is projected from the same hub routes the tabs are, plus Brand,
+  Clients and team, Connections, and Personas (a tab of the brief page, linked as
+  `/campaign-brief?tab=personas` when that page is one of the hub's routes).
+- **Wrong-target links.** The brief's "Finalized" chip opens the campaign. The
+  brief's knowledge "Manage" link is shown to admins only. On Launch, creative
+  briefs open the Creative Briefs page, where an approved draft becomes managed
+  briefs (ADR 1020 D14), and carry no link when that feature is off. Social
+  posts still open Documents; which surface holds them was not re-read here.
+- **The tour runs in both modes.** Its three brief steps now run on
+  `/campaign-brief`, the brief's own page, which has the form whether
+  `/campaign-studio` is the hub or the home. Its last step targets the Campaigns
+  tab in the hub and the campaigns list on the home. Cost: the recorder no longer
+  maps a click on the brief form inside the hub's first tab to these actions.
+
+Tests: `features/campaigns/__tests__/campaignStudioHome.test.tsx`,
+`features/campaign-brief/__tests__/knowledgeBinding.test.tsx`, the launch case
+in `campaignGuidedFlow.test.tsx`, and the both-modes block in
+`walkthroughs/__tests__/walkthroughCoverage.test.ts`.
+
+> **Correction (P4, 2026-11-22) — two P4 parts moved.**
+> - **The nav entry rule moves to P6.** D9 says the entry shows whenever any
+>   campaign feature is on. Today the entry is gated on `campaigns` alone, and
+>   with `campaigns` off each campaign feature keeps its own Marketing entry
+>   (ADR 0200, `hiddenWhenFeature`). Showing the hub entry beside those would
+>   list every campaign feature twice. The rule only makes sense once the hub is
+>   the default and the standalone entries retire, which is P6, where the pinned
+>   hub tests change on purpose.
+> - **The agent label (D10) is not in P4.** Two agent packs label their agent
+>   "Campaign Strategist" (`vendor.openwop-app.campaign-orchestration.agents`
+>   and `vendor.openwop-app.campaign-studio.agents`). Which one keeps the name is
+>   still the open question below, and the change is a pack edit, not a frontend
+>   one. It ships as its own change once that is answered.
+
+Not in P4: no browser pass yet (P6).
+
+**P5, the step panels (built 2026-11-27).** Behind the same sub-toggle; no
+backend change. Each step address draws its own panel from the progress read:
+
+- **Review** (`CampaignReviewsSection.tsx`): the review queue filtered by
+  campaign (`GET …/reviews?campaignId=`, D5) on the shared `ReviewCard`, decided
+  through the shared review store, as the inbox and the board lane do. After a
+  decision the list and the campaign's steps are read again. Loading, a failed
+  read and "nothing is waiting" are each said.
+- **Create** (`CreateBoard`): one row per enabled channel with the state its
+  chain recorded (D4), a link to Review for a waiting draft and to the run. A
+  run that ended before approval (`detail.channelRuns`) shows `Rejected` or
+  `Stopped before approval` in place of the stale state. The field is optional,
+  so the board also draws against a server that predates it.
+- **Launch** (`PreflightChecklist`): the D6 checklist from the progress read,
+  shown when the autopilot section is not on the page. Autopilot draws the same
+  checklist beside its launch action, so the two are never shown together.
+- **Brief** (`BriefStepLinks`): what the brief still lacks, each item linked to
+  its section of the brief page. The brief page now focuses a section named in
+  the URL hash (`#product`, `#audience`, `#channels`, `#messaging`).
+- **Measure**: the reallocation plans panel takes a `campaignId` (D7) and shows
+  only this campaign's plans, with its existing approve action.
+
+Tests: `features/campaign-orchestration/__tests__/campaignStepDepth.test.tsx`.
+
+Not in P5 yet: D8 (launch as a run). No browser pass yet (P6).
+
+### D8 backend (2026-11-27)
+
+| Part | Where | Test |
+|---|---|---|
+| Launch plan, go-live start | `features/campaign-autopilot/golive.ts`, `routes.ts` (`GET …/launch-plan`, `POST …/go-live`) | `adr1154-d8-launch-run.test.ts` |
+| Surface ops `launchPlan`, `markLaunched` | `features/campaign-autopilot/surface.ts` | same |
+| Nodes `launch-check`, `launch-ads`, `launch-pages`, `launch-emails`, `mark-active` | `feature.campaign-autopilot.nodes` 1.3.0 | same |
+| Surface reads `cms.listPagesCreatedBy`, `email.listCampaignEmails`; `autopilot.campaignRunIds` | `cms/surface.ts`, `email/surface.ts`, `campaign-autopilot/surface.ts` | same |
+| Send on approval (`emailSend.sendOnApproval`, in the review digest) | `email/sendApproval.ts`, `EmailSendReviewContext.tsx` | `adr1154-d8-email-send-on-approval.test.ts` |
+| Chain `campaign-studio.campaign-launch` | `core.openwop.workflows.campaign-autopilot` 0.3.0 | same |
+| Action classes (`launch-ads` is `ads.launch`) | `host/autonomyPolicy/actionClasses.ts` | same |
+
+Not in it: the Launch step's frontend (after P5), and a run that waits on the
+page and email reviews (see the D8 correction).
+
+#### Correction 2026-12-04 — the first browser pass (production)
+
+A walkthrough on app.openwop.dev (Campaign Studio QA-CC workspace,
+`campaigns.guided` set to Beta host-wide that day by the user's decision) took
+one new campaign from Brief to Review. It found five defects; four are fixed
+here and the fifth by the D8 backend (#6486).
+
+| # | What the pass saw | Cause | Fix |
+|---|---|---|---|
+| 1 | The Brief step stayed "In progress" with "Confirm the brief", and no screen could confirm one | `briefStep` waits for `status: 'confirmed'`; only seeds and API callers ever set it | The brief page offers **Confirm brief** when the step's rule is otherwise met (validated, a current approved kernel, none waiting, no unsaved edits). It confirms through the existing update path, which pins the confirmed revision. The step links to it (`#confirm`). **Decision:** finalizing does NOT count as confirming. Confirming is the one explicit act that pins the approved revision, and a finalized brief can still be edited back to draft. |
+| 2 | "Approve the message" opened a Brief step with nothing to approve | The kernel's approval was drawn only in the inbox and the chat | While the Brief step needs a decision, it draws the same review cards the Review step draws (`CampaignReviewsSection`) |
+| 3 | The approval card's Preview, on the Review step and in chat, read "Linked artifact: <id>" | A gate review's only asset is its gate-preview binding, with no content, and `ReviewCard` previewed assets only | `ReviewCard` renders `GateEvidence` (the inbox card's component) for an artifact-only review, in place of the blind Preview (ADR 0600 §2: one component) |
+| 4 | A campaign finalized minutes earlier showed "drafts were made before drafts were recorded" on Create | `createStep` treated *any* finalized campaign with no outcome as predating D4, and finalizing is how every campaign is made | Unknown only when finalized before `CHANNEL_OUTCOMES_RECORDED_SINCE` (2026-12-01T12:00Z; D4 reached main 2026-11-30T18:51Z via #6308, and that night's deploy shipped it). It is a constant, so the fold stays pure. |
+| 5 | Go live: "The launch plan could not be loaded." | The D8 frontend (`7968eab61a`) shipped before its backend: no `/launch-plan` or `/go-live` route exists on main | **Fixed by the D8 backend (PR #6486), merged into this branch** — the `/launch-plan` and `/go-live` routes above. |
+
+Tests: `backend/typescript/test/adr1154-p2-campaign-progress.test.ts` (D4
+zero-runs case and its boundary),
+`frontend/react/src/features/campaign-brief/__tests__/briefConfirm.test.tsx`,
+`frontend/react/src/features/campaign-orchestration/__tests__/campaignStepDepth.test.tsx`
+(the Brief confirm link and in-place approval), and
+`frontend/react/src/chat/reviews/__tests__/reviewCardGateArtifact.test.tsx`.
+
 ## Risks
 
 - **Pinned tests.** `adr0200-campaign-hub.test.ts`, `adr0145-rehoming.test.ts`,
@@ -316,4 +517,4 @@ Not in P3: the home, the nav entry rule and the tour (P4); no browser pass yet
       `campaign-ops`, whose `campaignId` is optional?
 - [ ] `GET /pacing` and `/forecast`: whether they already filter by campaign was
       not read. Check in P1.
-- [ ] Which agent keeps the "Campaign Strategist" label (D10).
+- [x] Which agent keeps the "Campaign Strategist" label (D10). The orchestrator; see the note under D10.

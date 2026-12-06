@@ -10,6 +10,7 @@
  */
 import { createHash } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { egressLedgerKey, priorSend, recordSend, releaseSend, reserveSend } from '../../host/egressSentLedger.js';
 import { createLogger } from '../../observability/logger.js';
@@ -33,6 +34,9 @@ export function setMessagingTransport(t: OutboundTransport | null): void { trans
 /** The connection↔channel pairing `/pair` establishes, so async results route back. */
 export interface Pairing { connectionId: string; provider: OutboundProvider; channelId: string; linkedAt: string }
 const pairings = new DurableCollection<Pairing>('connections:pairing', (p) => p.connectionId);
+declareCollection('connections:pairing', { // ADR 1169 P2
+  owner: 'connections', description: 'The chat channel a messaging connection is paired with for replies; a direct-message channel id is a person chat id or phone number; it carries no tenant id and is reached through its connection', tenantKey: 'host-global', pii: ['channelId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until unpaired; deleted when its connection is revoked or erased' }, references: [{ field: 'connectionId', target: 'connections:connection', onDelete: 'cascade' }],
+});
 // CHAN-F19 #10 — a DM pairing's `channelId` is a person's chat id or phone number. The
 // subject's own connections lose it on erasure (`purgeConnectionChildren`).
 declarePiiFields('connections:pairing', ['channelId'], { maskGloballyByFieldName: false });

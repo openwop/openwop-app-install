@@ -20,12 +20,14 @@
  * (feature.documents.nodes). Bytes are durable in `documents:version.content`.
  */
 
+import { assetTokensInText } from '../../host/assetServePath.js';
 import { notifyDocumentVersionAdded } from '../../host/documentVersionObservers.js';
 import { resolveCanvasTypeAccess } from '../../host/canvasTypeOwnership.js';
 import type { ToggleSubject } from '../../host/featureToggles/types.js';
 import { randomUUID } from 'node:crypto';
 import { insertOwnedOrConflict } from '../../host/ownedInsert.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { resolveSubjectOrg } from '../../host/subjectOrgScope.js';
 import type { Subject, SubjectKind } from '../../host/subject.js';
@@ -33,7 +35,7 @@ import { getUser } from '../users/usersService.js';
 import { getRosterEntry } from '../../host/rosterService.js';
 import { getSeedTemplate } from './seedTemplates.js';
 import { renderMarkdownToPdf, renderMarkdownToPptx, renderMarkdownToCsv, renderMarkdownToDocx, renderMarkdownToEpub, renderMarkdownToOdt, renderMarkdownToLatex, probeImageDims, type ExportImageResolver } from './render.js';
-import { resolveMediaAsset, storeMediaAsset } from '../../host/inMemorySurfaces.js';
+import { mediaOwnerOf, resolveMediaAsset, storeMediaAsset } from '../../host/inMemorySurfaces.js';
 import * as mediaStorage from '../media/mediaStorage.js';
 import { createAsset } from '../media/mediaService.js';
 import { assertNoRetentionHold } from '../../host/retentionHold.js';
@@ -190,6 +192,9 @@ const MAX = {
 } as const;
 
 const docs = new DurableCollection<DocumentRecord>('documents:doc', (d) => d.documentId);
+declareCollection('documents:doc', { // ADR 1169 P2
+  owner: 'documents', description: 'One business document of an org: kind, format, title, status, current and approved version, optional owner subject, template and provenance', tenantKey: 'field', pii: ['createdBy', 'updatedBy', 'ownerSubject', 'provenance'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'org content, kept until the document is deleted' }, references: [{ field: 'templateId', target: 'documents:template', onDelete: 'keep' }, { field: 'promotedCanvasId', target: 'canvas', onDelete: 'keep' }],
+});
 
 /** ADR 0838 A2 — test seam: runs between a document writer's read and its swap,
  *  so a witness can interleave a second writer deterministically (the in-memory
@@ -230,6 +235,9 @@ export async function _putDocumentForTest(d: DocumentRecord): Promise<void> {
 }
 
 const versions = new DurableCollection<DocumentVersion>('documents:version', (v) => v.versionId);
+declareCollection('documents:version', { // ADR 1169 P2
+  owner: 'documents', description: 'One immutable version of a document: its content, rendered media tokens per format and who produced it', tenantKey: 'field', pii: ['content', 'producedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the current and approved versions are kept with the document; older versions are aged out by the operator retention window' }, references: [{ field: 'documentId', target: 'documents:doc', onDelete: 'cascade' }],
+});
 
 /** Test seam — write a version row in a LEGACY shape (e.g. a pre-WF-DOC-4 row
  *  with `renderedMediaToken` but no `renderedTokens` map) so migration-honoring
@@ -238,6 +246,9 @@ export async function _putVersionForTest(v: DocumentVersion): Promise<void> {
   await versions.put(v);
 }
 const templates = new DurableCollection<DocumentTemplate>('documents:template', (t) => t.templateId);
+declareCollection('documents:template', { // ADR 1169 P2
+  owner: 'documents', description: 'One document template of an org: generator prompt body, parameter spec, output schema, bound artifact type and catalog origin', tenantKey: 'field', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'org content, kept until the template is deleted' },
+});
 // ADR 0056 — deterministic (tenant,org,canvas) → documentId mapping so re-materializing
 // a canvas updates its document (a new version) rather than spawning duplicates.
 /** WF-DOC-7 — `tenantId` is a REAL field on the row. It used to live only
@@ -248,6 +259,9 @@ const templates = new DurableCollection<DocumentTemplate>('documents:template', 
  *  remain field-less and teardown-invisible — additive fix, no backfill: the
  *  stale-mapping self-heal on read tolerates a missing/purged mapping. */
 const canvasMap = new DurableCollection<{ key: string; tenantId?: string; documentId: string }>('documents:canvasmap', (m) => m.key);
+declareCollection('documents:canvasmap', { // ADR 1169 P2
+  owner: 'documents', description: 'The mapping from one (org, canvas) to the document it was materialized into, so a re-materialization adds a version instead of a new document', tenantKey: 'field', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept while the canvas exists; deleted with its document' }, references: [{ field: 'documentId', target: 'documents:doc', onDelete: 'cascade' }],
+});
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
 
@@ -330,6 +344,22 @@ export async function getDocumentByIdForTenant(tenantId: string, documentId: str
 /** All documents in a tenant, ACROSS orgs — for the cross-source artifact Library
  *  (ADR 0083). Access is enforced PER-ORG by the caller (artifactProjection.listArtifacts),
  *  never trusted here. */
+/** ADR 1211 D6 — every asset token a tenant's document versions show (the rendered
+ *  tokens and the tokens in each version's content), with the document's org and
+ *  owner subject: the owner backfill's `refs` source for documents. */
+export async function* assetOwnerRefsOfDocuments(tenantId: string): AsyncIterable<{ token: string; orgId: string; ownerSubject?: { kind: string; id: string } }> {
+  for (const d of await listDocumentsForTenant(tenantId)) {
+    const owner = { orgId: d.orgId, ...(d.ownerSubject ? { ownerSubject: d.ownerSubject } : {}) };
+    for (const v of await versions.listByPrefix(`${d.documentId}:`)) {
+      if (v.tenantId !== tenantId) continue;
+      const tokens = new Set<string>(assetTokensInText(v.content ?? ''));
+      if (v.renderedMediaToken) tokens.add(v.renderedMediaToken);
+      for (const r of Object.values(v.renderedTokens ?? {})) if (r?.token) tokens.add(r.token);
+      for (const token of tokens) yield { token, ...owner };
+    }
+  }
+}
+
 export async function listDocumentsForTenant(tenantId: string): Promise<DocumentRecord[]> {
   return (await docs.list()).filter((d) => d.tenantId === tenantId);
 }
@@ -554,6 +584,11 @@ export async function deleteDocument(tenantId: string, orgId: string, documentId
     const { purgeLinksForResource } = await import('../sharing/sharingService.js');
     await purgeLinksForResource(tenantId, 'document', documentId);
   } catch { /* best-effort cascade — the link resolves 404 regardless */ }
+  // ADR 1169 — the canvas→document mapping rows that point here. The key is
+  // `${tenantId}:${orgId}:${canvasId}`, so this org's rows are one prefix scan.
+  for (const m of await canvasMap.listByPrefix(`${tenantId}:${orgId}:`)) {
+    if (m.documentId === documentId) await canvasMap.delete(m.key);
+  }
   return docs.delete(documentId);
 }
 
@@ -998,7 +1033,7 @@ export async function renderDocument(tenantId: string, orgId: string, documentId
   // canonical shareable rep) stays a durable library asset with the stamped
   // version pointer, exactly as before.
   if (EXPORT_FORMATS.has(format)) {
-    const scratch = await storeMediaAsset(tenantId, { contentBase64: bytes.toString('base64'), contentType: spec.contentType, ttlSeconds: EXPORT_TTL_SECONDS });
+    const scratch = await storeMediaAsset(tenantId, { contentBase64: bytes.toString('base64'), contentType: spec.contentType, ttlSeconds: EXPORT_TTL_SECONDS, owner: mediaOwnerOf(tenantId, { orgId, ownerSubject: doc.ownerSubject }) }); // ADR 1211 D4
     return { versionId: version.versionId, format, renderedMediaToken: scratch.token, url: mediaStorage.serveUrl(scratch.token), sizeBytes: scratch.bytes };
   }
   // WF-DOC-4 — a LEGACY pdf stamp (pre-`renderedTokens` rows): honor the
@@ -1008,7 +1043,7 @@ export async function renderDocument(tenantId: string, orgId: string, documentId
   if (format === 'pdf' && version.renderedMediaToken && !version.renderedTokens?.pdf) {
     return { versionId: version.versionId, format, renderedMediaToken: version.renderedMediaToken, url: mediaStorage.serveUrl(version.renderedMediaToken), sizeBytes: bytes.byteLength };
   }
-  const stored = await mediaStorage.put(tenantId, { contentBase64: bytes.toString('base64'), contentType: spec.contentType });
+  const stored = await mediaStorage.put(tenantId, { contentBase64: bytes.toString('base64'), contentType: spec.contentType, owner: mediaOwnerOf(tenantId, { orgId, ownerSubject: doc.ownerSubject }) }); // ADR 1211 D4
   const safeName = (doc.title.replace(/[^\w .-]/g, '_').slice(0, 120) || 'document');
   await createAsset({
     tenantId, orgId, name: `${safeName}.${spec.ext}`, contentType: spec.contentType,

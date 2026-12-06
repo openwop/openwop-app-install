@@ -42,6 +42,7 @@ import type { Storage } from '../src/storage/storage.js';
 import type { IdempotentClaim } from '../src/host/idempotentResponse.js';
 import type { RunRecord, InterruptRecord, WebhookSubscriptionRecord } from '../src/types.js';
 import { workspaceEtag } from '../src/host/workspaceStore.js';
+import { registerAdr1194LedgerCases } from './support/adr1194LedgerCases.js';
 
 // Skip the entire file when Docker isn't reachable. testcontainers does
 // its own probe at container-start time, so we replicate the check at
@@ -323,7 +324,7 @@ describe('Postgres parity (real DB): idempotency — INSERT-ON-CONFLICT-RETURNIN
  * proves the DDL applies, not that the claim is atomic.
  */
 describe('Postgres parity (real DB): ADR 0549 idempotency ledger — tenant isolation', () => {
-  const ENDPOINT = 'POST:/v1/runs';
+  const ENDPOINT = 'POST:/runs'; // an opaque ledger namespace at this layer (ADR 1194: the canonical id)
   const digest = 'd'.repeat(64);
 
   it.skipIf(skipNoDocker)('the same key in two tenants yields two independent claims', async () => {
@@ -587,7 +588,7 @@ describe('Postgres parity (real DB): tenant cascade DELETE', () => {
  * claim itself), so this is the only honest coverage of it.
  */
 describe('Postgres parity (real DB): ADR 0549 P1 lease, reclaim and CAS', () => {
-  const ENDPOINT = 'POST:/v1/runs';
+  const ENDPOINT = 'POST:/runs'; // an opaque ledger namespace at this layer (ADR 1194: the canonical id)
   const digest = 'f'.repeat(64);
   const t0 = '2026-05-18T10:00:00.000Z';
   const afterLease = '2026-05-18T10:05:00.000Z';
@@ -1001,4 +1002,15 @@ describe('Postgres parity (real DB): ADR 1114 request retirement — jsonb merge
     expect((await s.getNotification(`${t}-d`))?.metadata?.resolution).toBeUndefined();
     expect(await s.resolveRequestNotifications({ tenantId: t, runId: 'run-1', resolution: { state: 'run-ended', at } })).toBe(0);
   });
+});
+
+/**
+ * ADR 1194 I1 — the dual-read ledger on a REAL Postgres: the claim is one
+ * transaction under `pg_advisory_xact_lock` (partition 4), a pre-I1 row is seen
+ * as replay / mismatch / in-flight, a canonical (I2-written) row is honoured,
+ * and complete / release / the run-create commit address `claimedAs`. The same
+ * case list runs on SQLite in `adr1194-i1-idempotency-dual-read.test.ts`.
+ */
+describe('Postgres parity (real DB): ADR 1194 I1 dual-read ledger', () => {
+  registerAdr1194LedgerCases('postgres', () => storage!, skipNoDocker);
 });

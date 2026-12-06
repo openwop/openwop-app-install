@@ -42,7 +42,130 @@
  * pub/sub (Postgres LISTEN/NOTIFY; in-process emitter on sqlite).
  */
 
-import type { Storage } from '../storage/storage.js';
+import type { KvWriteMeta, Storage } from '../storage/storage.js';
+import { createLogger } from '../observability/logger.js';
+import { checkValueSchema, observeReadSchema } from './hostExtSchema.js';
+
+const capLog = createLogger('hostext.value-cap');
+
+/**
+ * ADR 1180 (plan DOC-10 / BLOB-9) — the per-value size cap at the write seam.
+ *
+ * No single `host_ext_kv` value should exceed 256 KB: a feature-store row is read
+ * whole on every `get()` and every `list()`, so one large value taxes every scan of
+ * its namespace, and bytes belong in the blob store. `put`, `putIfAbsent` and
+ * `compareAndSwap` measure the serialized row (UTF-8 bytes of the JSON) BEFORE any
+ * write, marker included, and act by MODE:
+ *
+ *  - `enforce` — throw `HostExtValueTooLargeError`; nothing is written. The default
+ *    ONLY under the test runner (`NODE_ENV=test` or `VITEST` set), so a new
+ *    over-cap writer fails in the suite that exercises it rather than in a live
+ *    install. A route that lets the throw escape answers HTTP 413
+ *    `hostext_value_over_cap` (`middleware/errorEnvelope.ts`), never a generic 500.
+ *  - `warn` — log `hostext_value_over_cap` (namespace, bytes, cap; never content)
+ *    and write anyway. The default EVERYWHERE ELSE (dev, e2e, staging,
+ *    production): live installs already hold such rows, and a large user write in
+ *    a dev server must not turn into a failure the test suite never saw. The line
+ *    is rate-limited to one per namespace per 5 minutes and carries `suppressed`
+ *    (how many over-cap writes it stood for since the last line); an EXEMPT
+ *    namespace logs at debug, since its large rows are known and expected.
+ *  - `off` — no check.
+ *
+ * `OPENWOP_HOSTEXT_VALUE_CAP_MODE` overrides the mode and
+ * `OPENWOP_HOSTEXT_VALUE_CAP_BYTES` the cap (a positive integer; anything else
+ * keeps 262144). Both are read on every write, so a test can flip them.
+ *
+ * The namespaces in `HOSTEXT_VALUE_CAP_EXEMPT` are KNOWN to store larger values by
+ * design today (each accepts, at its own validated limit, more than 256 KB); they
+ * never throw and log at debug in `warn` mode. The list is shrink-only (`adr1180-value-cap.test.ts`): moving a namespace's
+ * bytes to the blob store removes its row; nothing new is added to escape the cap.
+ */
+export const HOSTEXT_VALUE_CAP_DEFAULT_BYTES = 256 * 1024;
+
+export const HOSTEXT_VALUE_CAP_EXEMPT: ReadonlyMap<string, string> = new Map([
+  ['media:bytes', 'uploaded media bytes as base64 (media routes accept OPENWOP_MAX_UPLOAD_DECODED_BYTES, megabytes)'],
+  ['media:asset', 'the legacy token-keyed byte rows share this prefix (inMemorySurfaces._legacyMediaBytes, base64 contentBase64)'],
+  ['brand:asset-slot', 'brand asset bytes as base64, up to 512 KB decoded (brandAssets MAX_ASSET_BYTES)'],
+  ['brand:font', 'font files as base64, up to 2 MiB decoded (brandFonts MAX_FONT_BYTES)'],
+  ['cad:mesh', 'mesh files as base64, up to 4 MiB decoded (meshAssets MAX_MESH_BYTES)'],
+  ['campaign-ops:intake-bytes', 'collaborator-supplied files as base64, up to an 8 MiB request (intake INTAKE_MAX_REQUEST_BYTES)'],
+  ['agent:eval-suite', 'eval suites up to 512 KB of JSON (evals/suiteStore MAX_SUITE_BYTES)'],
+  ['cms:page', 'page sections up to 975 kB (cmsService PAGE_SECTIONS_MAX_BYTES)'],
+  ['cms:pageversion', 'a snapshot of a cms:page, so as large as the page'],
+  ['cms:sharedsection', 'one CMS section with its locale overlays; a scheduleSim section is allowed 850,000 bytes base and overlays together (designSections DESIGN_MAX.simSectionBytes), and a page that uses it may reach 975 kB (cmsService PAGE_SECTIONS_MAX_BYTES)'],
+  ['runartifact', 'inline run artifacts up to 1 MB (runArtifactStore MAX_INLINE_BYTES)'],
+  ['documents:version', 'a document revision holds its full content, up to 1,000,000 characters (documentsService MAX.contentBytes, checked by boundString as string length)'],
+  ['kb:document', 'a knowledge document holds its full source text, up to 400,000 characters (kbService MAX.text), plus an enrichment cache of up to 1000 prefixes of 400 characters each (MAX.chunksPerDoc x MAX_PREFIX_CHARS)'],
+  ['roster', 'a roster entry carries its avatar as a data URI of up to 700,000 characters (routes/roster AVATAR_URL_MAX_LEN)'],
+  ['entity:record', 'an entity record has no row-level size limit (bounded only by the 1 MB JSON body limit); a tutorial record alone may hold 256 Ki UTF-16 units of content (tutorialsService DOC_MAX_BYTES measures string length, not bytes) plus its envelope'],
+  ['collab:snapshot', 'the base64 Yjs state of a collaboration room, so as large as the canvas it mirrors (canvas is exempt); only the 4 MiB websocket frame bound applies (OPENWOP_COLLAB_MAX_PAYLOAD_BYTES)'],
+  ['collab:update', 'one fanned-out Yjs update as base64; a single frame may be up to 4 MiB (collabServer maxPayload), e.g. a paste or the first sync of a large canvas'],
+  ['crm:lead-profile', 'a lead carries its routing history, up to 1 MiB (leadStore MAX_ROUTING_HISTORY_BYTES)'],
+  ['canvas', 'canvas state has no write-side size limit; GC-CV-11 projected the tenant index because these rows carry large blobs'],
+  ['canvas:version', 'a canvas version holds a full canvas snapshot (DATA-D8), so as large as the canvas'],
+]);
+
+export type HostExtValueCapMode = 'enforce' | 'warn' | 'off';
+
+export function hostExtValueCapMode(): HostExtValueCapMode {
+  const raw = (process.env.OPENWOP_HOSTEXT_VALUE_CAP_MODE ?? '').trim().toLowerCase();
+  if (raw === 'enforce' || raw === 'warn' || raw === 'off') return raw;
+  return process.env.NODE_ENV === 'test' || process.env.VITEST ? 'enforce' : 'warn';
+}
+
+export function hostExtValueCapBytes(): number {
+  const n = Number(process.env.OPENWOP_HOSTEXT_VALUE_CAP_BYTES);
+  return Number.isInteger(n) && n > 0 ? n : HOSTEXT_VALUE_CAP_DEFAULT_BYTES;
+}
+
+/** Thrown in `enforce` mode by a write whose serialized value exceeds the cap. */
+export class HostExtValueTooLargeError extends Error {
+  readonly code = 'hostext_value_over_cap';
+  constructor(readonly namespace: string, readonly bytes: number, readonly cap: number) {
+    super(`hostext '${namespace}': value is ${bytes} bytes, over the ${cap}-byte cap (ADR 1180 DOC-10). `
+      + 'Store the bytes in the blob store and keep a reference here, or split the row.');
+    this.name = 'HostExtValueTooLargeError';
+  }
+}
+
+/** The cap check every write runs on its serialized row before touching storage. */
+function checkValueSize(namespace: string, serialized: string): void {
+  const mode = hostExtValueCapMode();
+  if (mode === 'off') return;
+  const cap = hostExtValueCapBytes();
+  // Cheap reject first: UTF-8 is at most 3 bytes per UTF-16 unit, at least 1.
+  if (serialized.length * 3 <= cap) return;
+  const bytes = Buffer.byteLength(serialized, 'utf8');
+  if (bytes <= cap) return;
+  const exempt = HOSTEXT_VALUE_CAP_EXEMPT.has(namespace);
+  if (mode === 'warn') {
+    logOverCap(namespace, bytes, cap, exempt);
+    return;
+  }
+  if (!exempt) throw new HostExtValueTooLargeError(namespace, bytes, cap);
+}
+
+/** Warn-mode log rate limit: one line per namespace per window. */
+export const HOSTEXT_VALUE_CAP_LOG_WINDOW_MS = 5 * 60_000;
+const capLogWindows = new Map<string, { since: number; suppressed: number }>();
+
+/** One `hostext_value_over_cap` line per namespace per window; the line carries
+ *  `suppressed`, the over-cap writes the previous window swallowed. A hot
+ *  namespace in a live install would otherwise log on every write. */
+function logOverCap(namespace: string, bytes: number, cap: number, exempt: boolean): void {
+  const now = Date.now();
+  const win = capLogWindows.get(namespace);
+  if (win && now - win.since < HOSTEXT_VALUE_CAP_LOG_WINDOW_MS) { win.suppressed += 1; return; }
+  const fields = { namespace, bytes, cap, exempt, suppressed: win?.suppressed ?? 0 };
+  if (exempt) capLog.debug('hostext_value_over_cap', fields);
+  else capLog.warn('hostext_value_over_cap', fields);
+  capLogWindows.set(namespace, { since: now, suppressed: 0 });
+}
+
+/** Test-only: forget the warn-mode log windows. */
+export function __resetHostExtValueCapLog(): void {
+  capLogWindows.clear();
+}
 
 let storageRef: Storage | null = null;
 
@@ -84,6 +207,9 @@ const HOSTEXT_COLLECTIONS: Array<{
   deleteById: (id: string) => Promise<boolean>;
   purge: (tenantId: string) => Promise<number>;
   countFor: (tenantId: string, orgId?: string) => Promise<number>;
+  /** ADR 1180 P3 — the row's tenant read through this collection's own
+   *  validator and `tenantOf`; `null` when the collection has no `tenantOf`. */
+  tenantFromRaw: ((raw: string) => string | null) | null;
 }> = [];
 
 /**
@@ -105,6 +231,61 @@ const HOSTEXT_COLLECTIONS: Array<{
  * performs the delete, and never cleared by a later hook-less construction.
  */
 const HOSTEXT_DELETE_HOOKS = new Map<string, (id: string) => Promise<void>>();
+
+/** ADR 1180 P1 — the `hostext:<name>:` key prefix of every collection constructed
+ *  in this process, for measuring the feature store per namespace. A name can
+ *  contain colons (`workflow:ownership`), so a key cannot be split into name and id
+ *  without this list. Read-only: a fresh array each call. Collections constructed
+ *  lazily (e.g. `queue:${name}`) appear once they exist. */
+export function registeredHostExtPrefixes(): readonly string[] {
+  return HOSTEXT_COLLECTIONS.map((c) => c.prefix);
+}
+
+/** ADR 1180 P3 — for the `ns`/`tenant_id` stamp backfill: the tenant of a stored
+ *  row of the collection registered at `prefix`, read through that collection's
+ *  validator and `tenantOf`. Returns `null` (never a guess) when the prefix is not
+ *  registered, the collection declares no `tenantOf`, the value does not parse or
+ *  validate, or `tenantOf` throws or yields an empty string. */
+export function hostExtTenantOfRaw(prefix: string, raw: string): string | null {
+  const c = HOSTEXT_COLLECTIONS.find((e) => e.prefix === prefix);
+  return c?.tenantFromRaw ? c.tenantFromRaw(raw) : null;
+}
+
+/** ADR 1180 P3 / KV-3 (grade-data) — the names (not prefixes) of the registered
+ *  collections that declare `tenantOf`: the namespaces whose rows the stamp
+ *  backfill must also give a `tenant_id`. A fresh array each call. */
+export function registeredTenantNamespaces(): readonly string[] {
+  return HOSTEXT_COLLECTIONS.filter((c) => c.tenantFromRaw !== null).map((c) => c.prefix.slice('hostext:'.length, -1));
+}
+
+/** ADR 1179 — every handle constructed per namespace prefix, in construction order. */
+const HOSTEXT_HANDLES = new Map<string, Array<{ indexed: boolean }>>();
+
+/** ADR 1179 — namespaces with more than one live handle, and whether their
+ *  handles agree on tenant indexing. One handle per namespace is the rule; the
+ *  registry slot (teardown, indexed purge) belongs to the LAST handle built, so
+ *  two handles that disagree make teardown depend on import order. */
+export function hostExtNamespacesWithSeveralHandles(): Array<{ namespace: string; handles: number; indexedAgree: boolean }> {
+  const out: Array<{ namespace: string; handles: number; indexedAgree: boolean }> = [];
+  for (const [prefix, hs] of HOSTEXT_HANDLES) {
+    if (hs.length < 2) continue;
+    out.push({ namespace: prefix.slice('hostext:'.length, -1), handles: hs.length, indexedAgree: hs.every((h) => h.indexed === hs[0]!.indexed) });
+  }
+  return out.sort((a, b) => a.namespace.localeCompare(b.namespace));
+}
+
+/** ADR 1169 — every `hostext:` namespace a live collection has registered, in
+ *  registration order (namespace = the prefix without `hostext:` and the
+ *  trailing `:`). The data catalog is built from this, so it is complete by
+ *  construction for every collection constructed in this process. */
+export function registeredHostExtNamespaces(): string[] {
+  return HOSTEXT_COLLECTIONS.map((c) => c.prefix.slice('hostext:'.length, -1));
+}
+
+/** ADR 1169 — whether a registered collection keeps a tenant secondary index. */
+export function hostExtNamespaceIndexed(namespace: string): boolean | undefined {
+  return HOSTEXT_COLLECTIONS.find((c) => c.prefix === `hostext:${namespace}:`)?.indexed;
+}
 
 /** WF-ORGINV-1 — the live collection registered for a `hostext:<name>:` prefix,
  *  if any (collections self-register at construction). Lets the kvAgeOut seam
@@ -131,6 +312,8 @@ export function hostExtCollectionForPrefix(
  * PROPAGATE: an incomplete purge must never report success.
  */
 const TENANT_PURGE_HOOKS: Array<{ id: string; run: (tenantId: string) => Promise<number> }> = [];
+/** ADR 1191 — the `onPurged` name a tenant purge hook's deletions are reported under. */
+export const TENANT_PURGE_HOOK_PREFIX = 'purge-hook:';
 
 /**
  * A tenant id that can lead a `${tenant}::…` composite key. `::` is the
@@ -222,6 +405,11 @@ export async function countOrgHostExtRows(
  */
 export async function purgeTenantHostExt(
   tenantId: string,
+  /** ADR 1191 — told each live namespace this purge deleted rows from, so the
+   *  teardown compare can list the ones the catalog does not declare. A
+   *  registered tenant purge hook that deleted rows is reported as
+   *  `purge-hook:<hook id>`. */
+  opts: { onPurged?: (namespace: string, rows: number) => void } = {},
 ): Promise<{ deleted: number; ghostRows: number; collections: number }> {
   if (!tenantId) return { deleted: 0, ghostRows: 0, collections: 0 };
   let deleted = 0;
@@ -230,11 +418,19 @@ export async function purgeTenantHostExt(
   // tenant for markerless child rows still exist. Failures propagate (an
   // incomplete purge must not report success).
   for (const hook of TENANT_PURGE_HOOKS) {
-    deleted += await hook.run(tenantId);
+    const n = await hook.run(tenantId);
+    deleted += n;
+    // ADR 1191 review (LOW) — a hook's deletions are reported too, under
+    // `purge-hook:<id>`: a hook names no collection, so the teardown compare
+    // lists it as undeclared unless `<id>` is itself a declared namespace.
+    if (n > 0) { try { opts.onPurged?.(`${TENANT_PURGE_HOOK_PREFIX}${hook.id}`, n); } catch { /* an observer never affects the purge */ } }
   }
   for (const c of HOSTEXT_COLLECTIONS) {
     const n = await c.purge(tenantId);
-    if (n > 0) { deleted += n; collections += 1; }
+    if (n > 0) {
+      deleted += n; collections += 1;
+      try { opts.onPurged?.(c.prefix.slice('hostext:'.length, -1), n); } catch { /* an observer never affects the purge */ }
+    }
   }
   let ghostRows = 0;
   const live = HOSTEXT_COLLECTIONS.map((c) => c.prefix);
@@ -302,6 +498,65 @@ export async function subscribeHostExtEvent(
   handler: (payload: string) => void,
 ): Promise<() => Promise<void>> {
   return requireStorage().subscribe(channel, handler);
+}
+
+/**
+ * ADR 1180 P5 (D4 step 2) — the row version each entity object was READ at.
+ *
+ * `compareAndSwap(expected, next)` takes the expected ROW OBJECT, and has
+ * hundreds of callers, so the version travels beside the object instead of
+ * through the signature: a read through the collection (`get`, `list`,
+ * `listByPrefix`, and every path built on them) records the version its own
+ * SELECT returned against the object it hands back, and a later CAS or
+ * compare-and-delete of THAT object passes it to storage, which then requires
+ * `version = $v AND v = $text`. An object the collection did not hand out (a
+ * spread copy, a JSON round-trip, a row from a paged or projected read) has no
+ * entry, and the compare stays text only, as before.
+ *
+ * Module-level, not per instance, so two handles over one namespace (a legacy
+ * view beside the production handle) share it; each entry carries the full row
+ * key, so an object handed to a different key's CAS never lends it a version.
+ * Weak, so nothing is retained past the caller's own reference. Entries are
+ * dropped when this process writes the object (`put`) and advanced on a
+ * version-guarded swap, so a caller's own write never makes its next CAS stale.
+ *
+ * ONE-SHOT (review, ADR 1180): the first `compareAndSwap` / `compareAndDelete`
+ * that uses an object as `expected` CONSUMES its entry, won or lost. One object
+ * can reach two callers (a single-flight read that hands every waiter the same
+ * resolved promise, a per-request memo), and the collection cannot tell. With
+ * a reusable entry, the second caller's CAS was refused whenever the first one's
+ * write left the text unchanged but moved the version: a conflict over a read
+ * the second caller did not own. Consumed, the first CAS is version-checked and
+ * every later CAS of the same object compares text only, which is exactly the
+ * pre-P5 behaviour and never a false refusal.
+ */
+const READ_VERSIONS = new WeakMap<object, { key: string; version: number }>();
+
+function rememberVersion(item: unknown, key: string, version: number): void {
+  if (typeof item === 'object' && item !== null && Number.isSafeInteger(version)) READ_VERSIONS.set(item, { key, version });
+}
+
+function forgetVersion(item: unknown): void {
+  if (typeof item === 'object' && item !== null) READ_VERSIONS.delete(item);
+}
+
+function versionReadAt(item: unknown, key: string): number | undefined {
+  if (typeof item !== 'object' || item === null) return undefined;
+  const seen = READ_VERSIONS.get(item);
+  return seen !== undefined && seen.key === key ? seen.version : undefined;
+}
+
+/** The version `item` was read at under `key`, removing the entry (see ONE-SHOT
+ *  above). Only a CAS or compare-and-delete takes it this way. */
+function takeVersionReadAt(item: unknown, key: string): number | undefined {
+  const version = versionReadAt(item, key);
+  if (version !== undefined) forgetVersion(item);
+  return version;
+}
+
+/** Test-only: the version the collection recorded for `item` under `key`. */
+export function __readVersionOf(item: unknown, key: string): number | undefined {
+  return versionReadAt(item, key);
 }
 
 /**
@@ -388,8 +643,12 @@ export class DurableCollection<T> {
       deleteById: (id: string) => this.delete(id),
       purge: (tenantId: string) => this.purgeTenantRows(tenantId),
       countFor: (tenantId: string, orgId?: string) => (this.shape.derived ? Promise.resolve(0) : this.countRowsFor(tenantId, orgId)),
+      tenantFromRaw: this.tenantOf ? (raw: string) => this.tenantFromRaw(raw) : null,
     };
     if (at >= 0) HOSTEXT_COLLECTIONS[at] = entry; else HOSTEXT_COLLECTIONS.push(entry);
+    // ADR 1179 — record every handle, so a second handle over one namespace is
+    // visible (the slot above is replaced by whichever module loaded last).
+    HOSTEXT_HANDLES.set(prefix, [...(HOSTEXT_HANDLES.get(prefix) ?? []), { indexed: entry.indexed }]);
     // Namespace-scoped, and deliberately SET-ONLY: a later handle over the same
     // namespace that declares no cascade must not silently remove one.
     if (this.onDeleted) HOSTEXT_DELETE_HOOKS.set(prefix, this.onDeleted);
@@ -420,6 +679,35 @@ export class DurableCollection<T> {
     return `hostextidxmeta:${this.name}:backfilled`;
   }
 
+  /**
+   * ADR 1180 P2 — the `host_ext_kv` columns a PRIMARY-row write stamps: `ns` is
+   * this collection's name (unparseable from the key, since names hold colons),
+   * and `tenant_id` is `tenantOf(item)` only when the collection declares one
+   * (never guessed from the JSON). `hostextidx:` marker rows are written WITHOUT
+   * meta, so their `ns` stays NULL: a marker is index scaffolding, not a row of
+   * the collection, and an `ns` equal to the collection's would double-count it
+   * in every `(ns, tenant_id)` read. They retire in Wave 4 (ADR 1180 D4).
+   */
+  private writeMeta(item: T): KvWriteMeta {
+    const tenantId = this.tenantOf ? this.tenantOf(item) : undefined;
+    return typeof tenantId === 'string' && tenantId.length > 0 ? { ns: this.name, tenantId } : { ns: this.name };
+  }
+
+  /** ADR 1180 P3 — `tenantOf` of a stored value, or `null` when it cannot be
+   *  KNOWN: no `tenantOf`, unparseable or invalid JSON, a throw, or an empty id. */
+  private tenantFromRaw(raw: string): string | null {
+    if (!this.tenantOf) return null;
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      const row = this.validate ? this.validate(parsed) : (parsed as T);
+      if (row === null || row === undefined) return null;
+      const t = this.tenantOf(row);
+      return typeof t === 'string' && t.length > 0 ? t : null;
+    } catch {
+      return null;
+    }
+  }
+
   /** The marker VALUE for a row (GC-CV-11): the bare id, or `{id, p}` JSON when
    *  this collection projects into its index. */
   private markerValue(item: T): string {
@@ -447,14 +735,67 @@ export class DurableCollection<T> {
     } catch {
       return null;
     }
+    observeReadSchema(this.name, parsed); // ADR 1182 DOC-7 — a read counts and logs a mismatch, never fails on it
     return this.validate ? this.validate(parsed) : (parsed as T);
+  }
+
+  /**
+   * ADR 1190 review — one row exactly as stored, undecoded; `null` only when it
+   * is absent. `get` returns `null` for a row that is not JSON too, so a caller
+   * that must tell damage from a missing row reads this instead.
+   */
+  async getRaw(id: string): Promise<string | null> {
+    return requireStorage().kvGet(this.key(id));
+  }
+
+  /**
+   * ADR 1190 review — compare-and-swap one row on its exact stored bytes
+   * (`expectedRaw`, as {@link getRaw} returned them) to `nextRaw`. Never inserts.
+   * Only for collections without a tenant index: it writes no index marker.
+   */
+  async compareAndSwapRaw(id: string, expectedRaw: string, nextRaw: string): Promise<boolean> {
+    if (this.tenantOf) throw new Error(`hostext '${this.name}': compareAndSwapRaw is only for collections without a tenant index`);
+    checkValueSchema(this.name, nextRaw); // ADR 1182 DOC-7 (grade fix CS-3) — the raw lane is checked like every other write
+    return (await requireStorage().kvCompareAndSwap(this.key(id), expectedRaw, nextRaw)).swapped;
   }
 
   /** Read one entity by id (read-through). */
   async get(id: string): Promise<T | null> {
-    const raw = await requireStorage().kvGet(this.key(id));
+    const key = this.key(id);
+    // ADR 1180 P5 — the version rides the same one read, through a callback
+    // rather than a second method, so every wrapper or test double of `kvGet`
+    // still sees (and can still intercept) this read. One that does not forward
+    // the callback leaves the object unversioned: its CAS stays text-only.
+    let version: number | undefined;
+    const raw = await requireStorage().kvGet(key, (v) => { version = v; });
     if (raw === null) return null;
-    return this.decode(raw);
+    const decoded = this.decode(raw);
+    if (version !== undefined) rememberVersion(decoded, key, version);
+    return decoded;
+  }
+
+  /** ADR 1180 P5 — a prefix scan that records each row's version from the same
+   *  `kvList` query (see `get`). */
+  private async scanRemembering(prefix: string): Promise<T[]> {
+    const versions = new Map<string, number>();
+    const rows = await requireStorage().kvList(prefix, (k, v) => { versions.set(k, v); });
+    const out: T[] = [];
+    for (const row of rows) {
+      const decoded = this.decode(row.value); // corrupt / invalid → skipped
+      if (decoded === null) continue;
+      const version = versions.get(row.key);
+      if (version !== undefined) rememberVersion(decoded, row.key, version);
+      out.push(decoded);
+    }
+    return out;
+  }
+
+  /** Is there ANY stored row under this id, valid or not? A point read that skips the
+   *  validator: `get` and the listings drop a row the validator rejects (an older shape),
+   *  so "absent from a listing" does not mean the row is gone. Use this before treating
+   *  a row as deleted (ADR 1169 RI-12). */
+  async rowExists(id: string): Promise<boolean> {
+    return (await requireStorage().kvGet(this.key(id))) !== null;
   }
 
   /**
@@ -466,13 +807,7 @@ export class DurableCollection<T> {
    * scan + in-memory filter.
    */
   async listByPrefix(idPrefix: string): Promise<T[]> {
-    const rows = await requireStorage().kvList(this.prefix() + idPrefix);
-    const out: T[] = [];
-    for (const row of rows) {
-      const decoded = this.decode(row.value); // corrupt / invalid → skipped
-      if (decoded !== null) out.push(decoded);
-    }
-    return out;
+    return this.scanRemembering(this.prefix() + idPrefix);
   }
 
   /**
@@ -597,25 +932,26 @@ export class DurableCollection<T> {
 
   /** Read every entity in the collection (prefix scan, read-through). */
   async list(): Promise<T[]> {
-    const rows = await requireStorage().kvList(this.prefix());
-    const out: T[] = [];
-    for (const row of rows) {
-      const decoded = this.decode(row.value); // corrupt / invalid → skipped
-      if (decoded !== null) out.push(decoded);
-    }
-    return out;
+    return this.scanRemembering(this.prefix());
   }
 
   /** Upsert one entity (synchronous — awaits the write). */
   async put(item: T): Promise<void> {
     const id = this.idOf(item);
+    const value = JSON.stringify(item);
+    checkValueSize(this.name, value); // ADR 1180 DOC-10 — before the marker, so a refused write leaves nothing
+    checkValueSchema(this.name, value); // ADR 1182 DOC-7 — warn by default; enforce refuses before the marker too
     // FU-DATA-2 — marker BEFORE row: a crash between the two writes leaves a
     // stale/early marker, which the indexed reads self-heal (a marker whose row
     // is missing is skipped + deleted). The reverse order left a committed row
     // permanently invisible to indexed reads (the backfill is sentinel-guarded
     // and runs at most once, so it never repairs a post-sentinel gap).
     if (this.tenantOf) await requireStorage().kvSet(this.idxKey(this.tenantOf(item), id), this.markerValue(item)); // maintain index
-    await requireStorage().kvSet(this.key(id), JSON.stringify(item));
+    // ADR 1180 P5 — this write bumps the row's version, so any version recorded
+    // for `item` is now stale; forgetting it keeps a later CAS of the same object
+    // text-only rather than refusing a swap only this caller's own write raced.
+    forgetVersion(item);
+    await requireStorage().kvSet(this.key(id), value, this.writeMeta(item));
   }
 
   /**
@@ -646,8 +982,11 @@ export class DurableCollection<T> {
    */
   async putIfAbsent(item: T): Promise<boolean> {
     const id = this.idOf(item);
+    const value = JSON.stringify(item);
+    checkValueSize(this.name, value); // ADR 1180 DOC-10
+    checkValueSchema(this.name, value); // ADR 1182 DOC-7
     if (this.tenantOf) await requireStorage().kvSet(this.idxKey(this.tenantOf(item), id), this.markerValue(item));
-    const res = await requireStorage().kvCompareAndSwap(this.key(id), null, JSON.stringify(item));
+    const res = await requireStorage().kvCompareAndSwap(this.key(id), null, value, this.writeMeta(item));
     return res.swapped;
   }
 
@@ -669,7 +1008,9 @@ export class DurableCollection<T> {
    */
   async compareAndDelete(expected: T): Promise<boolean> {
     const id = this.idOf(expected);
-    const removed = await requireStorage().kvCompareAndDelete(this.key(id), JSON.stringify(expected));
+    const key = this.key(id);
+    // ADR 1180 P5 — text AND the version `expected` was read at, when known.
+    const removed = await requireStorage().kvCompareAndDelete(key, JSON.stringify(expected), takeVersionReadAt(expected, key));
     if (!removed) return false;
     const cascade = HOSTEXT_DELETE_HOOKS.get(this.prefix());
     if (cascade) await cascade(id);
@@ -1007,10 +1348,23 @@ export class DurableCollection<T> {
    * matches it. Returns whether the swap happened. Pass the exact object from
    * `get()` as `expected` so the serialization matches. Backed by the storage
    * `kvCompareAndSwap` atomic primitive.
+   *
+   * ADR 1180 P5 — when `expected` is the very object a read of this collection
+   * returned, the swap ALSO requires the row's version to be the one that read
+   * saw (`READ_VERSIONS`), so a write that restored byte-identical text in
+   * between (A→B→A) now loses the swap instead of being silently overwritten.
+   * Any other object compares text only. The recorded version is used by ONE
+   * swap (`takeVersionReadAt`): a later CAS of the same object, by this caller
+   * or another that was handed the same object, compares text only.
    */
   async compareAndSwap(expected: T | null, next: T): Promise<boolean> {
     const id = this.idOf(next);
+    const key = this.key(id);
     const expectedRaw = expected === null ? null : JSON.stringify(expected);
+    const nextRaw = JSON.stringify(next);
+    checkValueSize(this.name, nextRaw); // ADR 1180 DOC-10 — before the marker pre-write
+    checkValueSchema(this.name, nextRaw); // ADR 1182 DOC-7
+    const expectedVersion = expected === null ? undefined : takeVersionReadAt(expected, key);
     // FU-DATA-2 — same ordering as put(): marker BEFORE the row write, so a crash
     // between the two can only leave a stale marker (self-healed by the indexed
     // reads), never a swapped-in row that indexed reads can't see (an insert via
@@ -1018,7 +1372,15 @@ export class DurableCollection<T> {
     // then repairs the marker from the authoritative row, since the pre-written
     // marker described `next`, which never landed.
     if (this.tenantOf) await requireStorage().kvSet(this.idxKey(this.tenantOf(next), id), this.markerValue(next));
-    const res = await requireStorage().kvCompareAndSwap(this.key(id), expectedRaw, JSON.stringify(next));
+    const res = await requireStorage().kvCompareAndSwap(key, expectedRaw, nextRaw, this.writeMeta(next), expectedVersion);
+    // ADR 1180 P5 — a won swap's new version is known exactly when it was
+    // version-guarded (+1) or an insert (1); record it so the caller's next CAS of
+    // `next` stays version-checked. Otherwise forget any stale entry for `next`.
+    if (res.swapped) {
+      if (expectedRaw === null) rememberVersion(next, key, 1);
+      else if (expectedVersion !== undefined) rememberVersion(next, key, expectedVersion + 1);
+      else forgetVersion(next);
+    }
     if (!res.swapped && this.tenantOf) {
       const current = await this.get(id);
       if (current === null) await requireStorage().kvDelete(this.idxKey(this.tenantOf(next), id)).catch(() => undefined);

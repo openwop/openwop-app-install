@@ -33,6 +33,7 @@ import type { Request } from 'express';
 import { getNodeRegistry } from '../../executor/nodeRegistry.js';
 import type { NodeContext, NodeOutcome } from '../../executor/types.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
 import { resolveAndResume } from '../../routes/interrupts.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
@@ -43,6 +44,10 @@ import { CLAUDE_CODE_BASE, CLAUDE_CODE_TOGGLE, claudeCodeOperatorEnabled } from 
 import { deviceForKey, type DeviceRecord } from './pairingService.js';
 import { isDeviceOnline } from './terminalStore.js';
 import { getRelay } from './terminalSockets.js';
+import { registerDefaultWindowSweep, type PurgeOutcome } from '../../host/retentionPurger.js';
+import { getRetentionHold } from '../../host/retentionHold.js';
+import { isTerminalRunStatus } from '@openwop/openwop';
+import type { Storage } from '../../storage/storage.js';
 
 const log = createLogger('claude-code.tasks');
 
@@ -70,6 +75,40 @@ export interface TaskRecord {
 }
 
 const tasks = new DurableCollection<TaskRecord>('claude-code:task', (t) => t.taskId, undefined, (t) => t.tenantId);
+declareCollection('claude-code:task', { // ADR 1169 P2
+  owner: 'claude-code', description: 'One workflow task dispatched to a paired device: the run user, device, run and node, status, deadline and the returned summary', tenantKey: 'indexed', pii: ['subject', 'result'], erasure: 'eraser', retention: { kind: 'operational', days: 90 }, references: [{ field: 'runId', target: 'run', onDelete: 'cascade' }],
+});
+
+/** ADR 1169 RI-9 — a FINISHED task is kept this long after it was created. */
+export const CLAUDE_CODE_TASK_RETENTION_DAYS = 90;
+
+/**
+ * ADR 1169 RI-9 — the task rows were never pruned. This deletes a task that is
+ * finished (completed, failed or expired), older than
+ * {@link CLAUDE_CODE_TASK_RETENTION_DAYS}, and whose run is gone or terminal.
+ * The row is the at-most-once claim for its (run, node), so a task whose run can
+ * still re-execute that node is kept, and a `dispatched` row is left to the
+ * deadline sweep. Skips a tenant under legal hold; bounded per tick.
+ */
+export async function sweepAgedClaudeCodeTasks(storage: Storage, nowMs: number = Date.now()): Promise<PurgeOutcome> {
+  const cutoff = nowMs - CLAUDE_CODE_TASK_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+  const held = new Map<string, boolean>();
+  let deleted = 0; let failed = 0;
+  for (const t of await tasks.list()) {
+    if (deleted >= 1000) break;
+    if (t.status === 'dispatched') continue;
+    const at = Date.parse(t.createdAt);
+    if (!Number.isFinite(at) || at >= cutoff) continue;
+    try {
+      if (!held.has(t.tenantId)) held.set(t.tenantId, (await getRetentionHold(t.tenantId)) !== null);
+      if (held.get(t.tenantId)) continue;
+      const run = await storage.getRun(t.runId);
+      if (run && run.tenantId === t.tenantId && !isTerminalRunStatus(run.status)) continue;
+      if (await tasks.compareAndDelete(t)) deleted++;
+    } catch { failed++; }
+  }
+  return { deleted, ...(failed ? { failed } : {}) };
+}
 
 /** One task per (run, node): a fork is a new run, so a new task; a re-execution is not. */
 export const taskIdFor = (runId: string, nodeId: string): string =>
@@ -213,7 +252,7 @@ let sweepTimer: NodeJS.Timeout | null = null;
 function ensureSweep(): void {
   if (sweepTimer || !sweepDeps) return;
   // ADR 0650 — a storage-touching worker enters the event seat under the named contract.
-  sweepTimer = setInterval(() => { void runUnderWorkerContract(() => sweepExpiredTasks()); }, SWEEP_MS);
+  sweepTimer = setInterval(() => { void runUnderWorkerContract(() => sweepExpiredTasks(), { job: 'claude-code-task-expiry' }); }, SWEEP_MS);
   sweepTimer.unref();
 }
 
@@ -231,6 +270,8 @@ export async function sweepExpiredTasks(now = Date.now()): Promise<number> {
 /** The device posts its result. Only the device the task was sent to may. */
 export function registerClaudeCodeTaskRoutes(deps: RouteDeps): void {
   sweepDeps = { storage: deps.storage, hostSuite: deps.hostSuite };
+  const storage = deps.storage;
+  registerDefaultWindowSweep({ feature: 'claude-code-tasks', sweep: (nowMs) => sweepAgedClaudeCodeTasks(storage, nowMs) });
   // Start the deadline sweep at boot, not only after a local dispatch: a task
   // that expires across a restart must still be expired (review finding).
   if (claudeCodeOperatorEnabled()) ensureSweep();
@@ -266,6 +307,14 @@ async function deviceOf(req: Request): Promise<DeviceRecord | null> {
   return deviceForKey(auth.principalId.slice('apikey:'.length), req.tenantId ?? '');
 }
 
+/** ADR 1170 P2 — the read half of `eraseTaskRows`: the subject's task rows in
+ *  this tenant, with the summary their device returned. Read only. */
+export async function taskRowsFor(tenantId: string, forms: ReadonlySet<string>): Promise<TaskRecord[]> {
+  return (await tasks.listForTenantIndexed(tenantId))
+    .filter((t) => t.tenantId === tenantId && forms.has(t.subject))
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.taskId.localeCompare(b.taskId));
+}
+
 /** DSAR: the subject's task rows in this tenant. */
 export async function eraseTaskRows(tenantId: string, forms: ReadonlySet<string>): Promise<number> {
   let n = 0;
@@ -275,3 +324,5 @@ export async function eraseTaskRows(tenantId: string, forms: ReadonlySet<string>
 
 /** Test-only. */
 export async function __getTaskForTest(taskId: string): Promise<TaskRecord | null> { return tasks.get(taskId); }
+/** Test-only: write a task row verbatim (backdated, for the retention sweep test). */
+export async function __putTaskForTest(t: TaskRecord): Promise<void> { await tasks.put(t); }

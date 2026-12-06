@@ -470,6 +470,16 @@ describe('ADR 0551 P1 — forward migration onto a real pre-outbox database', ()
     // ADR 1043 RELAY-LOG-RETENTION-1: bumped to 52 (`idx_messaging_delivery_log_at`).
     // ADR 1114: bumped to 53 (`idx_notifications_tenant_run_request` partial index).
     // ADR 1142 D7 (RFC 0260): bumped to 54 (`invocation_log.llm_cache_key`).
-    expect(LATEST_SCHEMA_VERSION).toBe(54);
+    // ADR 1165: bumped to 55 (tenant keys on `audit_log` and the run child tables).
+    // ADR 1180 P2: bumped to 56 (`host_ext_kv` ns / tenant_id / version / expires_at).
+    // ADR 1186 (WS14 ANA-2): bumped to 57 (`analytics_event_outbox`, a different
+    // table from this file's `dispatch_outbox`).
+    // ADR 1180 P7: bumped to 58 (a lockstep marker; postgres mig 56 adds
+    // `host_ext_kv.v_json`, sqlite keeps `v` only).
+    // ADR 1202 (WS15 SEC-3): bumped to 59 (`byok_tenant_secrets.expires_at`).
+    // ADR 1185 ISO-9: 60 (nullable `tenant_id` on four tables; PR #6492).
+    // ADR 1200 SEC-7 finding: bumped to 61 (`messaging_routing_rules.workflow_id`
+    // becomes nullable, so agent-only routing rules can be stored).
+    expect(LATEST_SCHEMA_VERSION).toBe(61);
   });
 });

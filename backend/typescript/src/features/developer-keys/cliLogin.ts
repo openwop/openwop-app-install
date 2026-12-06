@@ -23,6 +23,7 @@
  */
 import { randomInt } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { hashToken, mintToken } from '../../host/capabilityToken.js';
 import { registerKvAgeOut } from '../../host/kvAgeOut.js';
 import { OpenwopError } from '../../types.js';
@@ -30,6 +31,9 @@ import { SCOPES_SUPPORTED } from '../../host/protocolAuthorization.js';
 import { getTenantKeyPolicy, issueApiKey, type ApiKeyPublic } from './apiKeyService.js';
 import { keyMintPolicy } from './keyPolicy.js';
 import { erasedSubjectIssued, registerSubjectErasedHandler, type ErasedSubject } from '../../host/delegatedSubject.js';
+import { declarePiiFields } from '../../host/dataClassification.js';
+import { subjectKeyForms, ERASED_USER_REF } from '../../host/subjectErasureRedaction.js';
+import type { SubjectEraseReport } from '../../host/subjectErasure.js';
 
 export const CLI_LOGIN_TTL_MS = 10 * 60 * 1000;
 export const CLI_LOGIN_POLL_INTERVAL_S = 3;
@@ -59,7 +63,13 @@ export interface CliLoginRecord {
 }
 
 const logins = new DurableCollection<CliLoginRecord>('devkey:cli-login', (l) => l.loginId);
+declareCollection('devkey:cli-login', { // ADR 1169 P2
+  owner: 'developer-keys', description: 'One CLI sign-in request: user code, label, the address it started from, status, and on approval the approving user, tenant and minted key id; the device code is held only as a hash', tenantKey: 'field', pii: ['requestedFrom', 'approvedBy', 'label'], erasure: 'tenant-only', retention: { kind: 'scratch', hours: 24 },
+});
 const userCodes = new DurableCollection<{ userCode: string; loginId: string; expiresAt: string }>('devkey:cli-login-usercode', (u) => u.userCode);
+declareCollection('devkey:cli-login-usercode', { // ADR 1169 P2
+  owner: 'developer-keys', description: 'The lookup from a CLI sign-in user code to its request', tenantKey: 'host-global', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'scratch', hours: 24 },
+});
 
 // NOT `hostGlobal`: an approved row carries the approver's tenant.
 registerKvAgeOut({ id: 'devkey:cli-login', prefix: 'hostext:devkey:cli-login:', ttlDays: 1, timestampField: 'createdAt' });
@@ -165,6 +175,42 @@ export async function withdrawCliLoginsApprovedBy(subject: ErasedSubject): Promi
   return n;
 }
 registerSubjectErasedHandler(async (subject) => { await withdrawCliLoginsApprovedBy(subject); });
+
+// Census wave F — an approved row names its approver, and `requestedFrom` is the
+// requesting client's IP (the same person, signing in from a terminal).
+declarePiiFields('devkey:cli-login', ['approvedBy', 'requestedFrom'], { maskGloballyByFieldName: false });
+
+/**
+ * Census wave F (user decision 2026-11-27) — the DSAR eraser for CLI sign-ins.
+ * The account-delete handler above only flips an approval to `denied` and keeps
+ * `approvedBy`; a subject erasure reached nothing here. It now DELETES every sign-in
+ * the subject approved in this tenant, with its user-code pointer: the row is a
+ * 10-minute handshake with nothing joined to it, so there is nothing to keep. An
+ * approved, uncollected sign-in can then never mint a key. A pending row carries no
+ * approver, names no member and ages out within a day (stated limit: its
+ * `requestedFrom` IP is not tied to a subject until someone approves it).
+ */
+export async function eraseCliLoginSubject(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
+  if (!tenantId || !subjectKey || subjectKey === ERASED_USER_REF) return { rowsTouched: 0 }; // never an unscoped sweep
+  const { forms } = subjectKeyForms(subjectKey);
+  let rowsTouched = 0;
+  for (const rec of await logins.list()) {
+    if (rec.tenantId !== tenantId || !rec.approvedBy || !forms.has(rec.approvedBy)) continue;
+    if (await logins.compareAndDelete(rec)) {
+      rowsTouched += 1;
+      await userCodes.delete(rec.userCode).catch(() => false);
+      continue;
+    }
+    // Lost a race (a poll collected or denied it): re-read and delete what is there now.
+    const cur = await logins.get(rec.loginId);
+    if (cur && cur.tenantId === tenantId && cur.approvedBy && forms.has(cur.approvedBy)) {
+      if (!(await logins.delete(cur.loginId))) throw new OpenwopError('conflict', 'CLI sign-in erasure lost concurrent updates; retry.', 409);
+      rowsTouched += 1;
+      await userCodes.delete(cur.userCode).catch(() => false);
+    }
+  }
+  return { rowsTouched };
+}
 
 /** `null` ⇒ unknown, expired, or already collected: the route's 404. */
 export async function pollCliLogin(deviceCode: unknown): Promise<CliLoginPoll | null> {

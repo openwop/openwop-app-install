@@ -14,6 +14,7 @@
  * names may write, so an older run or a `:fork` (a run id nobody stamped) is
  * `superseded` and changes nothing. Every row carries `orgId` (deleteOrg sees it).
  */
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
 import { OpenwopError } from '../../../types.js';
 import type { Band } from './model.js';
@@ -103,12 +104,21 @@ type StoredProfile = LeadProfile & {
 };
 interface LeadOwner { tenantId: string; contactId: string; orgId?: string; bindingId?: string; closed?: true; statedSubmissions?: StatedSubmission[] }
 const profiles = new DurableCollection<StoredProfile>('crm:lead-profile', (p) => key(p.tenantId, p.orgId, p.contactId), undefined, (p) => p.tenantId);
+declareCollection('crm:lead-profile', { // ADR 1169 P2
+  owner: 'crm', description: 'The binding of one contact as a lead of one client: source, status, binder, owner and routing history', tenantKey: 'indexed', pii: ['boundBy', 'owner', 'routingHistory'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept with the lead; closed into a fence when the contact is deleted or erased' },
+});
 const owners = new DurableCollection<LeadOwner>(
   'crm:lead-profile-of', (o) => `${o.tenantId}::${o.contactId}`, undefined, (o) => o.tenantId,
 );
+declareCollection('crm:lead-profile-of', { // ADR 1169 P2
+  owner: 'crm', description: 'The reverse row that binds a contact to at most one client, with the answers the visitor stated', tenantKey: 'indexed', pii: ['statedSubmissions'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept with the lead; closed and stripped of stated answers when the contact is deleted or erased' },
+});
 export interface QualificationRead { runId: string; pin: GradeReservationPin; evidence: EvidenceItem[]; createdAt: string }
 type StoredGrade = LeadGrade & { pendingPin?: GradeReservationPin; closed?: true; assessments?: LeadAssessment[]; qualificationReads?: QualificationRead[] };
 const grades = new DurableCollection<StoredGrade>('crm:lead-grade', (g) => key(g.tenantId, g.orgId, g.contactId), undefined, (g) => g.tenantId);
+declareCollection('crm:lead-grade', { // ADR 1169 P2
+  owner: 'crm', description: 'The grade projection of one lead for one client: score, band, signal parts, assessments and qualification reads', tenantKey: 'indexed', pii: ['assessments', 'qualificationReads'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept with the lead; closed and stripped when the contact is deleted or erased' },
+});
 
 const publicGrade = ({ pendingPin: _pin, closed: _closed, assessments: _assessments, qualificationReads: _reads, ...row }: StoredGrade): LeadGrade => row;
 const publicProfile = ({ bindingId: _binding, closed: _closed, attributionPending: _receipt, routingHistory: _routing, routingReservation: _start, routingAttributionPending: _subjects, ...row }: StoredProfile): LeadProfile => row;
@@ -463,6 +473,51 @@ export async function closeLeadBinding(tenantId: string, contactId: string): Pro
   }
 }
 
+/**
+ * ADR 1170 P2 — read-only: what `closeLeadBinding` + `deleteStatedAnswers` +
+ * `deleteAssessmentsOf` would remove for one contact of one tenant (the reverse
+ * row's stated answers, and every unclosed profile and grade row for the
+ * contact). Closed fences are already erased and are not returned. The binder,
+ * the assigned owner and the routing history name other people and are
+ * `other-participant` or left out; reservation pins and digests are left out.
+ */
+export async function readLeadIntelForExport(tenantId: string, contactId: string): Promise<{
+  stated: StatedSubmission[]; boundOrg?: string;
+  profiles: Array<Record<string, unknown>>; grades: Array<Record<string, unknown>>;
+  assessments: Array<Record<string, unknown>>; evidence: Array<Record<string, unknown>>;
+}> {
+  const owner = await owners.get(`${tenantId}::${contactId}`);
+  const live = owner && owner.tenantId === tenantId && owner.contactId === contactId && !owner.closed ? owner : null;
+  const profileRows = (await profiles.listByPrefix(`${tenantId}::`))
+    .filter((p) => p.tenantId === tenantId && p.contactId === contactId && !p.closed)
+    .sort((a, b) => a.orgId.localeCompare(b.orgId));
+  const gradeRows = (await grades.listByPrefix(`${tenantId}::`))
+    .filter((g) => g.tenantId === tenantId && g.contactId === contactId && !g.closed)
+    .sort((a, b) => a.orgId.localeCompare(b.orgId));
+  return {
+    stated: live?.statedSubmissions ?? [],
+    ...(live?.orgId ? { boundOrg: live.orgId } : {}),
+    profiles: profileRows.map((p) => ({
+      orgId: p.orgId, contactId: p.contactId, source: p.source, status: p.status, boundBy: 'other-participant',
+      ...(p.owner ? { owner: 'other-participant' } : {}), ...(p.unassigned ? { unassigned: true } : {}),
+      createdAt: p.createdAt, updatedAt: p.updatedAt,
+    })),
+    grades: gradeRows.filter((g) => g.score !== undefined).map((g) => ({
+      orgId: g.orgId, contactId: g.contactId, modelId: g.modelId, modelVersion: g.modelVersion, score: g.score, band: g.band,
+      ...(g.parts ? { parts: g.parts } : {}), ...(g.truncated !== undefined ? { truncated: g.truncated } : {}), computedAt: g.computedAt,
+    })),
+    assessments: gradeRows.flatMap((g) => (g.assessments ?? []).map((a) => ({
+      orgId: a.orgId, contactId: a.contactId, runId: a.runId, modelId: a.modelId, modelVersion: a.modelVersion,
+      answers: a.answers, summary: a.summary, bandAdjustment: a.bandAdjustment,
+      ...(a.adjustmentReason !== undefined ? { adjustmentReason: a.adjustmentReason } : {}), adjustment: a.adjustment, createdAt: a.createdAt,
+    }))),
+    evidence: gradeRows.flatMap((g) => (g.qualificationReads ?? []).map((r) => ({
+      orgId: g.orgId, contactId: g.contactId, runId: r.runId, createdAt: r.createdAt,
+      items: r.evidence.map((e) => ({ kind: e.kind, ref: e.ref, label: e.label, text: e.text, ...(e.at ? { at: e.at } : {}) })),
+    }))),
+  };
+}
+
 /** Point receipt first; legacy orphan companions are reached by tenant prefix. */
 export async function hasLeadBinding(tenantId: string, contactId: string): Promise<boolean> {
   const owner = await owners.get(`${tenantId}::${contactId}`);
@@ -507,6 +562,38 @@ export async function eraseLeadAttribution(tenantId: string, subjectKey: string)
     }
     if (!done) throw new Error('lead_attribution_erase_conflict');
   }
+}
+
+/** ADR 1170 P2 — the read half of `eraseLeadAttribution`, matched the SAME way
+ * (open profiles of this tenant; the binder, the owner, a routing decision's
+ * chosen, candidate or skipped subject, or a staged receipt's hash): one row per
+ * lead the person bound, owns, or was considered for. The lead is another
+ * person and reads `other-participant`; so does any other member in a routing
+ * decision, which is reduced to this person's part in it. Read only. */
+export async function leadAttributionFor(tenantId: string, subjectKey: string): Promise<Array<{
+  orgId: string; contactId: string; source: LeadSource; status: LeadStatus; createdAt: string;
+  boundByYou: boolean; ownedByYou: boolean; attribution?: 'pending';
+  routing: Array<{ routingEpoch: number; decidedAt: string; strategy: RoutingDecision['strategy']; role: 'chosen' | 'candidate' | 'skipped'; skippedReason?: string }>;
+}>> {
+  if (!tenantId || !subjectKey) return [];
+  const forms = [...new Set([...subjectKeyForms(subjectKey).forms].flatMap(tombstoneKeyForms))];
+  const hashes = new Set(forms.map((form) => tombstoneId(tenantId, form)));
+  const matches = (subject: string): boolean => tombstoneKeyForms(subject).some((form) => forms.includes(form));
+  const out = [];
+  for (const row of await profiles.listByPrefix(`${tenantId}::`)) {
+    if (row.tenantId !== tenantId || row.closed) continue;
+    const boundByYou = matches(row.boundBy);
+    const ownedByYou = !!row.owner && matches(row.owner);
+    const pending = !!row.attributionPending?.subjectHashes.some((hash) => hashes.has(hash)) || !!row.routingAttributionPending?.subjectHashes.some((hash) => hashes.has(hash));
+    const routing = (row.routingHistory ?? []).flatMap((d) => {
+      const skip = d.skipped.find((s) => matches(s.subject));
+      const role = d.chosen && matches(d.chosen) ? 'chosen' as const : d.candidates.some(matches) ? 'candidate' as const : skip ? 'skipped' as const : null;
+      return role ? [{ routingEpoch: d.routingEpoch, decidedAt: d.decidedAt, strategy: d.strategy, role, ...(role === 'skipped' && skip ? { skippedReason: skip.reason } : {}) }] : [];
+    });
+    if (!boundByYou && !ownedByYou && !pending && routing.length === 0) continue;
+    out.push({ orgId: row.orgId, contactId: 'other-participant', source: row.source, status: row.status, createdAt: row.createdAt, boundByYou, ownedByYou, ...(pending ? { attribution: 'pending' as const } : {}), routing });
+  }
+  return out.sort((a, b) => a.orgId.localeCompare(b.orgId) || a.createdAt.localeCompare(b.createdAt));
 }
 
 /** ADR 0954 D5 — start a new routing round for a lead: its epoch + 1 (CAS). */

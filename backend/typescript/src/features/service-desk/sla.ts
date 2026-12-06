@@ -8,6 +8,7 @@
  */
 import { createLogger } from '../../observability/logger.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { emitHostEvent } from '../../host/hostEventDispatcher.js';
 import { getNotificationEmitter } from '../../notifications/emitter.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
@@ -32,6 +33,9 @@ export const slaTimers = new DurableCollection<SlaTimer>(
   undefined,
   (t) => t.tenantId,
 );
+declareCollection('service-desk:sla-timer', { // ADR 1169 P2
+  owner: 'service-desk', description: 'The SLA timer of one ticket: org, due time and whether the breach has fired', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'deleted when the ticket settles or loses its SLA' }, references: [{ field: 'ticketId', target: 'entity:record', onDelete: 'keep' }],
+});
 
 /** Default SLA hours per priority — operator-overridable via the intake
  *  config (`slaHoursByPriority`). 0/absent = no SLA clock for that priority. */

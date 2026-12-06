@@ -172,6 +172,28 @@ Every value stamped is already in the bundle in plain text.
 | P3 | tier-model gate: steward-only mark + no steward-only feature in `core` (`manual-tests`, `tutorials` first) | open |
 | — | instance 2 (`homeUrl` default): decide whether the shipped default is neutral / adopter-required (fail loudly) rather than the steward's domain | open, not sequenced here |
 
+> **Extension note, 2026-11-27 (#6288): a feature-declared public chrome.** A
+> second registry seam beside `publicRoutes`, for the same reason: the public
+> shell must never import a feature. `FrontendFeature.publicChrome` is an array
+> of `{ match(pathname), Header?, Footer? }`. `App.tsx` resolves the first
+> match from `FRONTEND_FEATURES` on each location change and passes it to
+> `PublicShell` (`chrome/publicChrome.ts`). A match replaces the header's
+> contents and the footer's contents, inside the shell's own `<header>` and
+> `<footer>`. It cannot remove the skip link, `<main>`, the error boundary,
+> confirm, toasts, the live region or the page-action slots. It cannot remove
+> the **legal row** either: the brand-resolved `PRIVACY_HREF` link, plus
+> "Privacy choices" where the brand links the footer to the built-in page's
+> choice section (ADR 1153 D7; same rule as the consent banner's footer link).
+> Declarations are compared for overlap **only with each other**, never with
+> the app's own routes, because claiming `/sign/…`, `/shared/…` and `/f/…` is
+> the slot's purpose (`chrome/__tests__/publicChrome.test.tsx`). `Header` and
+> `Footer` are meant to be `lazy(...)`, rendered under `<Suspense>`, since the
+> declaration ships in the entry chunk. No wire change and no new
+> authorization: the slot changes chrome, never which page renders or who may
+> see it. Deferred: a stock "minimal" chrome a brand key could apply to the
+> host's own token pages. Asked for by an adopter (CasaVoga) that sells under
+> each customer firm's name.
+
 ## Open questions
 
 - Whether `publicRoutes` on a `FrontendFeature` can serve anonymous visitors

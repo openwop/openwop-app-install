@@ -28,7 +28,9 @@
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subjectErasure.js';
+import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 import { createLogger } from '../../observability/logger.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import type { Proposal } from './types.js';
 
 /** The shared tombstone `owner.principal` becomes — the SAME literal
@@ -65,6 +67,9 @@ declarePiiFields('proposals', ['owner'], { maskGloballyByFieldName: false });
  */
 export async function eraseSubjectProposals(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
   if (!tenantId || !subjectKey) return { rowsTouched: 0 };
+  // CAT-11 — every spelling of the key: `owner.principal` may hold `user:<id>`.
+  const { forms } = subjectKeyForms(subjectKey);
+  const isSubject = (v: string | undefined): boolean => v !== undefined && forms.has(v);
   let touched = 0;
   const exhausted: string[] = [];
   for (const listed of await proposals.listByPrefix(`${tenantId}::`)) {
@@ -75,7 +80,7 @@ export async function eraseSubjectProposals(tenantId: string, subjectKey: string
     for (let attempt = 0; attempt < ERASE_CAS_ATTEMPTS && p && !done; attempt++) {
       if (p.owner.tenant !== tenantId) break; // defensive: the prefix scan is tenant-exact, but never write across it
       if (p.owner.principal === undefined || p.owner.principal === ERASED_VALUE) break; // no subject / already erased
-      if (p.owner.principal !== subjectKey) break;
+      if (!isSubject(p.owner.principal)) break;
       const next: Proposal = {
         ...p,
         owner: { ...p.owner, principal: ERASED_VALUE },
@@ -86,7 +91,7 @@ export async function eraseSubjectProposals(tenantId: string, subjectKey: string
       p = await proposals.get(`${listed.owner.tenant}::${listed.id}`);
     }
     // PROP2CD-4 — an erasure that kept losing the race must not vanish silently.
-    if (!done && p && p.owner.principal === subjectKey) exhausted.push(listed.id);
+    if (!done && p && isSubject(p.owner.principal)) exhausted.push(listed.id);
   }
   if (exhausted.length > 0) {
     // A throw is how the fan-out reports an incomplete eraser (`failedFeatures`).
@@ -97,3 +102,26 @@ export async function eraseSubjectProposals(tenantId: string, subjectKey: string
 }
 
 registerSubjectEraser(eraseSubjectProposals);
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectProposals`, matched the
+ * SAME way (the tenant prefix scan, `owner.principal` equal to a key form).
+ *  - `reviewableProposals`: each proposal the person accepted (and so owns): id,
+ *    kind, state, title, when. The proposal is workspace content the eraser
+ *    keeps; it is returned because it is what the person's name is attached to.
+ * The artifact (an inert tool sequence, org content), rationale and source run
+ * ids are left out. Read only.
+ */
+export async function exportSubjectProposals(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const out = (await proposals.listByPrefix(`${tenantId}::`))
+    .filter((p) => p.owner.tenant === tenantId && p.owner.principal !== undefined && forms.has(p.owner.principal))
+    .map((p) => ({
+      id: p.id, kind: p.kind, state: p.state, ...(p.title !== undefined ? { title: p.title } : {}),
+      ...(p.owner.workspace !== undefined ? { workspace: p.owner.workspace } : {}), principal: p.owner.principal,
+      createdAt: p.createdAt, ...(p.updatedAt ? { updatedAt: p.updatedAt } : {}),
+    }));
+  return out.length ? { reviewableProposals: out } : {};
+}
+registerSubjectExporter(exportSubjectProposals, { mirrors: ['eraseSubjectProposals'] });

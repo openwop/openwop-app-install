@@ -18,6 +18,7 @@
  * None of these needs a schema migration (ADR 1043 Alternatives).
  */
 import { DurableCollection } from '../host/hostExtPersistence.js';
+import { declareCollection } from '../host/dataCatalog.js';
 import { createLogger } from '../observability/logger.js';
 import { subjectKeyForms } from '../host/subjectErasureRedaction.js';
 import type { RelayChannel } from './types.js';
@@ -48,6 +49,9 @@ export interface RelayActivationRow {
 }
 
 const activations = new DurableCollection<RelayActivationRow>('messaging:relay-activation', (r) => r.relayId, undefined, (r) => r.tenantId);
+declareCollection('messaging:relay-activation', { // ADR 1169 P2
+  owner: 'host', description: 'The registration of one relay device not activated yet: who registered it, the account id they gave and the wrong activation codes per caller', tenantKey: 'indexed', pii: ['registeredBy', 'accountId'], erasure: 'eraser', retention: { kind: 'scratch', hours: 24 },
+});
 
 export async function recordRegistration(input: { relayId: string; tenantId: string; registeredBy?: string; accountId?: string }): Promise<void> {
   await activations.put({
@@ -87,6 +91,9 @@ export const clearRegistration = (relayId: string): Promise<boolean> => activati
 interface TokenGraceRow { tokenHash: string; relayId: string; tenantId: string; validUntil: string }
 
 const grace = new DurableCollection<TokenGraceRow>('messaging:relay-token-grace', (g) => g.tokenHash, undefined, (g) => g.tenantId);
+declareCollection('messaging:relay-token-grace', { // ADR 1169 P2
+  owner: 'host', description: 'A previous or revoked relay device token, held as a hash, with the device it still names until its grace ends', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 30 },
+});
 
 export async function recordTokenGrace(tokenHash: string, relayId: string, tenantId: string, validUntil: string): Promise<void> {
   await grace.put({ tokenHash, relayId, tenantId, validUntil });
@@ -108,6 +115,9 @@ export async function relayForGraceToken(tokenHash: string, now: number = Date.n
 export interface RelayPresenceRow { relayId: string; tenantId: string; channel: RelayChannel; lastHeartbeatAt: string; offlineSince?: string }
 
 const presence = new DurableCollection<RelayPresenceRow>('messaging:relay-presence', (p) => p.relayId, undefined, (p) => p.tenantId);
+declareCollection('messaging:relay-presence', { // ADR 1169 P2
+  owner: 'host', description: 'The last heartbeat of one relay device and whether the sweep marked it offline', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per device; deleted when the device is revoked' },
+});
 
 /** Record a heartbeat. Returns true when the device was marked offline before (it is back). */
 export async function recordHeartbeat(relayId: string, tenantId: string, channel: RelayChannel, at: string): Promise<boolean> {
@@ -190,6 +200,9 @@ export async function sweepRelayPresence(
 interface EgressAttemptRow { egressId: string; relayId: string; tenantId: string; attempts: number; lastError?: string }
 
 const attempts = new DurableCollection<EgressAttemptRow>('messaging:relay-egress-attempts', (a) => a.egressId, undefined, (a) => a.tenantId);
+declareCollection('messaging:relay-egress-attempts', { // ADR 1169 P2
+  owner: 'host', description: 'The count of transient failures one relay device reported for one queued outbound message, with the last error', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 30 },
+});
 
 /** Count one transient failure; returns the new count. */
 export async function recordEgressAttempt(egressId: string, relayId: string, tenantId: string, error: string): Promise<number> {
@@ -225,6 +238,21 @@ export async function purgeRelayLifecycle(relayId: string, tenantId: string): Pr
  * Subject erasure (ADR 0464): a registration names the person who registered
  * the device and the account id they gave. Called from `eraseRelayOwnerSubject`.
  */
+/** ADR 1170 P2 — read-only: the registrations `eraseRelayRegistrationSubject`
+ *  would delete, matched the same way (`registeredBy` in the key forms, or the
+ *  `accountId` equal to the key). The per-caller failure counts are not returned. */
+export async function listRelayRegistrationsForExport(tenantId: string, subjectKey: string): Promise<Array<{ relayId: string; registeredBy?: string; accountId?: string; locked?: boolean; createdAt: string }>> {
+  const forms = subjectKeyForms(subjectKey).forms;
+  return (await activations.listForTenantIndexed(tenantId))
+    .filter((r) => r.tenantId === tenantId && ((r.registeredBy && forms.has(r.registeredBy)) || (r.accountId && r.accountId === subjectKey)))
+    .map((r) => ({
+      relayId: r.relayId,
+      ...(r.registeredBy ? { registeredBy: forms.has(r.registeredBy) ? r.registeredBy : 'other-participant' } : {}),
+      ...(r.accountId ? { accountId: r.accountId === subjectKey ? r.accountId : 'other-participant' } : {}),
+      ...(r.locked ? { locked: true } : {}), createdAt: r.createdAt,
+    }));
+}
+
 export async function eraseRelayRegistrationSubject(tenantId: string, subjectKey: string): Promise<number> {
   const forms = subjectKeyForms(subjectKey).forms;
   let n = 0;

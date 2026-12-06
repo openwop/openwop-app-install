@@ -175,9 +175,11 @@ describe('ADR 0888 D1 — a shared workspace lists the people who chose to be se
   });
 
   it('PROF2CD-3 — a share proved under a pre-bind subject survives the member re-key to the userId', async () => {
-    const { bob, aliceWs, ws } = await team();
-    // Bob shared while his member row was keyed by his unbound principal; the bind
-    // re-keyed it to his userId, so the stored subject no longer matches any row.
+    const { bob, aliceWs, bobWs, ws } = await team();
+    // Bob shared (his profile lists ws — the source of truth the read re-checks)
+    // while his member row was keyed by his unbound principal; the bind re-keyed
+    // it to his userId, so the stored subject no longer matches any row.
+    expect((await call(bobWs, 'PUT', `${P}/me/workspace-share`)).status).toBe(200);
     await putShare({ workspaceId: ws, userId: bob.userId, memberSubject: 'oidc:pre-bind-bob', sharedAt: new Date().toISOString() });
     expect(ids(await dirOf(aliceWs))).toContain(bob.userId);
   });

@@ -1190,6 +1190,129 @@ export const MIGRATIONS: Record<number, (db: Database) => void> = {
     // or with the flag off, projects no `cacheKey`, which §C.3 reads as RFC 0041's recipe.
     addColumnIfTableExists(db, 'invocation_log', 'llm_cache_key', 'TEXT');
   },
+  55: (db) => {
+    // ADR 1165 — tenant keys on the audit log and the run's child tables, and
+    // two duplicate indexes retired. Mirrors postgres mig 53; see it for why the
+    // columns are nullable, why existing rows are filled in the background, and
+    // why `audit_log` is exempt from tenant teardown.
+    if (addColumnIfTableExists(db, 'audit_log', 'tenant_id', 'TEXT')) {
+      db.exec(`CREATE INDEX IF NOT EXISTS idx_audit_tenant_ts ON audit_log (tenant_id, timestamp DESC) WHERE tenant_id IS NOT NULL;`);
+    }
+    addColumnIfTableExists(db, 'events', 'tenant_id', 'TEXT');
+    addColumnIfTableExists(db, 'interrupts', 'tenant_id', 'TEXT');
+    addColumnIfTableExists(db, 'invocation_log', 'tenant_id', 'TEXT');
+    addColumnIfTableExists(db, 'invocation_claim', 'tenant_id', 'TEXT');
+    // `UNIQUE (run_id, sequence)` and the workspace_files PRIMARY KEY each
+    // already have an automatic index on exactly these columns.
+    db.exec(`DROP INDEX IF EXISTS idx_events_run_seq; DROP INDEX IF EXISTS idx_workspace_files_owner;`);
+  },
+  56: (db) => {
+    // ADR 1180 P2 (DOC-2 expand) — the `host_ext_kv` descriptive columns.
+    // Mirrors postgres mig 54; see it. Guarded per column (pragma table_info),
+    // so re-running is a no-op. Existing rows keep NULLs (and `version` 0)
+    // until their next write or the later backfill.
+    if (!addColumnIfTableExists(db, 'host_ext_kv', 'ns', 'TEXT')) return;
+    addColumnIfTableExists(db, 'host_ext_kv', 'tenant_id', 'TEXT');
+    addColumnIfTableExists(db, 'host_ext_kv', 'version', 'INTEGER NOT NULL DEFAULT 0');
+    addColumnIfTableExists(db, 'host_ext_kv', 'expires_at', 'TEXT');
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS host_ext_kv_ns_tenant ON host_ext_kv (ns, tenant_id);
+      CREATE INDEX IF NOT EXISTS host_ext_kv_expires_at ON host_ext_kv (expires_at) WHERE expires_at IS NOT NULL;
+    `);
+  },
+  57: (db) => {
+    // ADR 1186 (WS14 ANA-2) — the analytics event outbox. Mirrors postgres
+    // mig 55; see it. Timestamps are ISO-8601 TEXT like every sqlite table;
+    // `properties` is JSON TEXT.
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS analytics_event_outbox (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        subject_ref TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        occurred_at TEXT NOT NULL,
+        source TEXT NOT NULL,
+        properties TEXT NOT NULL,
+        dedupe_key TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL,
+        exported_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_analytics_outbox_unexported ON analytics_event_outbox (created_at) WHERE exported_at IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_analytics_outbox_tenant ON analytics_event_outbox (tenant_id, occurred_at);
+    `);
+  },
+  58: () => {
+    // ADR 1180 P7 (D5, DOC-10) — postgres mig 56 adds `host_ext_kv.v_json
+    // JSONB`. SQLite deliberately adds NO column: its JSON functions
+    // (json_extract, and expression indexes on them) read the TEXT `v`
+    // directly, so a second TEXT copy would double every row's bytes and buy
+    // nothing. This step exists so the two migration ladders stay in lockstep
+    // (one step per expand phase); it changes nothing.
+  },
+  59: (db) => {
+    // ADR 1202 (WS15 SEC-3) — `byok_tenant_secrets.expires_at`, ISO TEXT, NULL
+    // = never expires. Mirrors postgres mig 57 (on `byok_secrets`, where the
+    // tenant rows live there). EXPAND ONLY: every existing row reads NULL, so
+    // nothing changes until OPENWOP_BYOK_ANON_PERSIST=on writes an anonymous
+    // row. The index is the retention sweep's purge queue (full, like postgres
+    // mig 57's; see why there).
+    if (!addColumnIfTableExists(db, 'byok_tenant_secrets', 'expires_at', 'TEXT')) return;
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_byok_tenant_secrets_expires ON byok_tenant_secrets (expires_at);`);
+  },
+  60: (db) => {
+    // ADR 1185 ISO-9 (Data A+ Wave 3 P6) — a nullable tenant key on the four
+    // tables that had none. Mirrors postgres mig 58; see it for why there is no
+    // default, no index and no inline backfill. SQLite's ADD COLUMN with no
+    // default is a schema-only change. Guarded per column (pragma table_info),
+    // so re-running is a no-op.
+    addColumnIfTableExists(db, 'chat_messages', 'tenant_id', 'TEXT');
+    addColumnIfTableExists(db, 'relay_outbound', 'tenant_id', 'TEXT');
+    addColumnIfTableExists(db, 'effect_escape_ledger', 'tenant_id', 'TEXT');
+    addColumnIfTableExists(db, 'run_budget', 'tenant_id', 'TEXT');
+  },
+  61: (db) => {
+    // ADR 1200 SEC-7 finding — `messaging_routing_rules.workflow_id` becomes
+    // NULLABLE. Mirrors postgres mig 59. Mig 11 created it `NOT NULL`, and mig
+    // 15 then let a rule bind to an agent INSTEAD of a workflow (the route
+    // enforces exactly one of the two). So every agent-only rule failed its
+    // insert and `POST …/messaging/routing` answered 500. Found by the storage
+    // contract suite. EXPAND ONLY: every existing row has a workflow_id and
+    // keeps it; only the constraint goes.
+    //
+    // SQLite cannot drop a NOT NULL in place, so this is a table rebuild in the
+    // mig 36 shape: one BEGIN/COMMIT (a crash leaves the old table whole), a
+    // DROP IF EXISTS of the scratch table (a retry after a crash starts clean),
+    // every column copied by name, the index recreated. Skipped when the table
+    // is absent (synthetic forward-pinned DBs in the migration unit tests) or
+    // the column is already nullable, so re-running is a no-op.
+    const col = db
+      .prepare(`SELECT "notnull" AS nn FROM pragma_table_info('messaging_routing_rules') WHERE name = 'workflow_id'`)
+      .get() as { nn: number } | undefined;
+    if (!col || col.nn === 0) return;
+    db.exec(`
+      BEGIN;
+      DROP TABLE IF EXISTS messaging_routing_rules_v2;
+      CREATE TABLE messaging_routing_rules_v2 (
+        rule_id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        channel TEXT,
+        pattern TEXT NOT NULL,
+        workflow_id TEXT,
+        priority INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        agent_id TEXT
+      );
+      INSERT INTO messaging_routing_rules_v2
+        (rule_id, tenant_id, channel, pattern, workflow_id, priority, created_at, agent_id)
+        SELECT rule_id, tenant_id, channel, pattern, workflow_id, priority, created_at, agent_id
+        FROM messaging_routing_rules;
+      DROP TABLE messaging_routing_rules;
+      ALTER TABLE messaging_routing_rules_v2 RENAME TO messaging_routing_rules;
+      CREATE INDEX IF NOT EXISTS idx_messaging_routing_tenant
+        ON messaging_routing_rules (tenant_id, priority DESC);
+      COMMIT;
+    `);
+  },
 };
 
 /** Highest defined migration — DERIVED from MIGRATIONS, never a hand-bumped cap
@@ -1236,17 +1359,16 @@ export function applyMigrations(db: Database): void {
       throw new Error(`Missing migration for schema version ${v}`);
     }
     migration(db);
-  }
-
-  if (current === 0) {
-    db.prepare(`INSERT INTO __schema_version (id, version, applied_at) VALUES (1, ?, ?)`).run(
-      LATEST_SCHEMA_VERSION,
-      new Date().toISOString(),
-    );
-  } else if (current < LATEST_SCHEMA_VERSION) {
-    db.prepare(`UPDATE __schema_version SET version = ?, applied_at = ? WHERE id = 1`).run(
-      LATEST_SCHEMA_VERSION,
-      new Date().toISOString(),
-    );
+    // ADR 1163 — stamp the version after EACH step, not once at the end, so a
+    // crash between steps resumes at the first unapplied one instead of
+    // re-running everything since the last boot. The step itself is not wrapped
+    // in a transaction here: two steps open their own (`BEGIN` in the
+    // user_agents rebuild, `db.transaction` in a later one) and SQLite cannot
+    // nest a raw `BEGIN`. One process owns the file, so there is no second
+    // runner to serialise against (the Postgres adapter takes an advisory lock).
+    db.prepare(
+      `INSERT INTO __schema_version (id, version, applied_at) VALUES (1, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET version = excluded.version, applied_at = excluded.applied_at`,
+    ).run(v, new Date().toISOString());
   }
 }

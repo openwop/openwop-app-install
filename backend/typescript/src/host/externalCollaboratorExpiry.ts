@@ -35,7 +35,7 @@ export function startCollaboratorExpiryNotices(): { stop: () => void } | null {
       log.warn('collab_expiry_notice_tick_failed', { error: err instanceof Error ? err.message : String(err) });
     } finally { running = false; }
   };
-  const timer = setInterval(() => void runUnderWorkerContract(tick), POLL_MS);
+  const timer = setInterval(() => void runUnderWorkerContract(tick, { job: 'external-collaborator-expiry' }), POLL_MS);
   if (typeof timer.unref === 'function') timer.unref();
   return { stop: () => { clearInterval(timer); started = false; } };
 }

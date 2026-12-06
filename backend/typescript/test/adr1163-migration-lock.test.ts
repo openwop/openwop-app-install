@@ -1,0 +1,345 @@
+/**
+ * ADR 1163 — schema and app migrations are serialised across instances, and
+ * each step lands atomically with its version stamp.
+ *
+ * WHY THIS EXISTS. Before ADR 1163 neither runner took a lock, and both wrote
+ * their version ONCE, after the last step. Two instances booting together both
+ * ran every pending step; a crash between steps left the schema ahead of its
+ * stamp, and the next boot re-ran steps that were not all re-runnable (Postgres
+ * v21 / v22 / v34). The whole suite was green throughout, because every test
+ * boots one process against an empty database.
+ *
+ * What is asserted here, and on what:
+ *  - per-step stamping + rollback of a failing step: the REAL `applyMigrations`
+ *    on pg-mem, with injected steps;
+ *  - the lock protocol (`withAdvisoryLock`): the real function against a
+ *    scripted client, including the timeout and the unlock-on-throw paths;
+ *  - two concurrent boots apply each step ONCE: the real
+ *    `applyMigrationsLocked` on one pg-mem database through two sessions that
+ *    share a faithful advisory-lock table (pg-mem has no advisory locks);
+ *  - `runAppMigrations`: the real runner on the real SQLite adapter.
+ *
+ * NOT covered here: Postgres's own advisory-lock semantics. That is the
+ * `adr1163-migration-lock-postgres-live` file, which needs a real server.
+ *
+ * Red when: the per-step stamp moves back to the end (case 2, 3); the failing
+ * step's stamp is written anyway (case 2); the lock is not taken or the version
+ * is not re-read inside it (case 6, 8); the unlock leaves the `finally` (case 5);
+ * the app-migration timeout stops failing open (case 10).
+ */
+import { describe, expect, it } from 'vitest';
+import { newDb } from 'pg-mem';
+import {
+  applyMigrations,
+  applyMigrationsLocked,
+  withAdvisoryLock,
+  LATEST_SCHEMA_VERSION,
+  MIGRATION_LOCK_CLASS,
+  SCHEMA_MIGRATION_LOCK_ID,
+  type Queryable,
+} from '../src/storage/postgres/schema.js';
+import { MigrationLockTimeoutError, type Storage } from '../src/storage/storage.js';
+import { openStorage } from '../src/storage/index.js';
+import { runAppMigrations, type AppMigration } from '../src/host/appMigrations.js';
+
+type Step = (client: Queryable) => Promise<void>;
+
+/**
+ * pg-mem LIMIT, worked around HERE and not in production code: it rejects a
+ * second `CREATE TABLE IF NOT EXISTS` for a table that already exists when the
+ * statement carries constraints ("AST parts have not been read"), where real
+ * Postgres answers with a NOTICE. Every boot issues exactly that statement for
+ * `__schema_version`, so a second `applyMigrations` on one pg-mem database would
+ * fail for a reason no real server has. This drops ONLY that repeat.
+ */
+function tolerateRepeatBootstrap(inner: Queryable, state: { bootstrapped: boolean }): Queryable {
+  return {
+    async query<R extends Record<string, unknown>>(text: string, p?: readonly unknown[]) {
+      if (text.includes('CREATE TABLE IF NOT EXISTS __schema_version')) {
+        if (state.bootstrapped) return { rows: [] as R[] };
+        state.bootstrapped = true;
+      }
+      return inner.query<R>(text, p);
+    },
+  };
+}
+
+async function pgMemClient(): Promise<{ client: Queryable; end: () => Promise<void> }> {
+  const db = newDb();
+  const { Client } = db.adapters.createPg();
+  const c = new Client();
+  await c.connect();
+  return { client: tolerateRepeatBootstrap(c as unknown as Queryable, { bootstrapped: false }), end: () => c.end() };
+}
+
+async function version(client: Queryable): Promise<number | null> {
+  const r = await client.query<{ version: number }>(`SELECT version FROM __schema_version WHERE id = 1`);
+  return r.rows[0]?.version ?? null;
+}
+
+describe('ADR 1163 — applyMigrations stamps each step atomically (pg-mem)', () => {
+  it('1. a fresh database reaches the latest real schema version', async () => {
+    const { client, end } = await pgMemClient();
+    try {
+      const out = await applyMigrations(client);
+      expect(out.from).toBe(0);
+      expect(out.to).toBe(LATEST_SCHEMA_VERSION);
+      expect(out.applied).toHaveLength(LATEST_SCHEMA_VERSION);
+      expect(await version(client)).toBe(LATEST_SCHEMA_VERSION);
+      // A second boot applies nothing.
+      expect((await applyMigrations(client)).applied).toEqual([]);
+    } finally {
+      await end();
+    }
+  });
+
+  it('2. a failing step leaves the stamp at the last step that committed', async () => {
+    const { client, end } = await pgMemClient();
+    const ran: number[] = [];
+    const steps: Record<number, Step> = {
+      1: async (c) => { ran.push(1); await c.query(`CREATE TABLE t1 (id INT)`); },
+      2: async (c) => { ran.push(2); await c.query(`CREATE TABLE t2 (id INT)`); },
+      3: async () => { ran.push(3); throw new Error('boom'); },
+      4: async (c) => { ran.push(4); await c.query(`CREATE TABLE t4 (id INT)`); },
+    };
+    try {
+      await expect(applyMigrations(client, steps)).rejects.toThrow(/v3 failed and was rolled back; the database is at v2: boom/);
+      expect(ran).toEqual([1, 2, 3]);
+      expect(await version(client)).toBe(2);
+    } finally {
+      await end();
+    }
+  });
+
+  it('3. the next boot resumes at the failed step and does not re-run committed ones', async () => {
+    const { client, end } = await pgMemClient();
+    const ran: number[] = [];
+    let failThree = true;
+    const steps: Record<number, Step> = {
+      // NOT re-runnable on purpose: a second execution would throw "already exists".
+      1: async (c) => { ran.push(1); await c.query(`CREATE TABLE once1 (id INT)`); },
+      2: async (c) => { ran.push(2); await c.query(`CREATE TABLE once2 (id INT)`); },
+      3: async (c) => { ran.push(3); if (failThree) throw new Error('boom'); await c.query(`CREATE TABLE once3 (id INT)`); },
+    };
+    try {
+      await expect(applyMigrations(client, steps)).rejects.toThrow(/boom/);
+      failThree = false;
+      const out = await applyMigrations(client, steps);
+      expect(out).toEqual({ from: 2, to: 3, applied: [3] });
+      expect(ran).toEqual([1, 2, 3, 3]);
+      expect(await version(client)).toBe(3);
+    } finally {
+      await end();
+    }
+  });
+});
+
+/** A scripted client for the lock protocol: answers `pg_try_advisory_lock`
+ *  from `grants` (one boolean per attempt) and records every statement. */
+function scriptedClient(grants: boolean[]): { client: Queryable; sql: string[]; params: unknown[][] } {
+  const sql: string[] = [];
+  const params: unknown[][] = [];
+  const client: Queryable = {
+    async query<R extends Record<string, unknown>>(text: string, p?: readonly unknown[]) {
+      sql.push(text.trim());
+      params.push([...(p ?? [])]);
+      if (text.includes('pg_try_advisory_lock')) {
+        const locked = grants.length > 0 ? grants.shift()! : false;
+        return { rows: [{ locked } as unknown as R] };
+      }
+      return { rows: [] as R[] };
+    },
+  };
+  return { client, sql, params };
+}
+
+describe('ADR 1163 — withAdvisoryLock protocol', () => {
+  it('4b. a database with no advisory-lock functions runs fn unlocked and says so; other errors still throw', async () => {
+    const calls: string[] = [];
+    const noLocks = (err: Error & { code?: string }): Queryable => ({
+      async query<R extends Record<string, unknown>>(text: string) {
+        calls.push(text.trim());
+        if (text.includes('pg_try_advisory_lock')) throw err;
+        return { rows: [] as R[] };
+      },
+    });
+    const pgMemLike = Object.assign(new Error('ERROR: function pg_try_advisory_lock(text,text) does not exist'), {});
+    let said = '';
+    let runs = 0;
+    expect(await withAdvisoryLock(noLocks(pgMemLike), SCHEMA_MIGRATION_LOCK_ID, async () => { runs += 1; return 'ran'; }, { onUnavailable: (r) => { said = r; } })).toBe('ran');
+    expect(runs).toBe(1);
+    expect(said).toMatch(/does not exist/);
+    expect(calls.some((c) => c.includes('pg_advisory_unlock'))).toBe(false);
+    // The SQLSTATE alone is enough.
+    expect(await withAdvisoryLock(noLocks(Object.assign(new Error('x'), { code: '42883' })), SCHEMA_MIGRATION_LOCK_ID, async () => 'ran')).toBe('ran');
+    // A driver that answers with no row at all (a scripted fake) is treated the
+    // same way, instead of polling for the full timeout (gate finding, 2026-11-27).
+    const empty: Queryable = { async query<R extends Record<string, unknown>>() { return { rows: [] as R[] }; } };
+    let emptySaid = '';
+    expect(await withAdvisoryLock(empty, SCHEMA_MIGRATION_LOCK_ID, async () => 'ran', { timeoutMs: 50, pollMs: 5, onUnavailable: (r) => { emptySaid = r; } })).toBe('ran');
+    expect(emptySaid).toMatch(/no row/);
+    // A dropped connection is NOT absorbed: fn must not run unlocked on a real failure.
+    let ranOnFailure = false;
+    await expect(withAdvisoryLock(noLocks(Object.assign(new Error('Connection terminated'), { code: '57P01' })), SCHEMA_MIGRATION_LOCK_ID, async () => { ranOnFailure = true; })).rejects.toThrow('Connection terminated');
+    expect(ranOnFailure).toBe(false);
+  });
+
+
+  it('4. waits until the lock is granted, runs fn once, then unlocks with the same key', async () => {
+    const { client, sql, params } = scriptedClient([false, false, true]);
+    let waits = 0;
+    let runs = 0;
+    const out = await withAdvisoryLock(client, SCHEMA_MIGRATION_LOCK_ID, async () => { runs += 1; return 'done'; }, { pollMs: 1, onWait: () => { waits += 1; } });
+    expect(out).toBe('done');
+    expect(runs).toBe(1);
+    expect(waits).toBe(1); // announced once, not once per poll
+    expect(sql.filter((s) => s.includes('pg_try_advisory_lock'))).toHaveLength(3);
+    expect(sql[sql.length - 1]).toContain('pg_advisory_unlock');
+    expect(params[0]).toEqual([MIGRATION_LOCK_CLASS, SCHEMA_MIGRATION_LOCK_ID]);
+    expect(params[params.length - 1]).toEqual([MIGRATION_LOCK_CLASS, SCHEMA_MIGRATION_LOCK_ID]);
+  });
+
+  it('5. unlocks when fn throws', async () => {
+    const { client, sql } = scriptedClient([true]);
+    await expect(withAdvisoryLock(client, SCHEMA_MIGRATION_LOCK_ID, async () => { throw new Error('inner'); })).rejects.toThrow('inner');
+    expect(sql[sql.length - 1]).toContain('pg_advisory_unlock');
+  });
+
+  it('6. times out without running fn, and without unlocking a lock it never held', async () => {
+    const { client, sql } = scriptedClient([]);
+    let runs = 0;
+    const p = withAdvisoryLock(client, SCHEMA_MIGRATION_LOCK_ID, async () => { runs += 1; }, { timeoutMs: 20, pollMs: 5 });
+    await expect(p).rejects.toBeInstanceOf(MigrationLockTimeoutError);
+    expect(runs).toBe(0);
+    expect(sql.some((s) => s.includes('pg_advisory_unlock'))).toBe(false);
+  });
+});
+
+/** Two pg-mem sessions on ONE database, with a faithful session advisory lock
+ *  layered on top (pg-mem implements neither function). */
+async function twoSessions(): Promise<{ a: Queryable; b: Queryable; end: () => Promise<void> }> {
+  const db = newDb();
+  const { Client } = db.adapters.createPg();
+  const held = new Map<string, symbol>();
+  const boot = { bootstrapped: false }; // one database ⇒ one shared flag
+  const session = async (): Promise<{ q: Queryable; end: () => Promise<void> }> => {
+    const c = new Client();
+    await c.connect();
+    const me = Symbol('session');
+    const base = tolerateRepeatBootstrap(c as unknown as Queryable, boot);
+    const q: Queryable = {
+      async query<R extends Record<string, unknown>>(text: string, p?: readonly unknown[]) {
+        const key = `${String(p?.[0])}:${String(p?.[1])}`;
+        if (text.includes('pg_try_advisory_lock')) {
+          const owner = held.get(key);
+          if (owner === undefined) held.set(key, me);
+          return { rows: [{ locked: owner === undefined || owner === me } as unknown as R] };
+        }
+        if (text.includes('pg_advisory_unlock')) {
+          if (held.get(key) === me) held.delete(key);
+          return { rows: [] as R[] };
+        }
+        return base.query<R>(text, p);
+      },
+    };
+    return { q, end: () => c.end() };
+  };
+  const s1 = await session();
+  const s2 = await session();
+  return { a: s1.q, b: s2.q, end: async () => { await s1.end(); await s2.end(); } };
+}
+
+describe('ADR 1163 — two instances booting together', () => {
+  it('7. each step runs exactly once across both', async () => {
+    const { a, b, end } = await twoSessions();
+    const ran: number[] = [];
+    const steps: Record<number, Step> = {
+      1: async (c) => { ran.push(1); await new Promise((r) => setTimeout(r, 15)); await c.query(`CREATE TABLE s1 (id INT)`); },
+      2: async (c) => { ran.push(2); await new Promise((r) => setTimeout(r, 15)); await c.query(`CREATE TABLE s2 (id INT)`); },
+    };
+    try {
+      const [ra, rb] = await Promise.all([
+        applyMigrationsLocked(a, { pollMs: 2 }, steps),
+        applyMigrationsLocked(b, { pollMs: 2 }, steps),
+      ]);
+      expect(ran).toEqual([1, 2]);
+      expect([ra.applied.length, rb.applied.length].sort()).toEqual([0, 2]);
+      expect(await version(a)).toBe(2);
+    } finally {
+      await end();
+    }
+  });
+
+  it('8. WITHOUT the lock the same two boots both run every step (the control)', async () => {
+    const { a, b, end } = await twoSessions();
+    const ran: number[] = [];
+    const steps: Record<number, Step> = {
+      1: async (c) => { ran.push(1); await new Promise((r) => setTimeout(r, 15)); await c.query(`CREATE TABLE IF NOT EXISTS s1 (id INT)`); },
+    };
+    try {
+      await Promise.allSettled([applyMigrations(a, steps), applyMigrations(b, steps)]);
+      expect(ran).toEqual([1, 1]);
+    } finally {
+      await end();
+    }
+  });
+});
+
+describe('ADR 1163 — runAppMigrations (real SQLite adapter)', () => {
+  const counting = (log: number[], opts: { failAt?: number; delayMs?: number } = {}): AppMigration[] =>
+    [1, 2, 3].map((version) => ({
+      version,
+      name: `m${version}`,
+      async run(): Promise<void> {
+        log.push(version);
+        if (opts.delayMs) await new Promise((r) => setTimeout(r, opts.delayMs));
+        if (opts.failAt === version) throw new Error(`fail ${version}`);
+      },
+    }));
+
+  it('9. two concurrent boots run each migration once, and the counter is written per step', async () => {
+    const storage = await openStorage('memory://');
+    const log: number[] = [];
+    const migrations = counting(log, { delayMs: 10 });
+    const [x, y] = await Promise.all([runAppMigrations(storage, migrations), runAppMigrations(storage, migrations)]);
+    expect(log).toEqual([1, 2, 3]);
+    expect([x.applied.length, y.applied.length].sort()).toEqual([0, 3]);
+    expect(await storage.getAppMeta('app_migration_version')).toBe('3');
+
+    const log2: number[] = [];
+    const s2 = await openStorage('memory://');
+    await expect(runAppMigrations(s2, counting(log2, { failAt: 3 }))).rejects.toThrow('fail 3');
+    expect(await s2.getAppMeta('app_migration_version')).toBe('2');
+    const log3: number[] = [];
+    expect((await runAppMigrations(s2, counting(log3))).applied).toEqual([3]);
+    expect(log3).toEqual([3]);
+  });
+
+  it('10. a lock timeout fails OPEN: the migrations still run, unlocked', async () => {
+    const real = await openStorage('memory://');
+    const stuck: Storage = {
+      ...real,
+      async withMigrationLock(): Promise<never> { throw new MigrationLockTimeoutError(300_000); },
+    };
+    const log: number[] = [];
+    const out = await runAppMigrations(stuck, counting(log));
+    expect(out.applied).toEqual([1, 2, 3]);
+    expect(await real.getAppMeta('app_migration_version')).toBe('3');
+  });
+
+  it('11. a non-timeout failure of the lock is NOT swallowed', async () => {
+    const real = await openStorage('memory://');
+    const broken: Storage = { ...real, async withMigrationLock(): Promise<never> { throw new Error('connection refused'); } };
+    const log: number[] = [];
+    await expect(runAppMigrations(broken, counting(log))).rejects.toThrow('connection refused');
+    expect(log).toEqual([]);
+  });
+
+  it('12. a storage without the lock (a test double) still runs, unlocked', async () => {
+    const real = await openStorage('memory://');
+    const { withMigrationLock: _omit, ...bare } = real;
+    void _omit;
+    const log: number[] = [];
+    expect((await runAppMigrations(bare as Storage, counting(log))).applied).toEqual([1, 2, 3]);
+  });
+});

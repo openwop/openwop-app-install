@@ -72,7 +72,7 @@ const groundingFor = (verdictId: string, outcome: FidelityVerdict['outcome']) =>
 /** A stored AI product asset whose grounding names `verdictId` (the gate reads it). */
 async function asset(orgId: string, verdictId: string, outcome: FidelityVerdict['outcome']): Promise<MediaAsset> {
   const b64 = Buffer.concat([Buffer.from(PNG, 'base64'), Buffer.from(`#bind${++n}`)]).toString('base64');
-  const s = await mediaStorage.put(T, { contentBase64: b64, contentType: 'image/png' });
+  const s = await mediaStorage.put(T, { owner: { orgId: T }, contentBase64: b64, contentType: 'image/png' });
   return createAsset({ tenantId: T, orgId, name: 'mug.png', contentType: 'image/png', sizeBytes: s.sizeBytes, storageRef: s.storageRef, serveToken: s.serveToken, uploadedBy: 'u-requester', contentHash: createHash('sha256').update(Buffer.from(b64, 'base64')).digest('hex'), lineage: { generatedBy: 'ai' }, grounding: groundingFor(verdictId, outcome) });
 }
 async function withVerdict(outcome: FidelityVerdict['outcome'], orgId = ORG, existing?: MediaAsset): Promise<{ a: MediaAsset; verdictId: string }> {
@@ -218,7 +218,7 @@ describe('ADR 0945 × 0942 — the request route', () => {
         await createMember({ tenantId, orgId, subject, displayName: subject, roles: ['admin'] });
       }
       const verdictId = `fvd:key-${++n}`;
-      const st = await mediaStorage.put(tenantId, { contentBase64: PNG, contentType: 'image/png' });
+      const st = await mediaStorage.put(tenantId, { owner: { orgId: tenantId }, contentBase64: PNG, contentType: 'image/png' });
       const a = await createAsset({ tenantId, orgId, name: 'key-review.png', contentType: 'image/png', sizeBytes: st.sizeBytes, storageRef: st.storageRef, serveToken: st.serveToken,
         uploadedBy: requester, contentHash: createHash('sha256').update(Buffer.from(PNG, 'base64')).digest('hex'), lineage: { generatedBy: 'ai' }, grounding: groundingFor(verdictId, 'needs_review') });
       await recordVerdict({ verdictId, tenantId, orgId, assetId: a.assetId, assetSha256: a.contentHash!, mode: 'composite', productId: 'prod:mug',
@@ -255,7 +255,7 @@ describe('ADR 0945 × 0942 — the request route', () => {
     }
     const verdictId = `fvd:route-${++n}`;
     const b64 = Buffer.concat([Buffer.from(PNG, 'base64'), Buffer.from(`#route${n}`)]).toString('base64');
-    const st = await mediaStorage.put(W, { contentBase64: b64, contentType: 'image/png' });
+    const st = await mediaStorage.put(W, { owner: { orgId: W }, contentBase64: b64, contentType: 'image/png' });
     const a = await createAsset({ tenantId: W, orgId: org, name: 'mug.png', contentType: 'image/png', sizeBytes: st.sizeBytes, storageRef: st.storageRef, serveToken: st.serveToken, uploadedBy: users.writer!, contentHash: createHash('sha256').update(Buffer.from(b64, 'base64')).digest('hex'), lineage: { generatedBy: 'ai' }, grounding: groundingFor(verdictId, 'needs_review') });
     await recordVerdict({ verdictId, tenantId: W, orgId: org, assetId: a.assetId, assetSha256: a.contentHash!, mode: 'composite', productId: 'prod:mug', sources: [{ assetId: 'masset:src', sha256: 'a'.repeat(64) }], checks: [], outcome: 'needs_review', rulesetVersion: FIDELITY_RULESET_VERSION, checkedAt: '2026-10-20T00:00:00Z' });
     const cookie = (userId: string) => { const now = Math.floor(Date.now() / 1000); return `__session=${signSession({ sid: randomBytes(12).toString('hex'), tenantId: W, tier: 'user', userId, personalTenant: `ws:home-${userId}`, iat: now, exp: now + COOKIE_TTL_SECONDS })}`; };

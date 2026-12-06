@@ -19,6 +19,7 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { canonicalJSON } from '../../host/jcs.js';
 import { OpenwopError } from '../../types.js';
 import type { InstalledArtifact, Proposal, ProposalKind, ProposalState } from './types.js';
@@ -32,6 +33,10 @@ import type { InstalledArtifact, Proposal, ProposalKind, ProposalState } from '.
 // is SKIPPED on account-deletion teardown and SURVIVES tenant deletion. The 4th
 // arg makes teardown reach the rows (matches the sibling `suggestionStore.ts`).
 const proposals = new DurableCollection<Proposal>('proposals', (p) => `${p.owner.tenant}::${p.id}`, undefined, (p) => p.owner.tenant);
+declareCollection('proposals', { // ADR 1169 P2
+  owner: 'proposals', description: 'A reviewable-learning proposal: kind, state, title, rationale, the artifact byte image, provenance runs and model, duplicate pointer, owner tenant, workspace and principal, and revision', tenantKey: 'indexed', pii: ['owner.principal'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the workspace record of a proposed automation; no delete path or age-out exists' },
+  references: [{ field: 'provenance.sourceRunIds', target: 'run', onDelete: 'keep' }, { field: 'duplicateOf', target: 'proposals', onDelete: 'keep' }],
+});
 
 const nowIso = (): string => new Date().toISOString();
 

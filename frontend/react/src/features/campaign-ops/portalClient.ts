@@ -17,7 +17,8 @@ export class PortalDecisionError extends Error {
   constructor(readonly kind: PortalFailure) { super(kind); this.name = 'PortalDecisionError'; }
 }
 
-export async function decideApproval(token: string, input: { action: 'approve' | 'reject'; expectedChangeSetHash: string; comment?: string }): Promise<'approved' | 'rejected'> {
+/** `pending` (ADR 0924 P2b): the client's approve counted, and the agency still approves too. */
+export async function decideApproval(token: string, input: { action: 'approve' | 'reject'; expectedChangeSetHash: string; comment?: string }): Promise<'approved' | 'rejected' | 'pending'> {
   let res: Response;
   try {
     res = await fetch(`${config.baseUrl}/host/openwop-app/public-campaign-approval/${encodeURIComponent(token)}/decision`, fetchOpts({
@@ -28,7 +29,7 @@ export async function decideApproval(token: string, input: { action: 'approve' |
   } catch {
     throw new PortalDecisionError('failed');
   }
-  if (res.ok) return ((await res.json()) as { status: 'approved' | 'rejected' }).status;
+  if (res.ok) return ((await res.json()) as { status: 'approved' | 'rejected' | 'pending' }).status;
   if (res.status === 404) throw new PortalDecisionError('gone');
   if (res.status === 401) throw new PortalDecisionError('verify');
   if (res.status === 423) throw new PortalDecisionError('locked');

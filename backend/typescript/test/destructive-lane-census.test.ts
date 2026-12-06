@@ -106,7 +106,18 @@ const HOLD_CONSULT: Record<string, Consult> = {
   // ── whole-tenant teardown ────────────────────────────────────────────────
   [ACCOUNT_TEARDOWN]: { mode: 'asserts' },
   'host/retentionSweepDaemon.ts#pruneAbandonedAnonTenants': { mode: 'asserts' },
+  // ADR 1191 review H2 — the anon lane's steps, extracted so the sweep can also
+  // re-run a failed or stalled teardown from its progress record. Called only
+  // by `pruneAbandonedAnonTenants`, after its `getRetentionHold` check, on both
+  // paths (the abandoned-tenant loop and the retry loop).
+  'host/retentionSweepDaemon.ts#runAnonTeardownSteps': { mode: 'inherits-from:host/retentionSweepDaemon.ts#pruneAbandonedAnonTenants' },
   'host/kanbanService.ts#purgeTenantKanban': { mode: `inherits-from:${ACCOUNT_TEARDOWN}` },
+  // ADR 1192 grade fix PQ-1 — a tenant purge hook (`registerTenantPurgeHook('analytics:
+  // parquet-files', …)`, wrapped in an arrow so it is not a bare registrant), AND called
+  // directly by two ungated doors: the anon→user fold (`routes/migrate.ts`) and the
+  // orphan-prefix sweep. So it reads the hold itself (`listHeldTenantsFrom` /
+  // `getRetentionHold`) and skips a held tenant.
+  'host/analytics/analyticsExporter.ts#purgeTenantAnalyticsFiles': { mode: 'asserts' },
   'host/workflowOwnership.ts#purgeTenantOwnedWorkflowDefs': { mode: `inherits-from:${ACCOUNT_TEARDOWN}` },
   'host/durable/durableQueue.ts#purgeTenantDurableSurfaces': { mode: `inherits-from:${ACCOUNT_TEARDOWN}` },
   'host/vector/vectorTenantPurge.ts#purgeTenantVectors': { mode: `inherits-from:${ACCOUNT_TEARDOWN}` },
@@ -180,25 +191,33 @@ const HOLD_CONSULT: Record<string, Consult> = {
       + '(three seeders call this cascade too, and a seeder blocked by a hold is a different conversation).',
   },
   'host/featureToggles/service.ts#purgeTenantOverrides': { mode: `inherits-from:${ACCOUNT_TEARDOWN}` },
-  // The five `registerTenantPurgeHook` registrants run INSIDE `purgeTenantHostExt`.
+  // The `registerTenantPurgeHook` registrants (named functions) run INSIDE `purgeTenantHostExt`.
+  // ADR 1190 grade ENV-2 — the secret-envelope quarantine rows of a torn-down tenant.
+  'byok/secretResolver.ts#purgeTenantSecretQuarantine': { mode: `registrant-of:${HOSTEXT_PURGE}` },
   'features/assistant/assistantService.ts#purgeTenantAssistantIndexes': { mode: `registrant-of:${HOSTEXT_PURGE}` },
   'features/knowledge-sync/knowledgeSyncService.ts#purgeTenantSyncCursors': { mode: `registrant-of:${HOSTEXT_PURGE}` },
   'features/connections/tenantTeardown.ts#purgeTenantConnectionChildren': { mode: `registrant-of:${HOSTEXT_PURGE}` },
   'features/chat-widget/widgetService.ts#purgeTenantWidgetTokens': { mode: `registrant-of:${HOSTEXT_PURGE}` },
   'features/priority-matrix/priorityMatrixService.ts#purgeTenantPriorityMatrix': { mode: `registrant-of:${HOSTEXT_PURGE}` },
+  // ADR 1168 — media bytes moved to the blob store; its purger is a sixth registrant
+  // (`registerTenantPurgeHook('media:blob-bytes', …)`). Row added with the ADR 1172
+  // correction, which found the census red on this branch for want of it.
+  'host/inMemorySurfaces.ts#purgeTenantMediaBlobs': { mode: `registrant-of:${HOSTEXT_PURGE}` },
 
   // ── the retention daemon and the lanes it ticks ──────────────────────────
   'host/runRetentionSweeper.ts#__runRetentionSweepOnce': { mode: 'asserts' },
   'host/runRetentionSweeper.ts#__runTransientDefGcOnce': { mode: 'asserts' },
   'host/workflowComposeTool.ts#sweepExpiredWorkflowProposals': { mode: 'asserts' },
   'host/retentionSweepDaemon.ts#processRetentionSweep': { mode: `delegates-to:${RETENTION_PURGE}` },
-  'host/retentionSweepDaemon.ts#pruneEngineTables': {
-    mode: 'exempt-unpinned',
-    reason: 'GAP: the ADR records this lane exempt because "engine rows carry no subject data", but `pruneTerminalRuns` deletes RUNS, '
-      + 'and `runs.tenant_id` exists — the run-retention lane (`__runRetentionSweepOnce`) skips a held tenant\'s runs per row while this '
-      + 'lane prunes them by age with no hold read. The invariant "engine rows are not hold-relevant" cannot be pinned; it is contradicted '
-      + 'by the sibling lane. Recorded as OPEN `CNWF-16` (WORKFLOWS-ASSESSMENT); this census only names it.',
-  },
+  // `CNWF-16` CLOSED (ADR 1172 correction, grade-workflows). This row was `exempt-unpinned`
+  // with the GAP "the run-retention lane skips a held tenant's runs per row while this lane
+  // prunes them by age with no hold read". ADR 1172 made that gap live by default (the new-
+  // install 180-day default reaches this prune), so it was fixed rather than re-recorded:
+  // `pruneEngineTables` now reads `listHeldTenantsFrom` once per tick, skips the run prune
+  // when that read throws, and passes the held set to `pruneTerminalRuns`, whose selection
+  // also keeps pinned runs and the source of any non-terminal fork. `asserts` is checked by
+  // (b) on the call's spelling; the behaviour is witnessed in `adr1172-retention-keeps.test.ts`.
+  'host/retentionSweepDaemon.ts#pruneEngineTables': { mode: 'asserts' },
   'host/retentionSweepDaemon.ts#startRetentionSweepDaemon': {
     mode: 'exempt-unpinned',
     reason: 'GAP: the tick itself prunes two dedupe caches directly. `pruneOnceByPrefix` targets the `idempotency` table (no tenant '
@@ -250,8 +269,12 @@ const HOLD_CONSULT: Record<string, Consult> = {
  *
  *  This ceiling exists so GAPs cannot accumulate silently, so raising it is an act someone
  *  has to justify in writing — this is that justification. It is NOT a licence: the next
- *  addition should close `AGKM-11` and lower it to 2, not raise it to 5. */
-const MAX_UNPINNED = 4;
+ *  addition should close `AGKM-11` and lower it to 2, not raise it to 5.
+ *
+ *  LOWERED 4 -> 3, 2026-11-28 (ADR 1172 correction): `pruneEngineTables` (`CNWF-16`) now
+ *  asserts the hold, so its unpinned row is gone. Remaining: the two `AGKM-11` rows and
+ *  `startRetentionSweepDaemon` (`CNWF-17`). */
+const MAX_UNPINNED = 3;
 
 /** (e) the population floor, and the named lanes the ADR enumerates. */
 const MIN_LANES = 13;
@@ -345,6 +368,8 @@ interface Container {
   anchor: string;
   kind: 'fn' | 'route';
   isAsync: boolean;
+  /** A top-level function carrying `export` (P4 follows only module-private helpers). */
+  exported: boolean;
   start: number;
   end: number;
   text: string;
@@ -390,7 +415,8 @@ function parseFile(file: string): Parsed {
   const add = (anchor: string, kind: Container['kind'], node: ts.Node, isAsync: boolean): void => {
     const start = node.getStart(sf);
     const end = node.getEnd();
-    containers.push({ id: `${rel(file)}#${anchor}`, file, anchor, kind, isAsync, start, end, text: stripped.slice(start, end) });
+    const exported = (ts.canHaveModifiers(node) ? ts.getModifiers(node) ?? [] : []).some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+    containers.push({ id: `${rel(file)}#${anchor}`, file, anchor, kind, isAsync, exported, start, end, text: stripped.slice(start, end) });
   };
   // Top-level function containers.
   for (const stmt of sf.statements) {
@@ -428,22 +454,48 @@ function calleeName(call: ts.CallExpression): string | undefined {
   return undefined;
 }
 
+/**
+ * Every `Identifier` in a file, by name, in traversal order. Built ONCE per file.
+ *
+ * WHY: `referencesOf` used to walk the whole AST of every file for every name it
+ * was asked about, and case (c) asks about each `inherits-from` / `registrant-of`
+ * row across the ENTIRE tree, so the file cost rows × all nodes of src. MEASURED
+ * 2026-12-03: case (c) alone took ~21 s on a quiet machine and timed out at its
+ * 60 s budget under gate load (`STACK_TRACE_ERROR`, five red packets), with
+ * every row passing when the file ran alone. Indexing once makes each lookup a
+ * map read, so the same answers cost one walk per file instead of one per row.
+ * Same traversal (`forEachNode`), same order, same filters below.
+ */
+const IDENTIFIERS = new WeakMap<Parsed, Map<string, ts.Identifier[]>>();
+function identifiersOf(p: Parsed): Map<string, ts.Identifier[]> {
+  let byName = IDENTIFIERS.get(p);
+  if (!byName) {
+    const index = new Map<string, ts.Identifier[]>();
+    forEachNode(p.sf, (n) => {
+      if (!ts.isIdentifier(n)) return;
+      const list = index.get(n.text);
+      if (list) list.push(n); else index.set(n.text, [n]);
+    });
+    IDENTIFIERS.set(p, index);
+    byName = index;
+  }
+  return byName;
+}
+
 /** Every `Identifier` node reading `name` that is NOT its declaration, an import/export specifier, or a property name. */
 function referencesOf(p: Parsed, name: string): Array<{ pos: number; asSeamArgOf?: string }> {
   const out: Array<{ pos: number; asSeamArgOf?: string }> = [];
-  forEachNode(p.sf, (n) => {
-    if (ts.isIdentifier(n) && n.text === name) {
-      const parent = n.parent;
-      const isDeclName = (ts.isFunctionDeclaration(parent) || ts.isVariableDeclaration(parent)) && parent.name === n;
-      const isImportExport = ts.isImportSpecifier(parent) || ts.isExportSpecifier(parent) || ts.isImportClause(parent);
-      const isPropertyName = (ts.isPropertyAccessExpression(parent) && parent.name === n)
-        || (ts.isPropertyAssignment(parent) && parent.name === n);
-      if (!isDeclName && !isImportExport && !isPropertyName) {
-        const asSeamArgOf = ts.isCallExpression(parent) && parent.arguments.includes(n as ts.Expression) ? calleeName(parent) : undefined;
-        out.push({ pos: n.getStart(p.sf), ...(asSeamArgOf ? { asSeamArgOf } : {}) });
-      }
+  for (const n of identifiersOf(p).get(name) ?? []) {
+    const parent = n.parent;
+    const isDeclName = (ts.isFunctionDeclaration(parent) || ts.isVariableDeclaration(parent)) && parent.name === n;
+    const isImportExport = ts.isImportSpecifier(parent) || ts.isExportSpecifier(parent) || ts.isImportClause(parent);
+    const isPropertyName = (ts.isPropertyAccessExpression(parent) && parent.name === n)
+      || (ts.isPropertyAssignment(parent) && parent.name === n);
+    if (!isDeclName && !isImportExport && !isPropertyName) {
+      const asSeamArgOf = ts.isCallExpression(parent) && parent.arguments.includes(n as ts.Expression) ? calleeName(parent) : undefined;
+      out.push({ pos: n.getStart(p.sf), ...(asSeamArgOf ? { asSeamArgOf } : {}) });
     }
-  });
+  }
   return out;
 }
 
@@ -471,6 +523,8 @@ function derive(): Derived {
   const lanes = new Set<string>();
   const seamsInSource = new Set<string>();
   const primitiveCallsOutsideAnyLane: string[] = [];
+  /** P3 lanes: containers that CALL a terminal-destruction primitive themselves. */
+  const primitiveCallers = new Set<string>();
   for (const p of PARSED) {
     // P1 — seams declared in source.
     for (const c of p.containers) if (c.kind === 'fn' && SEAM_NAME_RE.test(c.anchor)) seamsInSource.add(c.anchor);
@@ -482,13 +536,34 @@ function derive(): Derived {
         const name = calleeName(n);
         if (name && PRIMITIVES.has(name)) {
           const c = enclosing(p, n.getStart(p.sf));
-          if (c) lanes.add(c.id);
+          if (c) { lanes.add(c.id); primitiveCallers.add(c.id); }
           else primitiveCallsOutsideAnyLane.push(`${rel(p.file)}:${p.sf.getLineAndCharacterOfPosition(n.getStart(p.sf)).line + 1} ${name}(`);
         }
       }
     });
   }
   for (const seam of seamsInSource) { const runner = SEAMS[seam]; if (runner) lanes.add(runner); }
+  // P4 — a P3 lane (it calls a terminal-destruction primitive) that is a MODULE-PRIVATE
+  // top-level function (no `export`) can only be reached from its own file, so the
+  // containers that call it there are the doors onto its destruction and are lanes too
+  // (to a fixpoint). Narrowed to P3 so a private name-matched sweeper (P2) does not drag
+  // in every caller of a cache trim. ADR 1191 review H2 extracted the
+  // anon teardown's steps into the private `runAnonTeardownSteps`, which moved the
+  // `deleteAllTenantData` call out of `pruneAbandonedAnonTenants`; without P4 the walker
+  // lost the very lane that consults the hold for both of its call sites.
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const p of PARSED) {
+      for (const lane of p.containers) {
+        if (lane.kind !== 'fn' || lane.exported || !primitiveCallers.has(lane.id)) continue;
+        for (const ref of referencesOf(p, lane.anchor)) {
+          if (ref.pos >= lane.start && ref.pos < lane.end) continue;
+          const door = enclosing(p, ref.pos);
+          if (door && !primitiveCallers.has(door.id)) { lanes.add(door.id); primitiveCallers.add(door.id); grew = true; }
+        }
+      }
+    }
+  }
   return { lanes, seamsInSource, primitiveCallsOutsideAnyLane };
 }
 

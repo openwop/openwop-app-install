@@ -263,6 +263,19 @@ describe('ConnectionsManager (FP-2)', () => {
     expect(screen.getByLabelText('Reconnect My Slack')).toBeTruthy();
   });
 
+  it('ADR 1204 P2: an active row that cannot refresh and ends soon says when, and offers Reconnect', async () => {
+    mProviders.mockResolvedValue([prov({ id: 'meta-ads', label: 'Meta', kind: 'oauth2', oauthConfigured: true })]);
+    mConnections.mockResolvedValue([
+      conn({ connectionId: 'c-soon', provider: 'meta-ads', kind: 'oauth2', displayName: 'Client Page', status: 'active', reconnectBy: '2026-12-04T12:00:00.000Z' }),
+      conn({ connectionId: 'c-fine', provider: 'meta-ads', kind: 'oauth2', displayName: 'Other Page', status: 'active' }),
+    ]);
+    render(<ConnectionsManager />);
+    await waitFor(() => expect(screen.getByText('Client Page')).toBeTruthy());
+    expect(screen.getByText(/^Ends /)).toBeTruthy();
+    expect(screen.getByLabelText('Reconnect Client Page')).toBeTruthy();
+    expect(screen.queryByLabelText('Reconnect Other Page')).toBeNull();
+  });
+
   it('CONNUX-6: revoking the LAST row lands focus on the list heading, not <body>', async () => {
     mProviders.mockResolvedValue([prov()]);
     mConnections.mockResolvedValueOnce([conn()]).mockResolvedValue([]);

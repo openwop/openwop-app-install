@@ -21,6 +21,7 @@
  */
 import { guardedEgressFetch } from '../../host/webhookEgressGuard.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { createLogger } from '../../observability/logger.js';
 import type { ProviderManifest } from './providerRegistry.js';
 
@@ -60,6 +61,9 @@ interface PinRecord extends McpReachTuple {
 }
 
 const pins = new DurableCollection<PinRecord>('connections:mcp-reach-pin', (r) => r.key);
+declareCollection('connections:mcp-reach-pin', { // ADR 1169 P2
+  owner: 'connections', description: 'The pinned OAuth discovery tuple of one MCP-reach provider and server: resource, issuer, authorize and token endpoints', tenantKey: 'host-global', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'a trust pin, never aged out' },
+});
 
 /** True when §B binds this provider's grant (ADR 0753 D6). */
 export function isMcpReachOAuth(manifest: ProviderManifest): boolean {

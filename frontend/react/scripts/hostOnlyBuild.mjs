@@ -33,7 +33,10 @@ export const HOST_ONLY_ENV = 'OPENWOP_BUDGET_HOST_ONLY';
 /** A path under `src/` no repo writes (leading dot; not a feature root). */
 export const NO_ADOPTER_DIR = '/src/.host-only-build-no-adopter/features/';
 
-const GLOB_LITERAL = /(['"`])\/src\/adopter\/features\//g;
+// `/src/adopter/chrome/` too: chrome/features.tsx globs the adopter's own
+// `knownPathCollisions.ts` (ADR 0718 × ADR 1031). Left alone, that one module
+// reached the host-only bundle and failed the leak check below on KickTodo.
+const GLOB_LITERAL = /(['"`])\/src\/adopter\/(?:features|chrome)\//g;
 const CSS_ADOPTER_IMPORT = /^[ \t]*@import\s+(['"])[^'"\n]*\/adopter\/features\/[^'"\n]*\1[^;\n]*;[ \t]*\r?\n?/gm;
 
 /**

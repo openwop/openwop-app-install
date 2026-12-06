@@ -39,6 +39,7 @@ import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { resolveBorrowedRecall } from '../src/features/twin/borrowedRecall.js';
 import { getUser } from '../src/features/users/usersService.js';
 import { listSubjectNotes } from '../src/host/subjectMemory.js';
+import { clearActiveWorkspace, resolveActiveWorkspace } from '../src/host/activeWorkspacePref.js';
 import { grantTwin } from '../src/host/twinService.js';
 import { hostExtStorage } from '../src/host/hostExtPersistence.js';
 import { listGovernanceDecisions } from '../src/host/governanceDecisionLog.js';
@@ -253,6 +254,15 @@ describe('WF-TWIN-3 — a DSAR from a shared workspace reaches the subject\'s pe
     await member.post(MEM, { content: 'My home address is 12 Elm Street.' });
     // Precondition — the note really is in the HOME partition, not the workspace.
     expect((await listSubjectNotes(memberHome, { kind: 'user', id: memberId })).length).toBe(1);
+    // The fixture's switch left the member's active-workspace pref pointing at
+    // `ws`. Since ADR 1169/1170 CAT-10 that pref is a row the WORKSPACE's DSAR
+    // legitimately deletes (it names the subject and points into this tenant), so
+    // it would make this fan-out non-empty. Remove it first: this case is about a
+    // fan-out that reaches nothing, not about the pref leg.
+    const anyMember = async (): Promise<boolean> => true;
+    expect(await resolveActiveWorkspace(memberId, memberHome, anyMember)).toBe(ws);
+    await clearActiveWorkspace(memberId);
+    expect(await resolveActiveWorkspace(memberId, memberHome, anyMember)).toBe(memberHome);
 
     const del = await owner.del<ErasureView>(
       `/host/openwop-app/consent/orgs/${encodeURIComponent(ws)}/subjects/${encodeURIComponent(memberId)}`,

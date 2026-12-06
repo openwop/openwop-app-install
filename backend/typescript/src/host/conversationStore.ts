@@ -18,12 +18,14 @@
  * @see docs/adr/0043-persistent-conversations.md
  */
 
+import { declareCollection } from './dataCatalog.js';
 import { agentStorageId } from '../executor/agentIdAliases.js';
 import { createHash } from 'node:crypto';
 import { DurableCollection } from './hostExtPersistence.js';
 import { setReadMarker, deleteReadMarkersOf } from './conversationReadState.js';
 import { subjectScope, type Subject } from './subject.js';
 import { registerSubjectEraser } from './subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 import { ERASED, ERASED_USER_REF, subjectKeyForms } from './subjectErasureRedaction.js';
 import { createLogger } from '../observability/logger.js';
 import { OpenwopError } from '../types.js';
@@ -184,6 +186,11 @@ export function subjectConversationId(tenantId: string, subject: Subject): strin
 }
 
 const metas = new DurableCollection<ConversationMeta>('chat:conversation', (m) => `${m.tenantId}:${m.conversationId}`);
+declareCollection('chat:conversation', { // ADR 1169 P2
+  owner: 'host', description: 'Conversation metadata: type, owner, participants, DM key and channel settings', tenantKey: 'id-prefix', pii: ['ownerUserId', 'participants', 'dmKey', 'ownerSubject'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the conversation is deleted; an erasure scrubs the person from it' },
+  rowKey: { kind: 'tenant-id', separator: ':' }, // ADR 1188 grade fix DEL-5: `${tenantId}:${conversationId}`
+});
+
 
 const now = (): string => new Date().toISOString();
 
@@ -499,7 +506,21 @@ function composeBoardGroupMeta(
   }
   // `undefined` ⇒ keep an existing snapshot; `null` ⇒ clear; a string ⇒ set.
   const nextBlock = injectedContextBlock === undefined ? existing?.injectedContextBlock : (injectedContextBlock ?? undefined);
+  // Carry every field this function does not own (the owner's `capabilityScope`,
+  // `conversationRunId`, `branchedFrom`, `client`, …). Rebuilding from a fixed list
+  // dropped them, and dropping `capabilityScope` WIDENED the agent's tools the moment
+  // a chat became a board group. `dmKey` is the one exception: the chat stops being
+  // 1:1, so the "open my chat with X" lookup must no longer land on it.
+  const carried: Partial<ConversationMeta> = existing ? { ...existing } : {};
+  delete carried.dmKey;
+  delete carried.ownerUserId;
+  delete carried.ownerSubject;
+  delete carried.injectedContextBlock;
+  // The legacy spelling of the same snapshot: carried, it would bring a CLEARED
+  // `injectedContextBlock` back on the next read (`loadMeta` normalizes it).
+  delete (carried as Partial<ConversationMeta> & { strategyContext?: string }).strategyContext;
   const next: ConversationMeta = {
+    ...carried,
     conversationId,
     tenantId,
     type: 'group',
@@ -718,6 +739,32 @@ export async function eraseSubjectConversations(tenantId: string, subjectKey: st
  *  reference). Called from the host-erasers boot step (host/hostSubjectErasers.ts). */
 export function registerConversationErasure(): void {
   registerSubjectEraser(eraseSubjectConversations);
+  registerSubjectExporter(exportSubjectConversations, { mirrors: ['eraseSubjectConversations'] });
+}
+
+/** ADR 1170 — the conversations the subject owns or takes part in (the rows the
+ *  eraser scrubs). Other people's participant refs are replaced with a neutral
+ *  marker and the DM key is left out: an access export returns this person's
+ *  data, not a list of who else they talk to by id. */
+export async function exportSubjectConversations(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const forms = subjectKeyForms(subjectKey).forms;
+  const rows: unknown[] = [];
+  for (const m of await metas.listByPrefix(`${tenantId}:`)) {
+    const ownerHit = m.ownerUserId !== undefined && forms.has(m.ownerUserId);
+    const partHit = m.participants.some((p) => forms.has(p.subjectRef));
+    const subjHit = m.ownerSubject?.kind === 'user' && forms.has(m.ownerSubject.id);
+    const dmHit = m.dmKey !== undefined && m.dmKey.split('|').some((seg) => forms.has(seg));
+    if (!ownerHit && !partHit && !subjHit && !dmHit) continue;
+    const { dmKey: _dm, ...rest } = m;
+    rows.push({
+      ...rest,
+      participants: m.participants.map((p) => (forms.has(p.subjectRef) ? p : { ...p, subjectRef: 'other-participant' })),
+      ...(rest.ownerUserId !== undefined && !ownerHit ? { ownerUserId: 'other-participant' } : {}),
+      ...(rest.ownerSubject && !subjHit ? { ownerSubject: { kind: rest.ownerSubject.kind, id: 'other-participant' } } : {}),
+    });
+  }
+  return rows.length ? { conversations: rows } : {};
 }
 
 export async function deleteConversationMeta(tenantId: string, conversationId: string): Promise<void> {

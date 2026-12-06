@@ -9,10 +9,16 @@
  * @see docs/adr/0135-capability-firewall.md
  */
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
+import { declarePiiFields } from '../../host/dataClassification.js';
 import { OpenwopError } from '../../types.js';
 import { defaultCapabilityRules } from './firewallHook.js';
 import { parseExpression } from './expressionEvaluator.js';
 import type { CapabilityClass, CapabilityRule, CountAtLeast, FirewallMode } from './types.js';
+import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
+import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
+import { reattributeSubjectActors, exportRowsNamingSubject } from '../../host/subjectActorReattribution.js';
 
 /** How the firewall treats a tool with NO classification (a 3p/MCP tool lacking
  *  `safetyTier`): `skip` (fail-open — the v1 default, for adoption) or `treat-as-risky`
@@ -23,6 +29,11 @@ export type UnknownToolPolicy = 'skip' | 'treat-as-risky';
 interface StoredRuleSet { tenantId: string; rules: CapabilityRule[]; unknownToolPolicy?: UnknownToolPolicy; mode?: FirewallMode; defaultDenyVerdict?: 'deny' | 'require-approval'; updatedBy?: string; updatedAt: string }
 
 const store = new DurableCollection<StoredRuleSet>('capability-firewall:rules', (r) => r.tenantId);
+declareCollection('capability-firewall:rules', { // ADR 1169 P2
+  owner: 'capability-firewall', description: 'The one capability-firewall rule set of a tenant: rules, unknown-tool policy, mode, default deny verdict and the last editor', tenantKey: 'field', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'tenant security configuration, one row per tenant, replaced on each save' },
+});
+// Census wave G — `updatedBy` is the member who last saved the tenant's rule set; eraseCapabilityFirewallSubject re-attributes it.
+declarePiiFields('capability-firewall:rules', ['updatedBy'], { maskGloballyByFieldName: false });
 const MAX_RULES = 100;
 const SAFETY_TIERS = new Set(['pure', 'read', 'write', 'exec']);
 const EGRESS = new Set(['none', 'safe-fetch', 'host-mediated', 'host-owned']);
@@ -172,6 +183,11 @@ export async function setCapabilityRules(
 // tightens; it never allow-lists). Stored as a singleton in its own collection.
 interface PlatformRuleSet { id: 'platform'; rules: CapabilityRule[]; updatedBy?: string; updatedAt: string }
 const platformStore = new DurableCollection<PlatformRuleSet>('capability-firewall:platform-rules', () => 'platform');
+declareCollection('capability-firewall:platform-rules', { // ADR 1169 P2
+  owner: 'capability-firewall', description: 'The singleton superadmin platform-baseline rule set that tightens every tenant\'s rules, with the last editor', tenantKey: 'host-global', pii: ['updatedBy'], erasure: 'tenant-only', retention: { kind: 'permanent', reason: 'host security configuration, one row replaced on each save' },
+});
+// Census wave G — declared so the census sees it. Host-global operator config: a tenant-scoped DSAR must not rewrite it (subjectErasure.ts, WF-TWIN-3), so no eraser reaches it; REVIEWED_EXEMPT in the census (user decision 2026-11-30).
+declarePiiFields('capability-firewall:platform-rules', ['updatedBy'], { maskGloballyByFieldName: false });
 
 /** The platform-baseline rules (empty when unset ⇒ no floor). */
 export async function getPlatformRules(): Promise<CapabilityRule[]> {
@@ -188,3 +204,31 @@ export async function setPlatformRules(rules: CapabilityRule[], updatedBy?: stri
   await platformStore.put(next);
   return next.rules;
 }
+
+// ── CAT-11 (ADR 1169/1170) — subject erasure and access export ──────────────
+// The rule set is the tenant's security configuration: erasure RE-ATTRIBUTES
+// `updatedBy` to `ERASED_USER_REF` and keeps every rule. The superadmin
+// PLATFORM rule set (`capability-firewall:platform-rules`) is host-global and is
+// NOT reached: a DSAR is tenant-scoped, and a workspace admin naming a key must
+// not rewrite host configuration (the cross-tenant rule in `eraseSubject`).
+const RULE_ACTOR_FIELDS = ['updatedBy'] as const;
+
+export async function eraseCapabilityFirewallSubject(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
+  if (!tenantId || !subjectKey) return { rowsTouched: 0 };
+  const row = await store.get(tenantId);
+  const rows = row && row.tenantId === tenantId ? [row] : [];
+  return { rowsTouched: await reattributeSubjectActors(store, (r) => r.tenantId, rows, RULE_ACTOR_FIELDS, subjectKeyForms(subjectKey).forms, 'capability-firewall:rules') };
+}
+registerSubjectEraser(eraseCapabilityFirewallSubject);
+
+/** ADR 1170 — the mirror of `eraseCapabilityFirewallSubject`: that the person
+ *  last saved the workspace's firewall rules, and when (the rules are
+ *  workspace configuration and are left out). Read only. */
+export async function exportCapabilityFirewallSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const row = await store.get(tenantId);
+  const rows = row && row.tenantId === tenantId ? [row] : [];
+  const out = exportRowsNamingSubject(rows, RULE_ACTOR_FIELDS, subjectKeyForms(subjectKey).forms, (r) => ({ updatedBy: r.updatedBy, updatedAt: r.updatedAt, ruleCount: r.rules.length }));
+  return out.length ? { capabilityFirewallRules: out } : {};
+}
+registerSubjectExporter(exportCapabilityFirewallSubject, { mirrors: ['eraseCapabilityFirewallSubject'] });

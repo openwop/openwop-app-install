@@ -22,6 +22,7 @@
 import { createHash } from 'node:crypto';
 import { OpenwopError } from '../../types.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { getApproval, insertCreativeReviewApproval } from '../../host/approvalService.js';
 import { getCampaign } from './campaignService.js';
 import { getVerdict } from '../../host/creativeFidelity/index.js';
@@ -29,11 +30,36 @@ import { getAssetByIdForTenant } from '../media/mediaService.js';
 import { compileApproverSpec, DEFAULT_APPROVER, findRule, resolveEffectivePolicy, type ApproverSpec } from '../../host/autonomyPolicy/index.js';
 import { canonicalDecider } from '../../host/delegatedSubject.js';
 import { canonicalReviewerUserId } from '../../host/approverResolution.js';
+import { onMediaAssetDeleted } from '../../host/mediaAssetLifecycle.js';
 
 export const CREATIVE_REVIEW_KIND = 'creative-publish-review';
 
 interface ReviewBinding { key: string; tenantId: string; orgId: string; assetId: string; verdictId: string; approvalIds: string[] }
 const bindings = new DurableCollection<ReviewBinding>('autonomy:creative-review', (b) => b.key, undefined, (b) => b.tenantId);
+declareCollection('autonomy:creative-review', { // ADR 1169 P2
+  owner: 'campaign-orchestration', description: 'The approval ids minted for the publish review of one asset at one fidelity verdict, keyed by a hash of tenant, org, asset and verdict', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept while its asset exists; deleted with the asset (ADR 1169 RI-9) or by tenant teardown' }, references: [{ field: 'assetId', target: 'media:asset', onDelete: 'cascade' }],
+});
+
+/**
+ * ADR 1169 RI-9 — a deleted asset can never be published, so the review index for
+ * it answers nothing. Delete every binding of that (tenant, org, asset). The
+ * approval rows themselves stay: they are the decision record, and the binding
+ * was only ever an index over them.
+ */
+export async function deleteCreativeReviewBindingsForAsset(tenantId: string, orgId: string, assetId: string): Promise<number> {
+  if (!tenantId || !assetId) return 0;
+  let n = 0;
+  for (const b of await bindings.listForTenantIndexed(tenantId)) {
+    if (b.tenantId === tenantId && b.orgId === orgId && b.assetId === assetId && (await bindings.delete(b.key))) n++;
+  }
+  return n;
+}
+onMediaAssetDeleted('autonomy:creative-review', async ({ tenantId, orgId, assetId }) => { await deleteCreativeReviewBindingsForAsset(tenantId, orgId, assetId); });
+
+/** Test-only: write a binding row directly (the request path needs a full asset, verdict and policy). */
+export async function __putCreativeReviewBindingForTest(b: ReviewBinding): Promise<void> { await bindings.put(b); }
+/** Test-only: read a binding row by its key. */
+export async function __getCreativeReviewBindingForTest(key: string): Promise<ReviewBinding | null> { return bindings.get(key); }
 
 export const reviewHashOf = (tenantId: string, orgId: string, assetId: string, verdictId: string): string =>
   createHash('sha256').update([tenantId, orgId, assetId, verdictId].join('\u0000')).digest('hex');

@@ -38,6 +38,9 @@ export interface CampaignProgress {
     plans: Detail<{ count: number }>;
     reviewWindows: Detail<{ count: number }>;
     runs: Detail<{ count: number }>;
+    /** Channels whose recorded run ended before its draft was approved (ADR 1154
+     *  D4). Absent from a server that predates the read. */
+    channelRuns?: Detail<{ ended: Array<{ channel: string; how: 'rejected' | 'stopped' }> }>;
   };
 }
 
@@ -58,4 +61,32 @@ export async function getCampaignProgress(campaignId: string): Promise<CampaignP
     throw new Error(detail || `getCampaignProgress returned ${res.status}`);
   }
   return ((await res.json()) as { progress: CampaignProgress }).progress;
+}
+
+/** One campaign on the Campaign Studio home: its step, without detail. */
+export interface HomeCampaign {
+  id: string; orgId: string; name: string; status: string; objective?: string; updatedAt: string;
+  current: CampaignStep; next: NextAction;
+  steps: Array<{ step: CampaignStep; state: StepState }>;
+  /** Decisions waiting on a person; `null` when the server could not say. */
+  waiting: number | null;
+}
+export interface CampaignHome {
+  campaigns: HomeCampaign[];
+  /** Briefs no campaign has been opened from yet. They sit at the Brief step. */
+  briefsWithoutCampaign: Array<{ briefId: string; orgId: string; name: string; status: string; updatedAt: string }>;
+  /** A section the server could not read is `unknown`, never an empty list. */
+  sections: { briefs: 'ok' | 'unknown'; waiting: 'ok' | 'unknown' };
+}
+
+/** ADR 1154 P4 — the home, as one read (`GET …/home`). */
+export async function getCampaignHome(orgId?: string): Promise<CampaignHome> {
+  const res = await fetch(`${base}/home${orgId ? `?orgId=${encodeURIComponent(orgId)}` : ''}`, fetchOpts({ headers: authedHeaders() }));
+  if (!res.ok) {
+    let detail = '';
+    try { detail = ((await res.json()) as { message?: string })?.message ?? ''; } catch { /* non-JSON */ }
+    if (res.status === 404 && /not enabled/i.test(detail)) throw new FeatureDisabledError(detail);
+    throw new Error(detail || `getCampaignHome returned ${res.status}`);
+  }
+  return ((await res.json()) as { home: CampaignHome }).home;
 }

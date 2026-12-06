@@ -13,6 +13,7 @@
  */
 
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { validateDealClaim } from './rowGuards.js';
 import { OpenwopError } from '../../../types.js';
 import { declarePiiFields } from '../../../host/dataClassification.js';
@@ -29,6 +30,10 @@ export interface DealClaim {
 }
 
 const claims = new DurableCollection<DealClaim>('commissions:deal-claim', (c) => c.claimId, validateDealClaim, (c) => c.tenantId);
+declareCollection('commissions:deal-claim', { // ADR 1169 P2
+  owner: 'sales-commissions', description: 'The claim of one won deal by the one statement of a plan that committed it, so a deal pays at most once per plan; the statement id embeds the rep', tenantKey: 'indexed', pii: ['statementId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept while its statement holds the deal; released when a draft is recomputed, rejected or deleted with its plan' },
+  references: [{ field: 'statementId', target: 'commissions:commission-statement', onDelete: 'cascade' }, { field: 'planId', target: 'commissions:commission-plan', onDelete: 'keep' }, { field: 'dealId', target: 'crm:deal', onDelete: 'keep' }],
+});
 // CHAN-F19 follow-up C (ADR 0464 §9) — the rep's id sits inside statementId; eraseSubjectCommissions re-points or rewrites it.
 declarePiiFields('commissions:deal-claim', ['statementId'], { maskGloballyByFieldName: false });
 
@@ -81,6 +86,12 @@ export async function releaseStatementClaims(tenantId: string, statementId: stri
     if (await claims.compareAndDelete(c)) released += 1;
   }
   return released;
+}
+
+/** ADR 1169 RI-12 — release one claim exactly as read (compare-and-delete): a claim that
+ *  changed meanwhile is someone's live claim and stays. */
+export async function releaseClaim(c: DealClaim): Promise<boolean> {
+  return claims.compareAndDelete(c);
 }
 
 /** Subject erasure re-keys a statement; its claims follow it. */

@@ -15,6 +15,7 @@ import { DurableCollection, hostExtStorage } from '../../host/hostExtPersistence
 import { getJob, registerJob, setJobEnabled, type ScheduledJob, type ScheduleSkipReason } from '../../host/schedulingService.js';
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 import { createLogger } from '../../observability/logger.js';
+import type { SubjectExportSections } from '../../host/subjectExport.js';
 import { emitGoalClosed, emitGoalEvaluated } from './goalEvents.js';
 import { resolveGoalVerifier } from './goalVerifiers.js';
 import {
@@ -28,6 +29,7 @@ import {
   type GoalVerdict,
 } from './types.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 
 // KT-D1 (account-deletion cascade): the tenant lives NESTED at `owner.tenant`,
 // invisible to the generic purge's top-level-`tenantId` probe — `tenantOf`
@@ -38,6 +40,9 @@ const goals = new DurableCollection<GoalRow>(
   undefined,
   (g) => g.owner.tenant,
 );
+declareCollection('goals', { // ADR 1169 P2
+  owner: 'goals', description: 'A standing goal: objective, state, completion judge and last verdict, continuation and its armed scheduler job, bounds, progress with contributing runs, and the owning tenant, workspace and principal', tenantKey: 'indexed', pii: ['owner.principal', 'objective'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no delete path in code; deleted by subject erasure or tenant teardown' }, references: [{ field: 'host.armedJobRef', target: 'scheduler:job', onDelete: 'keep' }, { field: 'progress.contributingRunIds', target: 'run', onDelete: 'keep' }, { field: 'owner.workspace', target: 'access-orgs', onDelete: 'keep' }],
+});
 // CHAN-F19 follow-up C (ADR 0464 §9) — the owner principal and the free-text objective; eraseGoalsForSubject deletes the subject's goals.
 declarePiiFields('goals', ['owner.principal', 'objective'], { maskGloballyByFieldName: false });
 
@@ -740,6 +745,22 @@ export async function eraseGoalsForSubject(tenantId: string, subjectKey: string)
     if (await goals.delete(`${tenantId}::${row.id}`)) rowsTouched += 1;
   }
   return { rowsTouched };
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseGoalsForSubject`, matched the
+ * SAME way (`subjectKeyForms` against `owner.principal`, the tenant's prefix):
+ * `goals`, each the wire goal (objective, state, completion, continuation,
+ * bounds, progress, owner, times). The host-private sidecar (armed job ref,
+ * judge bookkeeping) is left out, as `toWireGoal` does. Read only.
+ */
+export async function exportGoalsForSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const out = (await goals.listByPrefix(`${tenantId}::`))
+    .filter((row) => row.owner.tenant === tenantId && typeof row.owner.principal === 'string' && forms.has(row.owner.principal))
+    .map((row) => toWireGoal(row));
+  return out.length ? { goals: out } : {};
 }
 
 export const __test = { collection: goals };

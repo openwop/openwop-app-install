@@ -6,6 +6,7 @@ import { setNavSource } from './navSource.js';
 import { BrandLogo } from '../brand/BrandLogo.js';
 import { BrandLockup } from '../brand/BrandLockup.js';
 import { useBrand } from '../brand/BrandProvider.js';
+import { useWorkspaceIdentity, withWorkspaceLogo } from '../brand/useWorkspaceIdentity.js';
 import { SignInButton } from '../auth/SignInButton.js';
 import { useAccountPresence } from '../auth/accountPresence.js';
 import { NotificationBell } from '../notifications/NotificationBell.js';
@@ -35,7 +36,12 @@ const COLLAPSE_KEY = 'openwop.sidebar.collapsed';
 export function Sidebar({ netOpen, onToggleNet }: { netOpen: boolean; onToggleNet: () => void }): JSX.Element {
   const { t } = useTranslation('chrome');
   const { t: tn } = useTranslation('nav');
-  const brand = useBrand();
+  const appBrand = useBrand();
+  // ADR 1193 D4 — the signed-in rail shows the WORKSPACE's own logo when its admin
+  // chose one, the app brand otherwise. Pre-login/public chrome (PublicShell,
+  // SiteShell), the favicon and the theme stay the app's.
+  const { identity: workspaceIdentity } = useWorkspaceIdentity();
+  const brand = withWorkspaceLogo(appBrand, workspaceIdentity);
   const location = useLocation();
   const badgeFor = useFeatureBadge();
   const lockedFor = useFeatureLocked();

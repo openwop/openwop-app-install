@@ -16,10 +16,12 @@
  */
 import { createHash } from 'node:crypto';
 import { DurableCollection, hostExtStorage } from '../hostExtPersistence.js';
+import { declareCollection } from '../dataCatalog.js';
 import { registerKvAgeOut } from '../kvAgeOut.js';
 import { assignAt, type UnitAssignment } from './runFreeze.js';
 import type { Experiment } from './types.js';
 import { listTenantExperimentRows } from './store.js';
+import type { SubjectExportSections } from '../subjectExport.js';
 
 export const FIRST_EXPOSURE_TTL_DAYS = 180;
 export const FIRST_EXPOSURE_CAP = 200_000;
@@ -27,6 +29,9 @@ export const FIRST_EXPOSURE_CAP = 200_000;
 export interface FirstExposure { key: string; tenantId: string; experimentId: string; arm: string; epoch: number; at: string }
 
 const exposures = new DurableCollection<FirstExposure>('experiments:first-exposure', (r) => r.key);
+declareCollection('experiments:first-exposure', { // ADR 1169 P2
+  owner: 'host', description: 'The first exposure of one unit to an Optimize experiment, keyed by a hash of the experiment salt and the unit key: arm, epoch and time', tenantKey: 'id-prefix', pii: ['key'], erasure: 'eraser', retention: { kind: 'operational', days: 180 }, references: [{ field: 'experimentId', target: 'experiments:experiment', onDelete: 'cascade' }],
+});
 
 registerKvAgeOut({
   id: 'experiments:first-exposure',
@@ -91,6 +96,27 @@ export async function eraseExperimentFirstExposures(tenantId: string, subjectKey
     if (await exposures.delete(keyOf(exp, subjectKey))) rowsTouched += 1;
   }
   return { rowsTouched };
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseExperimentFirstExposures`,
+ * read the SAME way: for each of this tenant's Optimize experiments, a point read
+ * of the row the subject key hashes to (no scan; the key cannot be reversed, so
+ * only the subject's own key finds it).
+ *  - `experimentFirstExposures`: which arm the person was first shown in each
+ *    Optimize experiment, at which epoch and when. The hashed row key is left out.
+ * Read only. Registered beside the eraser in the experiments feature.
+ */
+export async function exportExperimentFirstExposures(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const out: unknown[] = [];
+  for (const exp of await listTenantExperimentRows(tenantId)) {
+    if (exp.mode !== 'optimize') continue;
+    const row = await exposures.get(keyOf(exp, subjectKey));
+    if (!row || row.tenantId !== tenantId || row.experimentId !== exp.experimentId) continue;
+    out.push({ experimentId: row.experimentId, experimentName: exp.name, arm: row.arm, epoch: row.epoch, at: row.at });
+  }
+  return out.length ? { experimentFirstExposures: out } : {};
 }
 
 /** An experiment's rows go with it. */

@@ -15,6 +15,7 @@
 
 import { packNameForms, packStorageName } from '../../executor/agentIdAliases.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { setDisabledPacksResolver } from '../../host/packVisibility.js';
 
 interface PackDisable {
@@ -30,6 +31,9 @@ interface PackDisable {
 // rows. Reads here already prefix on `${tenantId}:`; the index is what erasure
 // and tenant teardown need. Self-healing backfill, no re-key, no migration.
 const store = new DurableCollection<PackDisable>('marketplace:pack-disable', (r) => r.id, undefined, (r) => r.tenantId);
+declareCollection('marketplace:pack-disable', { // ADR 1169 P2
+  owner: 'marketplace', description: 'A per-workspace deny row hiding one pack from authoring surfaces, with when and by whom it was disabled', tenantKey: 'indexed', pii: ['disabledBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the pack is re-enabled' },
+});
 
 // ADR 0763 — keyed by the pack's storage spelling, so the renamed agent packs
 // share one disable row with their pre-rename name.

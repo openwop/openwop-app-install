@@ -29,6 +29,12 @@ services:
         value: '8080'
       - key: OPENWOP_DEPLOY_POSTURE
         value: cookie-per-visitor
+      # ADR 1201 — the recovery tier (deploy/RESTORE.md): small-team or
+      # production. It must match the database plan above: production needs a
+      # Render Postgres plan with high availability and point-in-time recovery.
+      # Add OPENWOP_RECOVERY_PITR=true on small-team when the plan has PITR.
+      - key: OPENWOP_RECOVERY_TIER
+        value: small-team
       - key: OPENWOP_COOKIE_SECURE
         value: 'true'
       - key: OPENWOP_SURFACE_BACKEND
@@ -38,11 +44,16 @@ services:
         fromDatabase:
           name: openwop-db
           property: connectionString
-      # Render generates and persists these once.
+      # Render generates and persists the session secret once.
       - key: OPENWOP_SESSION_SECRET
         generateValue: true
+      # The BYOK key is NOT generated (grade fix DEBT-7b): it wraps every stored
+      # credential, so it must be 64 hex characters (Render's generated values
+      # are not) and you must keep a copy outside Render. A database backup
+      # restored without it cannot open a single credential. Set it yourself:
+      # `openssl rand -hex 32` (deploy/render/README.md).
       - key: OPENWOP_BYOK_ENCRYPTION_KEY
-        generateValue: true
+        sync: false
       # Allow the static SPA origin (cross-origin + SSE-direct deploy). Set
       # manually after the first deploy to the frontend's URL — done this way
       # (not fromService) to avoid a circular service reference with the

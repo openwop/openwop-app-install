@@ -70,7 +70,7 @@ export const messages = {
   csWalkthroughNameBrief: 'À vous : nommez le brief. Astuce : commencez par « [Walkthrough] » pour le retrouver et le nettoyer facilement.',
   csWalkthroughCreate: 'Créez le brief.',
   csWalkthroughCheckpoint: 'Vérification de la création du brief…',
-  csWalkthroughCampaignsTab: 'Enfin, l’onglet Campagnes est l’endroit où un brief confirmé devient une campagne active.',
+  csWalkthroughCampaignsTab: 'Enfin, Campagnes est l’endroit où un brief confirmé devient une campagne active.',
   recording: 'Enregistrement',
   stepsCaptured: '{{n}} étapes',
   recordNamePlaceholder: 'Nommez cette visite…',

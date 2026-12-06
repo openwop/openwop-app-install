@@ -112,7 +112,7 @@ let heartbeat: NodeJS.Timeout | null = null;
 function ensureHeartbeat(): void {
   if (heartbeat) return;
   // ADR 0650 — it writes presence rows, so it enters the seat under the named contract.
-  heartbeat = setInterval(() => { void runUnderWorkerContract(() => beat()); }, HEARTBEAT_MS);
+  heartbeat = setInterval(() => { void runUnderWorkerContract(() => beat(), { job: 'claude-code-terminal-heartbeat' }); }, HEARTBEAT_MS);
   heartbeat.unref();
 }
 

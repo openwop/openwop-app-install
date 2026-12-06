@@ -21,6 +21,7 @@
  * possession of the live token before converting.
  */
 import { randomUUID } from 'node:crypto';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { OpenwopError } from '../../types.js';
 import { cleanString, optionalCleanString } from '../../host/boundedStrings.js';
@@ -69,7 +70,13 @@ export interface QuoteRevision {
 }
 
 const quotes = new DurableCollection<Quote>('commerce:quote', (q) => q.quoteId, undefined, (q) => q.tenantId);
+declareCollection('commerce:quote', { // ADR 1169 P2
+  owner: 'commerce', description: 'A sales quote: CRM contact, company and deal, priced lines, note, status, version, expiry and the creating user', tenantKey: 'indexed', pii: ['contactId', 'note', 'createdBy'], erasure: 'tenant-only', retention: { kind: 'permanent', reason: 'no delete path in code' },
+});
 const revisions = new DurableCollection<QuoteRevision>('commerce:quote-revision', (r) => r.revisionId, undefined, (r) => r.tenantId);
+declareCollection('commerce:quote-revision', { // ADR 1169 P2
+  owner: 'commerce', description: 'A full snapshot of a quote at one version, with the acting user', tenantKey: 'indexed', pii: ['snapshot', 'actor'], erasure: 'tenant-only', retention: { kind: 'permanent', reason: 'the revision history of a quote; no delete path in code' },
+});
 
 export async function listQuotes(tenantId: string, orgId: string, status?: QuoteStatus): Promise<Quote[]> {
   return (await quotes.listForTenantIndexed(tenantId))
@@ -292,3 +299,24 @@ export function projectQuotePublic(q: Quote): Record<string, unknown> {
   };
 }
 
+/** Data A+ assessment — redact an erased person's user id in `actor`; the row
+ *  stays (the org's commercial record). Called by the commerce subject eraser. */
+export async function scrubQuoteRevisionActor(tenantId: string, matches: (id: string) => boolean, marker: string): Promise<number> {
+  let n = 0;
+  for (const row of await revisions.listForTenantIndexed(tenantId)) {
+    const v = row.actor;
+    if (typeof v === 'string' && v !== marker && matches(v)) { await revisions.put({ ...row, actor: marker }); n += 1; }
+  }
+  return n;
+}
+
+/** Data A+ assessment — redact an erased person's user id in `createdBy`; the row
+ *  stays (the org's commercial record). Called by the commerce subject eraser. */
+export async function scrubQuoteCreator(tenantId: string, matches: (id: string) => boolean, marker: string): Promise<number> {
+  let n = 0;
+  for (const row of await quotes.listForTenantIndexed(tenantId)) {
+    const v = row.createdBy;
+    if (typeof v === 'string' && v !== marker && matches(v)) { await quotes.put({ ...row, createdBy: marker }); n += 1; }
+  }
+  return n;
+}

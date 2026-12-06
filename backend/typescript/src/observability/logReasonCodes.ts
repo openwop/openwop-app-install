@@ -35,6 +35,11 @@ export const LOG_REASON_CODES = [
   'pubsub_listener_ping_timeout',
   'pubsub_listener_error',
   'pubsub_listener_end',
+  // ADR 0900 / ADR 1002 — fixed invocation-replay refusal diagnosis only.
+  'ai_replay_backend_unconfigured',
+  'ai_replay_lookup_failed',
+  'ai_replay_recipe_mismatch',
+  'ai_replay_record_missing',
 ] as const;
 
 /**

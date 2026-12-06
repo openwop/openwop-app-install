@@ -666,7 +666,7 @@ export function startWebhookDeliveryWorker(storage: Storage, workerId: string): 
       running = false;
     }
   };
-  const timer = setInterval(() => void runUnderWorkerContract(tick), POLL_INTERVAL_MS);
+  const timer = setInterval(() => void runUnderWorkerContract(tick, { job: 'webhook-delivery' }), POLL_INTERVAL_MS);
   // Don't keep the process alive solely for this timer.
   if (typeof timer.unref === 'function') timer.unref();
   log.info('webhook delivery worker started', { workerId, pollIntervalMs: POLL_INTERVAL_MS, maxInFlight: webhookMaxInFlight() });

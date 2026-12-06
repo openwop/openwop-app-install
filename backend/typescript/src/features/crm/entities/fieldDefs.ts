@@ -8,6 +8,7 @@
  * @see docs/adr/0008-crm-full-port.md, docs/adr/0213-crm-field-types-contact-org-migration.md
  */
 
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
 import { OpenwopError } from '../../../types.js';
@@ -64,6 +65,9 @@ export interface FieldDef {
 export const CONTACT_FIELD_DEF_ORG = '';
 
 const fieldDefs = new DurableCollection<FieldDef>('crm:fielddef', (f) => f.defId, undefined, (f) => f.tenantId);
+declareCollection('crm:fielddef', { // ADR 1169 P2
+  owner: 'crm', description: 'An operator-defined custom field for contacts, companies or deals: key, label, type and options', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'workspace configuration; kept until deleted' },
+});
 
 export async function listFieldDefs(tenantId: string, orgId: string, entityType?: CustomEntity): Promise<FieldDef[]> {
   return (await fieldDefs.listForTenantIndexed(tenantId)).filter((f) => f.orgId === orgId && (entityType === undefined || f.entityType === entityType));

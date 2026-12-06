@@ -28,6 +28,7 @@
  * @see docs/adr/0447-obligation-ledger-unification.md
  */
 import { randomUUID } from 'node:crypto';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import {
   createObligationLedger,
@@ -58,7 +59,13 @@ export interface Affiliate {
 export interface Payout { payoutId: string; tenantId: string; orgId: string; affiliateId: string; amount: number; currency: string; status: 'pending' | 'paid'; createdAt: string }
 
 const affiliates = new DurableCollection<Affiliate>('commerce:affiliate', (a) => a.affiliateId, undefined, (a) => a.tenantId);
+declareCollection('commerce:affiliate', { // ADR 1169 P2
+  owner: 'commerce', description: 'An affiliate of a merchant org: referral code, name, commission terms, currency and a frozen legacy balance', tenantKey: 'indexed', pii: ['name'], erasure: 'tenant-only', retention: { kind: 'permanent', reason: 'no delete path; an operator can redact the name through the affiliate redact route, but no subject eraser reaches it' },
+});
 const payouts = new DurableCollection<Payout>('commerce:payout', (p) => p.payoutId, undefined, (p) => p.tenantId);
+declareCollection('commerce:payout', { // ADR 1169 P2
+  owner: 'commerce', description: 'The compat record of an advisory affiliate payout: affiliate id, amount, currency and status', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'a payout record kept for accounting; no delete path' },
+});
 // CHAN-F19 #5 (ADR 0464 §9) — an affiliate's name is a person's name; `redactAffiliate`
 // is how it leaves. Payouts and the ledger name the affiliate only by id.
 declarePiiFields('commerce:affiliate', ['name'], { maskGloballyByFieldName: false });
@@ -67,6 +74,12 @@ const ledger = createObligationLedger({
   ns: 'commerce:affiliate-ledger',
   runsNs: 'commerce:affiliate-payout-runs',
   logComponent: 'commerce.affiliate.ledger',
+});
+declareCollection('commerce:affiliate-ledger', { // ADR 1169 P2
+  owner: 'commerce', description: 'One affiliate commission accrual or refund reversal in minor units, keyed by tenant, source order and line, with the affiliate id as payee', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'the obligation ledger is append-only money truth; no delete path' },
+});
+declareCollection('commerce:affiliate-payout-runs', { // ADR 1169 P2
+  owner: 'commerce', description: 'An affiliate payout run on the obligation ledger: payee totals, state and the advisory payment reference', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'a confirmed or canceled run is the audit trail of a payout; no delete path' },
 });
 
 /**

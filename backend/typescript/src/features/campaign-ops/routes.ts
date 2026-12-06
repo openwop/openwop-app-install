@@ -32,7 +32,8 @@ import { personalTenantOf } from '../../host/requestSubject.js';
 import { answerQuestions, createRequest, editRequest, getRequest, listRequests } from './requestService.js';
 import { diffOf, getChangeSet, listChangeSets, markStaleForRequest } from './changeSetService.js';
 import { startChangeRequestRun } from './runLauncher.js';
-import { requestChangeSetApproval } from './approval.js';
+import { closeReviewsForPolicyChange, requestChangeSetApproval } from './approval.js';
+import { shareCodeMailReady } from '../sharing/shareCodeMail.js';
 import { getJob, listJobs, jobIdOf } from './execution.js';
 import { AUTONOMY_TOGGLE, AUTONOMY_TOGGLE_LABEL, applyPolicyChange, describePolicy, parsePolicyBody } from '../../host/autonomyPolicy/index.js';
 
@@ -171,7 +172,7 @@ export function registerCampaignOpsRoutes(deps: RouteDeps): void {
   // (ADR 0926 D3), so it is an admin act on the client, never a run flag.
   app.patch(`${BASE}/clients/:orgId`, async (req, res, next) => {
     try {
-      const { tenantId } = await authorizeClient(req, 'host:members:manage');
+      const { tenantId, userId, client: before } = await authorizeClient(req, 'host:members:manage');
       const body = (req.body ?? {}) as { status?: unknown; mode?: unknown; name?: unknown; approvalPolicy?: unknown; externalAgents?: unknown };
       if (body.status !== undefined && !STATUSES.includes(body.status as ClientStatus)) {
         throw new OpenwopError('validation_error', `status MUST be one of ${STATUSES.join(', ')}.`, 400, { field: 'status' });
@@ -183,12 +184,17 @@ export function registerCampaignOpsRoutes(deps: RouteDeps): void {
         throw new OpenwopError('validation_error', `approvalPolicy MUST be one of ${APPROVAL_POLICY_MODES.join(', ')}.`, 400, { field: 'approvalPolicy' });
       }
       // ADR 0924 D4 — `client` needs the portal and someone at the client to decide.
-      if (body.approvalPolicy === 'client') {
+      // P2b: `client_and_agency` also needs a working one-time-code lane, because
+      // its links are always recipient-bound (review C3.1: no copy fallback).
+      if (body.approvalPolicy === 'client' || body.approvalPolicy === 'client_and_agency') {
         if (!(await portalEnabled(tenantId))) {
           throw new OpenwopError('validation_error', 'Turn on the client approval portal first.', 409, { reason: 'portal_off' });
         }
         if ((await countActiveApprovers(tenantId, req.params.orgId)) === 0) {
           throw new OpenwopError('validation_error', 'Add a client approver first.', 409, { reason: 'no_client_approver' });
+        }
+        if (body.approvalPolicy === 'client_and_agency' && !(await shareCodeMailReady(tenantId, req.params.orgId))) {
+          throw new OpenwopError('validation_error', 'Both-party approval sends each client a one-time code by email, and this workspace can’t send email yet. Set up email first.', 409, { reason: 'verification_unavailable' });
         }
       }
       // ADR 0962 D7 — what outside agents may do for this client (an admin act, like `mode`).
@@ -203,6 +209,12 @@ export function registerCampaignOpsRoutes(deps: RouteDeps): void {
         ...(body.approvalPolicy !== undefined ? { approvalPolicy: body.approvalPolicy as ApprovalPolicyMode } : {}),
       });
       if (!client) throw new OpenwopError('not_found', 'Client not found.', 404, {});
+      // ADR 0924 P2b (review § 3.1) — a review's policy is frozen when it opens, so
+      // a policy change closes every open review of this client (`policy_changed`);
+      // the agency regenerates the change to review it under the new rules.
+      if (before.approvalPolicy !== client.approvalPolicy) {
+        await closeReviewsForPolicyChange(tenantId, client.orgId, userId);
+      }
       // ADR 0921 Q2 — archiving a client ends every approval link it has out,
       // and (ADR 0958 D7) suspends its signed-in collaborators, so un-archiving
       // brings none back without an agency member reactivating them.

@@ -77,7 +77,7 @@ function register(): { parent: string; child: string } {
 }
 
 async function status(c: Client, runId: string): Promise<string> {
-  return ((await c.get(`/runs/${runId}`)).body?.status ?? '') as string;
+  return (await c.get<{ status?: string } | undefined>(`/runs/${runId}`)).body?.status ?? '';
 }
 async function waitFor(c: Client, runId: string, want: (s: string) => boolean): Promise<string> {
   let s = '';
@@ -89,9 +89,9 @@ async function waitFor(c: Client, runId: string, want: (s: string) => boolean): 
 /** Start the parent and return it suspended on the mirror, with the child's run id. */
 async function suspendedParent(c: Client): Promise<{ runId: string; mirrorId: string; childRunId: string }> {
   const { parent } = register();
-  const started = await c.post('/runs', { workflowId: parent, inputs: {} });
+  const started = await c.post<{ runId: string }>('/runs', { workflowId: parent, inputs: {} });
   expect(started.status, JSON.stringify(started.body)).toBe(201);
-  const runId = started.body.runId as string;
+  const runId = started.body.runId;
   expect(await waitFor(c, runId, (s) => s.startsWith('waiting') || TERMINAL.includes(s))).toBe('waiting-approval');
   const storage = tryDurableStorage()!;
   const open = await storage.listOpenInterrupts(bareRunId(runId));
@@ -163,15 +163,15 @@ describe('SECURITY — the parent mirror of a sub-workflow gate is not decidable
     // its `parentRunId` comparison (a nonexistent id would be answered by `!child` first).
     const other = `test.mirror.other.${n++}`;
     registerWorkflow({ workflowId: other, nodes: [{ nodeId: 'a', typeId: 'core.noop', config: {} }], edges: [] });
-    const otherRun = await c.post('/runs', { workflowId: other, inputs: {} });
+    const otherRun = await c.post<{ runId: string }>('/runs', { workflowId: other, inputs: {} });
     expect(otherRun.status, JSON.stringify(otherRun.body)).toBe(201);
-    const realNotMine = bareRunId(otherRun.body.runId as string);
+    const realNotMine = bareRunId(otherRun.body.runId);
     expect(await tryDurableStorage()!.getRun(realNotMine), 'precondition: the named run exists').not.toBeNull();
     const wf = `test.mirror.lookalike.${n++}`;
     registerWorkflow({ workflowId: wf, nodes: [{ nodeId: 'ask', typeId: 'core.interrupt', config: { kind: 'approval', data: { childRunId: realNotMine, childInterruptNodeId: 'x', childStatus: 'waiting-approval' } } }], edges: [] });
-    const started = await c.post('/runs', { workflowId: wf, inputs: {} });
+    const started = await c.post<{ runId: string }>('/runs', { workflowId: wf, inputs: {} });
     expect(started.status, JSON.stringify(started.body)).toBe(201);
-    const runId = started.body.runId as string;
+    const runId = started.body.runId;
     await waitFor(c, runId, (s) => s.startsWith('waiting'));
     const r = await c.post(`/runs/${runId}/interrupts/ask`, { resumeValue: { action: 'approve' } });
     expect(r.status, JSON.stringify(r.body)).toBeLessThan(300);

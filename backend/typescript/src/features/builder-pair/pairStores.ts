@@ -25,10 +25,12 @@
  */
 
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { registerKvAgeOut } from '../../host/kvAgeOut.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import type { SuggestedOp } from './editOps.js';
 
 export const PAIR_ROW_TTL_MS = 24 * 60 * 60 * 1000;
@@ -112,6 +114,18 @@ const roomIndex = new DurableCollection<RoomIndexRow>(
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('builder-pair:context', { // ADR 1169 P2
+  owner: 'builder-pair', description: 'What the builder shows one user in one pairing conversation: the workflow, selected node and edge ids, dropped ids, last run and bound run', tenantKey: 'indexed', pii: ['userId'], erasure: 'eraser', retention: { kind: 'scratch', hours: 24 },
+  references: [{ field: 'workflowId', target: 'wfreg', onDelete: 'keep' }, { field: 'conversationId', target: 'chat:conversation', onDelete: 'keep' }, { field: 'lastRunId', target: 'run', onDelete: 'keep' }, { field: 'boundRunId', target: 'run', onDelete: 'keep' }],
+});
+declareCollection('builder-pair:suggestion', { // ADR 1169 P2
+  owner: 'builder-pair', description: 'The one active Workflow Architect edit suggestion of a user and conversation: base revision, summary, ops with their states, visibility, follow-ups and the requesting user', tenantKey: 'indexed', pii: ['requestedBy'], erasure: 'eraser', retention: { kind: 'scratch', hours: 24 },
+  references: [{ field: 'workflowId', target: 'wfreg', onDelete: 'keep' }, { field: 'conversationId', target: 'chat:conversation', onDelete: 'keep' }],
+});
+declareCollection('builder-pair:room', { // ADR 1169 P2
+  owner: 'builder-pair', description: 'The room index of one workflow: the keys of the suggestions shared with its pairing room, each embedding the requester\'s user id', tenantKey: 'indexed', pii: ['keys'], erasure: 'eraser', retention: { kind: 'scratch', hours: 24 },
+  references: [{ field: 'keys', target: 'builder-pair:suggestion', onDelete: 'unlink' }, { field: 'workflowId', target: 'wfreg', onDelete: 'keep' }],
+});
 
 // Tenant-indexed on purpose (teardown reaches the rows); the sweep deletes via
 // the collection, so markers do not strand (WF-ORGINV-1).
@@ -221,6 +235,39 @@ async function eraseBuilderPairSubject(tenantId: string, subjectKey: string): Pr
 }
 registerSubjectEraser(eraseBuilderPairSubject);
 
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseBuilderPairSubject`, matched the
+ * SAME way (the tenant index, `userId` / `requestedBy` in `subjectKeyForms`).
+ *  - `builderPairContexts`: each pairing context the person had open: workflow,
+ *    conversation, selected node and edge ids, the last run, when.
+ *  - `builderPairSuggestions`: each edit suggestion the person asked the
+ *    Workflow Architect for: workflow, summary, the suggested operations and
+ *    their state, follow-up asks, visibility, when.
+ * Room index rows hold only suggestion keys and are left out. Read only.
+ */
+export async function exportBuilderPairSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const forms = subjectKeyForms(subjectKey).forms;
+  const ctx = (await contexts.listForTenantIndexed(tenantId))
+    .filter((c) => c.tenantId === tenantId && forms.has(c.userId))
+    .map((c) => ({
+      userId: c.userId, workflowId: c.workflowId, conversationId: c.conversationId, selection: c.selection,
+      ...(c.lastRunId ? { lastRunId: c.lastRunId } : {}), updatedAt: c.updatedAt,
+    }));
+  const sug = (await suggestions.listForTenantIndexed(tenantId))
+    .filter((x) => x.tenantId === tenantId && forms.has(x.requestedBy))
+    .map((x) => ({
+      id: x.id, workflowId: x.workflowId, conversationId: x.conversationId, requestedBy: x.requestedBy, baseRevision: x.baseRevision,
+      summary: x.summary, ops: x.ops, opState: x.opState, visibility: x.visibility, ...(x.followUps ? { followUps: x.followUps } : {}),
+      ...(x.source ? { source: x.source } : {}), createdAt: x.createdAt, updatedAt: x.updatedAt,
+    }));
+  return {
+    ...(ctx.length ? { builderPairContexts: ctx } : {}),
+    ...(sug.length ? { builderPairSuggestions: sug } : {}),
+  };
+}
+registerSubjectExporter(exportBuilderPairSubject, { mirrors: ['eraseBuilderPairSubject'] });
+
 async function eraseRows(tenantId: string, userId: string): Promise<number> {
   // CHAN-F19 #11 — every spelling of the subject (`user:<id>`, the bare id, …), as the
   // other erasers match; an exact `===` missed a `user:`-spelled key.
@@ -250,3 +297,6 @@ async function eraseRows(tenantId: string, userId: string): Promise<number> {
   }
   return n;
 }
+
+// Census wave G — the member who asked; eraseBuilderPairSubject deletes the row.
+declarePiiFields('builder-pair:suggestion', ['requestedBy'], { maskGloballyByFieldName: false });

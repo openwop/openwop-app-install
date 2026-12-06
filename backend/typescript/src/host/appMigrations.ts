@@ -24,7 +24,7 @@
  *    required stop (ADR 0052 §D2) so it runs against a single drained instance.
  */
 
-import type { Storage } from '../storage/storage.js';
+import { MigrationLockTimeoutError, type Storage } from '../storage/storage.js';
 import type { BackendFeature } from '../features/types.js';
 import { createLogger } from '../observability/logger.js';
 import { backfillProfileReadPermissions } from './agentProfileService.js';
@@ -37,6 +37,15 @@ import { builtinToolNamespaces } from './agentToolProvider.js';
 
 const log = createLogger('host.appMigrations');
 
+// ADR 1180 P2 / KV-4 (grade-data): the raw `kvSet` writes below stamp the same
+// columns the owning collection's own `put` would — `ns` always, `tenant_id`
+// only for a collection that declares `tenantOf` (`walkthrough-progress`, at
+// its call site). `roster`, `agent-profile` and `feature-toggle` declare none,
+// so they get `ns` only: a tenant is never guessed from the JSON.
+const TOGGLE_META = { ns: 'feature-toggle' } as const;
+const ROSTER_META = { ns: 'roster' } as const;
+const AGENT_PROFILE_META = { ns: 'agent-profile' } as const;
+
 export const APP_MIGRATION_KEY = 'app_migration_version';
 
 /** A single app-tier migration. `version` is its position in the monotonic
@@ -44,6 +53,17 @@ export const APP_MIGRATION_KEY = 'app_migration_version';
 export interface AppMigration {
   version: number;
   name: string;
+  /**
+   * ADR 1169 F6: what this migration does to the data the PREVIOUS binary reads.
+   * `expand` keeps the old shape readable (a code rollback stays safe); `contract`
+   * removes or rewrites it. Read by `scripts/migration-guard.mjs` only, never at
+   * runtime. An entry without it is `unknown`, and the guard holds a deploy that
+   * adds one (the SQL rules cannot read Storage-API code).
+   */
+  kind?: 'expand' | 'contract';
+  /** For a `contract`: the expand it completes, `'pg:N'` or `'app:N'`. The guard
+   *  requires that expand live and healthy for 7 days first. */
+  expands?: string;
   /**
    * MUST be idempotent, and MUST tolerate a CONCURRENT second execution.
    *
@@ -63,6 +83,16 @@ export interface AppMigration {
    * — idempotency additionally covers retries, partial failure, and a manual
    * re-run. If you add an entry that CANNOT be made idempotent, the lock becomes
    * necessary; say so on the entry rather than silently relying on timing.
+   *
+   * > **CORRECTED 2026-11-26 (ADR 1163) — the lock now exists.** MIG-LOCK-1's
+   * > objection ("a new `Storage` primitive across both adapters") was paid:
+   * > `Storage.withMigrationLock` is a Postgres session advisory lock / a SQLite
+   * > in-process queue, and `runAppMigrations` takes it and re-reads the counter
+   * > inside. **The idempotency requirement above is NOT relaxed.** The lock is a
+   * > second layer: it stops N instances doing the same work N times on a
+   * > deploy, and on a lock timeout the runner proceeds UNLOCKED, which is safe
+   * > only because every entry is still idempotent and concurrency-tolerant.
+   * > The counter is also written after each entry now, not once at the end.
    */
   run(storage: Storage): Promise<void>;
 }
@@ -106,7 +136,7 @@ export const APP_MIGRATIONS: readonly AppMigration[] = [
           cfg.id = 'walkthroughs'; // the config's own id must match the new key
           toWrite = JSON.stringify(cfg);
         } catch { /* opaque value — copy verbatim */ }
-        await storage.kvSet(NEW_TOGGLE, toWrite);
+        await storage.kvSet(NEW_TOGGLE, toWrite, TOGGLE_META);
         log.info('app_migration_walkthrough_toggle_copied', {});
       }
 
@@ -136,7 +166,7 @@ export const APP_MIGRATIONS: readonly AppMigration[] = [
           runId: rec.runId,
           updatedAt: rec.updatedAt,
         };
-        await storage.kvSet(`hostext:walkthrough-progress:${key}`, JSON.stringify(next));
+        await storage.kvSet(`hostext:walkthrough-progress:${key}`, JSON.stringify(next), { ns: 'walkthrough-progress', tenantId });
         copied += 1;
       }
       if (copied > 0) log.info('app_migration_walkthrough_progress_copied', { rows: copied });
@@ -187,7 +217,7 @@ export const APP_MIGRATIONS: readonly AppMigration[] = [
           if (typeof entry.tenantId !== 'string' || !entry.tenantId) continue; // never guess
           const rosterId = key.slice('hostext:roster:'.length);
           const newKey = `hostext:roster:${entry.tenantId}:${rosterId}`;
-          if (!(await storage.kvGet(newKey))) await storage.kvSet(newKey, value);
+          if (!(await storage.kvGet(newKey))) await storage.kvSet(newKey, value, ROSTER_META);
           await storage.kvDelete(key);
           rekeyed += 1;
         } catch { /* skip an unparseable row — leave it for inspection */ }
@@ -210,7 +240,7 @@ export const APP_MIGRATIONS: readonly AppMigration[] = [
           if (typeof entry.tenantId !== 'string' || !entry.tenantId) continue;
           const rosterId = key.slice('hostext:roster:'.length);
           const newKey = `hostext:roster:${entry.tenantId}:${rosterId}`;
-          if (!(await storage.kvGet(newKey))) await storage.kvSet(newKey, value);
+          if (!(await storage.kvGet(newKey))) await storage.kvSet(newKey, value, ROSTER_META);
           await storage.kvDelete(key);
           rekeyed += 1;
         } catch { /* leave unparseable rows for inspection */ }
@@ -234,7 +264,7 @@ export const APP_MIGRATIONS: readonly AppMigration[] = [
           if (typeof row.tenantId !== 'string' || !row.tenantId || typeof row.profileId !== 'string' || !row.profileId) continue;
           const expected = `hostext:agent-profile:${row.tenantId}:${row.profileId}`;
           if (key === expected) continue;
-          if (!(await storage.kvGet(expected))) await storage.kvSet(expected, value);
+          if (!(await storage.kvGet(expected))) await storage.kvSet(expected, value, AGENT_PROFILE_META);
           await storage.kvDelete(key);
           rekeyed += 1;
         } catch { /* leave unparseable rows for inspection */ }
@@ -274,7 +304,7 @@ export const APP_MIGRATIONS: readonly AppMigration[] = [
           if (typeof entry.tenantId !== 'string' || !entry.tenantId) continue;
           const rosterId = key.slice('hostext:roster:'.length);
           const newKey = `hostext:roster:${entry.tenantId}:${rosterId}`;
-          if (fresher(value, await storage.kvGet(newKey))) await storage.kvSet(newKey, value);
+          if (fresher(value, await storage.kvGet(newKey))) await storage.kvSet(newKey, value, ROSTER_META);
           await storage.kvDelete(key);
           rekeyed += 1;
         } catch { /* leave unparseable rows for inspection */ }
@@ -285,7 +315,7 @@ export const APP_MIGRATIONS: readonly AppMigration[] = [
           if (typeof row.tenantId !== 'string' || !row.tenantId || typeof row.profileId !== 'string' || !row.profileId) continue;
           const expected = `hostext:agent-profile:${row.tenantId}:${row.profileId}`;
           if (key === expected) continue;
-          if (fresher(value, await storage.kvGet(expected))) await storage.kvSet(expected, value);
+          if (fresher(value, await storage.kvGet(expected))) await storage.kvSet(expected, value, AGENT_PROFILE_META);
           await storage.kvDelete(key);
           rekeyed += 1;
         } catch { /* leave unparseable rows for inspection */ }
@@ -725,7 +755,7 @@ export const APP_MIGRATIONS: readonly AppMigration[] = [
         overriddenDefaultStatus: def.status,
       };
       if ((await storage.kvGet(KEY)) !== null) return; // first write wins
-      await storage.kvSet(KEY, JSON.stringify(row));
+      await storage.kvSet(KEY, JSON.stringify(row), TOGGLE_META);
       log.info('app_migration_crm_grandfather', { outcome: 'kept-on', hasContacts, enabledDependent });
     },
   },
@@ -761,7 +791,7 @@ export const APP_MIGRATIONS: readonly AppMigration[] = [
           overriddenDefaultStatus: def.status,
         };
         if ((await storage.kvGet(key)) !== null) continue; // first write wins
-        await storage.kvSet(key, JSON.stringify(row));
+        await storage.kvSet(key, JSON.stringify(row), TOGGLE_META);
         log.info('app_migration_planning_grandfather', { id: t.id, outcome: 'kept-on' });
       }
     },
@@ -862,18 +892,48 @@ export async function runAppMigrations(
   storage: Storage,
   migrations: readonly AppMigration[] = APP_MIGRATIONS,
 ): Promise<{ applied: number[] }> {
-  const recorded = Number((await storage.getAppMeta(APP_MIGRATION_KEY)) ?? '0');
-  const pending = migrations
-    .filter((m) => m.version > recorded)
-    .sort((a, b) => a.version - b.version);
-  if (pending.length === 0) return { applied: [] };
-  for (const m of pending) {
-    log.info('app_migration_apply', { version: m.version, name: m.name });
-    await m.run(storage);
+  // Cheap unlocked pre-check: the common boot has nothing pending and must not
+  // open a lock connection for it.
+  const before = Number((await storage.getAppMeta(APP_MIGRATION_KEY)) ?? '0');
+  if (!migrations.some((m) => m.version > before)) return { applied: [] };
+
+  const runPending = async (): Promise<{ applied: number[] }> => {
+    // RE-READ inside the lock: a peer that held it may have applied everything
+    // while this instance waited. Without the re-read the wait would be pointless.
+    const recorded = Number((await storage.getAppMeta(APP_MIGRATION_KEY)) ?? '0');
+    const pending = migrations
+      .filter((m) => m.version > recorded)
+      .sort((a, b) => a.version - b.version);
+    const applied: number[] = [];
+    for (const m of pending) {
+      log.info('app_migration_apply', { version: m.version, name: m.name });
+      await m.run(storage);
+      // ADR 1163 — record the counter after EACH migration, so a crash mid-set
+      // resumes at the first unapplied one. (It used to be written once at the
+      // end: a crash after 3 of 5 re-ran all 5.)
+      await storage.setAppMeta(APP_MIGRATION_KEY, String(m.version));
+      applied.push(m.version);
+    }
+    return { applied };
+  };
+
+  if (!storage.withMigrationLock) return runPending();
+  try {
+    return await storage.withMigrationLock(runPending, { timeoutMs: APP_MIGRATION_LOCK_TIMEOUT_MS });
+  } catch (err) {
+    if (!(err instanceof MigrationLockTimeoutError)) throw err;
+    // FAIL OPEN, deliberately. Every entry is idempotent and tolerates a
+    // concurrent second execution — `app-migration-idempotence.test.ts` enforces
+    // it — so running unlocked is the pre-ADR-1163 behaviour, not a new risk.
+    // Refusing to boot here would turn a slow peer into an outage. (The SCHEMA
+    // runner fails closed instead: a half-migrated schema is not survivable.)
+    log.warn('app_migration_lock_timeout', { waitedMs: err.waitedMs, note: 'proceeding unlocked — entries are idempotent' });
+    return runPending();
   }
-  await storage.setAppMeta(APP_MIGRATION_KEY, String(latestAppMigration(migrations)));
-  return { applied: pending.map((m) => m.version) };
 }
+
+/** How long a boot waits for a peer's app migrations before proceeding unlocked. */
+export const APP_MIGRATION_LOCK_TIMEOUT_MS = 5 * 60_000;
 
 /**
  * ADR 0789 §Correction — work that must happen ONCE per install but must NEVER

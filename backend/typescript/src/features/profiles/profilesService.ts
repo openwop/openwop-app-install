@@ -14,16 +14,18 @@
  * @see docs/adr/0005-profiles.md
  */
 
-import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { DurableCollection, registerTenantPurgeHook } from '../../host/hostExtPersistence.js';
 import { onWorkflowForked } from '../../host/workflowsRegistry.js';
 import { casRepoint, repointList } from '../../host/forkRepoint.js';
 import { OpenwopError } from '../../types.js';
 import { scrubSecretShaped } from '../../host/redactSecrets.js';
 import { safeUrl } from '../../host/boundedStrings.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { registerRetentionPurger, purgeRowsByAge } from '../../host/retentionPurger.js';
 import { removeProfile } from './profilesKnowledgeService.js'; // GRADE DATA-2 (runtime-only use; safe cycle)
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { registerExternalByteRefProvider, promoteToDurable, releaseByteRef } from '../media/mediaStorage.js';
 import { computeCompleteness, completenessMissing } from './completeness.js';
 import { emitProfileWrite, endorsementGiven, endorsementRemoved } from './emit.js';
@@ -167,6 +169,9 @@ export interface OwnProfileView extends FullProfileView {
 
 // GOV-1: `tenantOf` arms the tenant secondary index (bounded retention-purge scan).
 const store = new DurableCollection<Profile>('profiles:profile', (p) => p.userId, undefined, (p) => p.tenantId);
+declareCollection('profiles:profile', { // ADR 1169 P2
+  owner: 'profiles', description: 'The descriptive profile of one user: preferred name, job title, department, bio, contact and links, avatar and portfolio assets, skills with endorser ids, equipment, availability, interests, workflows, sidebar and chat pins, shared workspaces, knowledge binding and the last editor', tenantKey: 'indexed', pii: ['userId', 'preferredName', 'jobTitle', 'department', 'bio', 'contact', 'avatarAssetToken', 'portfolioAssetTokens', 'skills', 'availability', 'interests', 'growthInterests', 'updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges profiles not updated within it' }, references: [{ field: 'pinnedAgentIds', target: 'roster', onDelete: 'unlink' }, { field: 'pinnedChatAgentIds', target: 'roster', onDelete: 'unlink' }, { field: 'avatarAssetToken', target: 'media:asset', onDelete: 'keep' }, { field: 'portfolioAssetTokens', target: 'media:asset', onDelete: 'keep' }, { field: 'knowledge.collectionIds', target: 'kb:collection', onDelete: 'keep' }],
+});
 
 const MAX = { short: 120, bio: 2000, list: 64, item: 120, links: 16, url: 2048 } as const;
 
@@ -889,6 +894,62 @@ export const profileEraser = async (tenantId: string, subjectKey: string): Promi
   return { rowsTouched: (r.deleted ? 1 : 0) + r.peersStripped };
 };
 registerSubjectEraser(profileEraser);
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `profileEraser`, matched the same way
+ * as `eraseProfileSubject`: the subject's OWN profile row (`userId === subjectKey`,
+ * this tenant only) and, for a `user:` key, the endorsements they gave on peers'
+ * skills (the ids the eraser strips). Other people are never named: endorser ids
+ * on the person's own skills become a count plus the `other-participant` marker,
+ * and an endorsement given names the skill, not the peer. The avatar and
+ * portfolio asset tokens are left out (each is a bearer link to the bytes); the
+ * export says how many there are. Read only.
+ */
+export async function exportProfileSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const own = await store.get(subjectKey);
+  const profile = own && own.tenantId === tenantId
+    ? (({ avatarAssetToken, portfolioAssetTokens, skills, ...rest }) => ({
+      ...rest,
+      ...(rest.updatedBy !== undefined && rest.updatedBy !== subjectKey ? { updatedBy: 'other-participant' } : {}),
+      hasAvatar: Boolean(avatarAssetToken),
+      portfolioItemCount: (portfolioAssetTokens ?? []).length,
+      skills: (skills ?? []).map((sk) => ({
+        name: sk.name,
+        proficiency: sk.proficiency,
+        endorsements: (sk.endorsements ?? []).map(() => 'other-participant'),
+      })),
+    }))(own)
+    : null;
+  const given: Array<{ skill: string; endorsed: 'other-participant' }> = [];
+  if (subjectKey.startsWith('user:')) {
+    for (const row of await store.listForTenantIndexed(tenantId)) {
+      if (row.userId === subjectKey || row.tenantId !== tenantId) continue;
+      for (const sk of row.skills ?? []) if ((sk.endorsements ?? []).includes(subjectKey)) given.push({ skill: sk.name, endorsed: 'other-participant' });
+    }
+  }
+  return {
+    ...(profile ? { profile: [profile] } : {}),
+    ...(given.length ? { endorsementsGiven: given } : {}),
+  };
+}
+registerSubjectExporter(exportProfileSubject, { mirrors: ['profileEraser'] });
+
+// Data-catalog audit — home-tenant TEARDOWN (`purgeTenantHostExt`) walks each
+// collection by its own tenant index. `profiles:ws-share` is indexed by the
+// WORKSPACE, so the generic walk deletes this tenant's profiles and strands every
+// share row they listed in other workspaces. A pre-hook runs while the profiles
+// (the only record of which workspaces hold a row) still exist. The directory read
+// also re-checks the profile, so a stranded row is hidden either way; this removes
+// the person's id from the workspace's index instead of leaving it there.
+registerTenantPurgeHook('profiles:ws-share', async (tenantId) => {
+  let n = 0;
+  for (const p of await store.listForTenantIndexed(tenantId)) {
+    if (p.tenantId !== tenantId) continue;
+    for (const ws of p.sharedWorkspaceIds ?? []) if (await deleteShare(ws, p.userId)) n += 1;
+  }
+  return n;
+});
 
 // PROF-1 — profile avatar/portfolio tokens are promoted onto the DURABLE byte
 // lane (routes.ts `requireImageToken`) but have no `media:asset` library row, so

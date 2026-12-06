@@ -197,6 +197,38 @@ export async function adjustShared(a: SharedAdjust): Promise<void> {
   }
 }
 
+/**
+ * ADR 1174 — add `delta` to the shared window and return the window's new total,
+ * or null when the counter could not be read or swapped. For the batched
+ * cross-instance accounting in `sharedWindowSync.ts`: no limit is applied here,
+ * the caller compares the total with its own.
+ */
+export async function addShared(a: { scope: string; key: string; windowS: number; delta: number; now?: number; storage?: Storage }): Promise<{ n: number; windowEnd: number } | null> {
+  if (!SCOPE_RE.test(a.scope)) throw new Error(`sharedRateLimit: invalid scope '${a.scope}'`);
+  if (!(a.windowS > 0) || !Number.isFinite(a.delta) || a.delta <= 0) return null;
+  const now = a.now ?? Date.now();
+  const windowMs = a.windowS * 1000;
+  const index = Math.floor(now / windowMs);
+  const windowEnd = (index + 1) * windowMs;
+  const rowKey = `${SHARED_RATE_LIMIT_PREFIX}${a.scope}:${keyHash(a.key)}:${index}`;
+  try {
+    const storage = a.storage ?? hostExtStorage();
+    let raw = await storage.kvGet(rowKey);
+    for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt += 1) {
+      const n = (parseRow(raw)?.n ?? 0) + a.delta;
+      const next: WindowRow = { n, windowEnd, updatedAt: new Date(Date.now()).toISOString() };
+      const r = await storage.kvCompareAndSwap(rowKey, raw, JSON.stringify(next));
+      if (r.swapped) return { n, windowEnd };
+      raw = r.actual;
+    }
+    log.warn('shared_rate_limit_add_contention', { scope: a.scope });
+    return null;
+  } catch (err) {
+    log.warn('shared_rate_limit_add_failed', { scope: a.scope, error: err instanceof Error ? err.message : String(err) });
+    return null;
+  }
+}
+
 /** Test affordance: forget the per-process fallback windows. */
 export function _resetSharedRateLimitLocal(): void {
   local.clear();

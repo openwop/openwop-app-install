@@ -53,6 +53,13 @@ const dryRunScope = new AsyncLocalStorage<{ matched: number }>();
 
 const purgers: RetentionPurger[] = [];
 
+/** ADR 1203 D5 — the active retention dry run's count, if any. A store that
+ *  does not delete through {@link purgeRowsByAge} (a typed table's
+ *  `purgeBefore`) adds its matches here and deletes nothing. */
+export function retentionDryRunScope(): { matched: number } | undefined {
+  return dryRunScope.getStore();
+}
+
 /** Register a per-feature retention purger (idempotent by reference). */
 export function registerRetentionPurger(p: RetentionPurger): void {
   if (!purgers.includes(p)) purgers.push(p);

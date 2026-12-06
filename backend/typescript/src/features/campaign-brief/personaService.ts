@@ -8,11 +8,24 @@
 
 import { randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { cleanString, optionalCleanString } from '../../host/boundedStrings.js';
 import { BUYER_STAGES, type BuyerStage, type Persona } from './types.js';
+import { tombstoneSubjectFields } from '../../host/subjectFieldTombstone.js';
 
+// The constructor below spells its key inline: the teardown-reachability gate reads
+// the constructor's key text for `.tenantId`. Keep the two formulas the same.
+const personaKey = (p: Persona): string => `${p.tenantId}::${p.id}`;
 const personas = new DurableCollection<Persona>('campaign-brief:persona', (p) => `${p.tenantId}::${p.id}`);
+declareCollection('campaign-brief:persona', { // ADR 1169 P2
+  owner: 'campaign-brief', description: 'An audience persona of an org: name, role, buyer stage, pain points, objections, goals, audience notes, optional brand and the creating user', tenantKey: 'id-prefix', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the persona; briefs that list it keep the id' },
+});
+
+/** Census wave F — subject erasure keeps the persona and tombstones its author. */
+export async function tombstonePersonaActors(tenantId: string, forms: ReadonlySet<string>): Promise<number> {
+  return tombstoneSubjectFields(personas, personaKey, tenantId, forms, ['createdBy'], { list: 'key-prefix' });
+}
 
 const NAME_MAX = 160;
 const TEXT_MAX = 2000;
@@ -103,4 +116,9 @@ export async function deletePersona(tenantId: string, personaId: string): Promis
 /** Test-only: drop every persona. */
 export async function __clearPersonas(): Promise<void> {
   await personas.__clear();
+}
+
+/** ADR 1170 P2 — the rows `eraseCampaignBriefSubject` re-attributes, for the access export. */
+export async function listPersonasAuthoredBy(tenantId: string, forms: ReadonlySet<string>): Promise<unknown[]> {
+  return (await personas.listByPrefix(`${tenantId}::`)).filter((r) => forms.has(r.createdBy));
 }

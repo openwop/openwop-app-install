@@ -3,7 +3,7 @@
  * Real SQLite/era storage, invocation/event logs, policy, managed key bootstrap
  * and provider dispatchers; only their closed HTTP response data is simulated.
  */
-import { expect } from 'vitest';
+import { expect, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -62,6 +62,39 @@ export async function capture(work: () => Promise<AdapterResult>): Promise<Captu
   try { return { kind: 'returned', value: await work() }; }
   catch (error) { return { kind: 'thrown', error }; }
 }
+/** ADR 1151 — the one refusal line the adapter writes (msg set by #6206). */
+export const REPLAY_REFUSAL_MSG = 'ADR 1002: replay fork has no recorded AI invocation; provider dispatch refused';
+/** Observe the actual structured stdout sink, not a replacement logger/adapter. */
+export async function captureReplayDiagnostics(work: () => Promise<AdapterResult>) {
+  const lines: string[] = [];
+  const sink = vi.spyOn(process.stdout, 'write').mockImplementation((chunk: string | Uint8Array) => { lines.push(String(chunk)); return true; });
+  try {
+    const outcome = await capture(work);
+    const diagnostics = lines.filter(line => line.includes(JSON.stringify(REPLAY_REFUSAL_MSG))).map(line => {
+      const parsed: unknown = JSON.parse(line);
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Expected a real structured diagnostic');
+      return parsed;
+    });
+    return { outcome, diagnostics };
+  } finally { sink.mockRestore(); }
+}
+/** Exactly ONE refusal line, carrying exactly the closed `reasonCode` plus the
+ *  #6206 owner-decided fields (runId, nodeId, effectKind), and the logger's
+ *  Cloud Logging `severity` (#6325). The exact key set
+ *  forbids request text, error text, keys or credentials joining the line. */
+export function assertReplayDiagnostic(
+  observed: Awaited<ReturnType<typeof captureReplayDiagnostics>>,
+  reasonCode: string,
+  lane: { runId: string; nodeId: string },
+  privateValues: readonly string[] = [],
+): void {
+  expect(observed.diagnostics).toEqual([{
+    time: expect.any(String), level: 'warn', severity: 'WARNING', component: 'aiProviders.host', msg: REPLAY_REFUSAL_MSG,
+    runId: lane.runId, nodeId: lane.nodeId, effectKind: 'network-egress', reasonCode,
+  }]);
+  const text = JSON.stringify(observed.diagnostics);
+  for (const value of [BYOK_KEY, MANAGED_KEY, BYOK_REF, SYSTEM, 'PRIVATE_STORAGE_READ_2918', ...privateValues]) expect(text).not.toContain(value);
+}
 export function assertMissing(outcome: Captured): void {
   expect(outcome.kind, 'actual public call must refuse, not merely avoid transport').toBe('thrown');
   if (outcome.kind !== 'thrown') throw new Error('Expected a typed public replay refusal');
@@ -92,7 +125,8 @@ const OWN_ENV = [
  *  box with GOOGLE_API_KEY exported). */
 export const MUST_BE_ABSENT = [
   'GOOGLE_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'MINIMAX_API_KEY',
-  'OPENWOP_BYOK_ENCRYPTION_KEY', 'OPENWOP_BYOK_KMS_KEY', 'OPENWOP_BOOT_SECRETS', 'OPENWOP_SAMPLE_SECRETS',
+  'OPENWOP_BYOK_ENCRYPTION_KEY', 'OPENWOP_BYOK_ENCRYPTION_KEY_ID', 'OPENWOP_BYOK_ENCRYPTION_KEY_PREVIOUS',
+  'OPENWOP_BYOK_KMS_KEY', 'OPENWOP_BOOT_SECRETS', 'OPENWOP_SAMPLE_SECRETS',
   'OPENWOP_AI_POLICY_GOOGLE', 'OPENWOP_AI_POLICY_OPENAI', 'OPENWOP_AI_POLICY_ANTHROPIC', 'OPENWOP_AI_POLICY_MINIMAX',
   'OPENWOP_SABOTAGE_LLM_KEY',
 ] as const;

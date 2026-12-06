@@ -299,6 +299,16 @@ describe('ADR 0490 — the eager/lazy namespace split stays safe', () => {
       expect(res, `${area} excluded from the eager glob`).toContain(`'!/src/${area}/i18n/en.ts'`);
       expect(vite.match(/\\\/src\\\/\(([a-zA-Z|]+)\)\\\/i18n\\\/en\\\.ts\$/)?.[1]?.split('|'), 'vite lazy-area regex').toContain(area);
     }
+    // 2026-11-30 — the same areas are deferred for the lazy locales (pt-BR/fr/es):
+    // the runtime partition's set and the vite locale branch must both name exactly
+    // the `en` list, or a locale's catalog lands in a chunk the loader does not expect.
+    const lazyAreas = ['assistantAction', 'featureToggles', 'settings', 'workforces'];
+    const set = res.match(/const LAZY_AREA_NAMESPACES[^=]*= new Set\(\[([^\]]*)\]\)/)?.[1];
+    expect(set, 'LAZY_AREA_NAMESPACES declaration moved').toBeTruthy();
+    expect([...set!.matchAll(/'([a-zA-Z]+)'/g)].map((m) => m[1]!).sort()).toEqual(lazyAreas);
+    expect(res.match(/partitionLocaleGlobs[\s\S]{0,900}?LAZY_AREA_NAMESPACES\.has/), 'locale partition reads LAZY_AREA_NAMESPACES').toBeTruthy();
+    const localeAreas = vite.match(/\\\/src\\\/\(([a-zA-Z|]+)\)\\\/i18n\\\/\(\?:pt-BR\|fr\|es\)\\\.ts\$/)?.[1]?.split('|');
+    expect(localeAreas?.sort(), 'vite lazy-locale area regex').toEqual(lazyAreas);
   });
 
   it('resources.ts and vite.config.ts name the SAME shell namespaces', () => {

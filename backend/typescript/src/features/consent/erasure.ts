@@ -20,7 +20,8 @@
  * not change behaviour.
  */
 import { registerSubjectEraser, currentErasureRequest, type SubjectEraseReport } from '../../host/subjectErasure.js';
-import { deleteConsentRecordForErasure, writeErasureTombstone, tombstoneId } from './consentService.js';
+import { registerSubjectExporter } from '../../host/subjectExport.js';
+import { deleteConsentRecordForErasure, writeErasureTombstone, tombstoneId, exportConsentSubject } from './consentService.js';
 
 export async function consentSubjectEraser(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
   const req = currentErasureRequest();
@@ -34,4 +35,6 @@ export async function consentSubjectEraser(tenantId: string, subjectKey: string)
  *  precedent): erasure is a floor, not a capability a tenant buys. Idempotent. */
 export function registerConsentErasure(): void {
   registerSubjectEraser(consentSubjectEraser);
+  // ADR 1170 P2 — the access-export mirror: the same record, the same exact key.
+  registerSubjectExporter(exportConsentSubject, { mirrors: ['consentSubjectEraser'] });
 }

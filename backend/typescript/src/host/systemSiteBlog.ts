@@ -16,6 +16,7 @@
  * like the front page's). The second diagram is also the post's social card.
  */
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { createLogger } from '../observability/logger.js';
 import { createPage, getPage, offerSeedVersion, updatePage, type Section } from '../features/cms/cmsService.js';
 import { putSeo } from '../features/publishing/publishingService.js';
@@ -90,7 +91,7 @@ async function ensureDiagramTokens(): Promise<DiagramTokens> {
     if (hit) { out[key] = hit.serveToken; continue; }
     const contentType = 'image/png';
     await assertOrgCapacity(SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG, Buffer.byteLength(d.base64, 'base64'));
-    const stored = await mediaStorage.put(SYSTEM_SITE_TENANT, { contentBase64: d.base64, contentType });
+    const stored = await mediaStorage.put(SYSTEM_SITE_TENANT, { contentBase64: d.base64, contentType, owner: { orgId: SYSTEM_SITE_ORG } }); // ADR 1211 D4 — the library row's org
     await createAsset({
       tenantId: SYSTEM_SITE_TENANT, orgId: SYSTEM_SITE_ORG,
       name: d.name, contentType, sizeBytes: stored.sizeBytes,
@@ -103,6 +104,9 @@ async function ensureDiagramTokens(): Promise<DiagramTokens> {
 }
 
 const seedMarker = new DurableCollection<{ id: string; version: number }>('systemsite:blog-seed', (r) => r.id);
+declareCollection('systemsite:blog-seed', { // ADR 1169 P2
+  owner: 'host', description: 'The version marker of the system-site blog seed, so it runs once per seed version', tenantKey: 'host-global', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one seed marker row' },
+});
 
 async function doEnsure(): Promise<void> {
   // ADR 0931 — a distribution can turn this seed off. It then writes nothing;

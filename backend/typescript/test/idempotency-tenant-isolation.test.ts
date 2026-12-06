@@ -47,6 +47,7 @@ import type { Storage } from '../src/storage/storage.js';
 import {
   canonicalRequestDigest,
   idempotencyLeaseMs,
+  claimIdempotentLedger,
   RUNS_IDEMPOTENT_ENDPOINT,
   type IdempotentClaim,
 } from '../src/host/idempotentResponse.js';
@@ -126,7 +127,7 @@ interface CreateRunBody {
 
 describe('ADR 0549 P0 — storage-level tenant isolation (SQLite)', () => {
   let storage: Storage;
-  const ENDPOINT = 'POST:/v1/runs';
+  const ENDPOINT = RUNS_IDEMPOTENT_ENDPOINT;
 
   beforeAll(async () => {
     storage = await openStorage(':memory:');
@@ -134,7 +135,7 @@ describe('ADR 0549 P0 — storage-level tenant isolation (SQLite)', () => {
 
   it('the SAME key in two tenants yields two independent claims', async () => {
     const key = 'shared-key-value';
-    const digest = canonicalRequestDigest({ text: 'a' }, 'POST:/v1/runs');
+    const digest = canonicalRequestDigest({ text: 'a' }, RUNS_IDEMPOTENT_ENDPOINT);
     const now = new Date().toISOString();
 
     const a = await storage.claimIdempotentResponse({
@@ -154,7 +155,7 @@ describe('ADR 0549 P0 — storage-level tenant isolation (SQLite)', () => {
 
   it("tenant B never receives tenant A's cached response body or run id", async () => {
     const key = 'victim-key';
-    const digest = canonicalRequestDigest({ text: 'a' }, 'POST:/v1/runs');
+    const digest = canonicalRequestDigest({ text: 'a' }, RUNS_IDEMPOTENT_ENDPOINT);
     const now = new Date().toISOString();
 
     const __claim0 = await storage.claimIdempotentResponse({
@@ -186,17 +187,17 @@ describe('ADR 0549 P0 — storage-level tenant isolation (SQLite)', () => {
   it('the same key on two ENDPOINTS in one tenant does not cross over', async () => {
     const key = 'one-tenant-two-endpoints';
     const now = new Date().toISOString();
-    const runsDigest = canonicalRequestDigest({ text: 'a' }, 'POST:/v1/runs');
-    const agentsDigest = canonicalRequestDigest({ text: 'a' }, 'POST:/v1/host/openwop-app/agents');
+    const runsDigest = canonicalRequestDigest({ text: 'a' }, RUNS_IDEMPOTENT_ENDPOINT);
+    const agentsDigest = canonicalRequestDigest({ text: 'a' }, 'POST:/host/openwop-app/agents');
 
     const __claim1 = await storage.claimIdempotentResponse({
-      tenantId: 't1', endpoint: 'POST:/v1/runs', key, requestDigest: runsDigest, createdAt: now,
+      tenantId: 't1', endpoint: RUNS_IDEMPOTENT_ENDPOINT, key, requestDigest: runsDigest, createdAt: now,
       leaseMs: LEASE_MS,
     });
     await storage.completeIdempotentResponse({
       claimToken: tokenOf(__claim1),
       tenantId: 't1',
-      endpoint: 'POST:/v1/runs',
+      endpoint: RUNS_IDEMPOTENT_ENDPOINT,
       key,
       responseStatus: 201,
       responseBody: JSON.stringify({ runId: 'run-from-runs-endpoint' }),
@@ -205,7 +206,7 @@ describe('ADR 0549 P0 — storage-level tenant isolation (SQLite)', () => {
 
     const onAgents = await storage.claimIdempotentResponse({
       tenantId: 't1',
-      endpoint: 'POST:/v1/host/openwop-app/agents',
+      endpoint: 'POST:/host/openwop-app/agents',
       key,
       requestDigest: agentsDigest,
       createdAt: now,
@@ -218,8 +219,8 @@ describe('ADR 0549 P0 — storage-level tenant isolation (SQLite)', () => {
   it('a completed claim replays, and a divergent body is a mismatch not a replay', async () => {
     const key = 'digest-check';
     const now = new Date().toISOString();
-    const d1 = canonicalRequestDigest({ text: 'original' }, 'POST:/v1/runs');
-    const d2 = canonicalRequestDigest({ text: 'DIFFERENT' }, 'POST:/v1/runs');
+    const d1 = canonicalRequestDigest({ text: 'original' }, RUNS_IDEMPOTENT_ENDPOINT);
+    const d2 = canonicalRequestDigest({ text: 'DIFFERENT' }, RUNS_IDEMPOTENT_ENDPOINT);
 
     const __claim2 = await storage.claimIdempotentResponse({
       tenantId: 't2', endpoint: ENDPOINT, key, requestDigest: d1, createdAt: now,
@@ -252,7 +253,7 @@ describe('ADR 0549 P0 — storage-level tenant isolation (SQLite)', () => {
     // cleaner no longer reaches these rows. Without this, P0 would have traded
     // a security defect for an unbounded-growth defect.
     const s = await openStorage(':memory:');
-    const digest = canonicalRequestDigest({ text: 'x' }, 'POST:/v1/runs');
+    const digest = canonicalRequestDigest({ text: 'x' }, RUNS_IDEMPOTENT_ENDPOINT);
     const old = '2020-01-01T00:00:00.000Z';
     const recent = new Date().toISOString();
 
@@ -287,7 +288,7 @@ describe('ADR 0549 P0 — storage-level tenant isolation (SQLite)', () => {
     // The two lanes must not share a cleaner any more than they share a
     // keyspace — a prefix sweep over one must leave the other intact.
     const s = await openStorage(':memory:');
-    const digest = canonicalRequestDigest({ text: 'x' }, 'POST:/v1/runs');
+    const digest = canonicalRequestDigest({ text: 'x' }, RUNS_IDEMPOTENT_ENDPOINT);
     const old = '2020-01-01T00:00:00.000Z';
 
     await s.claimOnce('schedule-fire:j:1', old);
@@ -307,13 +308,13 @@ describe('ADR 0549 P0 — storage-level tenant isolation (SQLite)', () => {
   });
 
   it('digest is stable across key order but sensitive to the endpoint', () => {
-    const a = canonicalRequestDigest({ x: 1, y: { b: 2, a: 3 } }, 'POST:/v1/runs');
-    const b = canonicalRequestDigest({ y: { a: 3, b: 2 }, x: 1 }, 'POST:/v1/runs');
+    const a = canonicalRequestDigest({ x: 1, y: { b: 2, a: 3 } }, RUNS_IDEMPOTENT_ENDPOINT);
+    const b = canonicalRequestDigest({ y: { a: 3, b: 2 }, x: 1 }, RUNS_IDEMPOTENT_ENDPOINT);
     expect(a).toBe(b);
     // Same body, different endpoint ⇒ different digest, so a digest lifted
     // from one endpoint can never validate a claim on another.
-    expect(canonicalRequestDigest({ x: 1 }, 'POST:/v1/runs')).not.toBe(
-      canonicalRequestDigest({ x: 1 }, 'POST:/v1/host/openwop-app/agents'),
+    expect(canonicalRequestDigest({ x: 1 }, RUNS_IDEMPOTENT_ENDPOINT)).not.toBe(
+      canonicalRequestDigest({ x: 1 }, 'POST:/host/openwop-app/agents'),
     );
   });
 });
@@ -418,30 +419,30 @@ describe('ADR 0549 P0 — the digest survives a process restart', () => {
     const dsn = `sqlite://${join(dir, 'test.db')}`;
     const key = 'survives-restart-adr0549';
     const now = new Date().toISOString();
-    const d1 = canonicalRequestDigest({ text: 'first' }, 'POST:/v1/runs');
-    const d2 = canonicalRequestDigest({ text: 'second' }, 'POST:/v1/runs');
+    const d1 = canonicalRequestDigest({ text: 'first' }, RUNS_IDEMPOTENT_ENDPOINT);
+    const d2 = canonicalRequestDigest({ text: 'second' }, RUNS_IDEMPOTENT_ENDPOINT);
 
     const before = await openStorage(dsn);
     const __claim3 = await before.claimIdempotentResponse({
-      tenantId: 't', endpoint: 'POST:/v1/runs', key, requestDigest: d1, createdAt: now,
+      tenantId: 't', endpoint: RUNS_IDEMPOTENT_ENDPOINT, key, requestDigest: d1, createdAt: now,
       leaseMs: LEASE_MS,
     });
     await before.completeIdempotentResponse({
       claimToken: tokenOf(__claim3),
-      tenantId: 't', endpoint: 'POST:/v1/runs', key, responseStatus: 201,
+      tenantId: 't', endpoint: RUNS_IDEMPOTENT_ENDPOINT, key, responseStatus: 201,
       responseBody: '{"runId":"before-restart"}', updatedAt: now,
     });
     await before.close?.();
 
     const after = await openStorage(dsn);
     const mismatch = await after.claimIdempotentResponse({
-      tenantId: 't', endpoint: 'POST:/v1/runs', key, requestDigest: d2, createdAt: now,
+      tenantId: 't', endpoint: RUNS_IDEMPOTENT_ENDPOINT, key, requestDigest: d2, createdAt: now,
       leaseMs: LEASE_MS,
     });
     expect(mismatch.outcome).toBe('mismatch');
 
     const replay = await after.claimIdempotentResponse({
-      tenantId: 't', endpoint: 'POST:/v1/runs', key, requestDigest: d1, createdAt: now,
+      tenantId: 't', endpoint: RUNS_IDEMPOTENT_ENDPOINT, key, requestDigest: d1, createdAt: now,
       leaseMs: LEASE_MS,
     });
     expect(replay).toMatchObject({ outcome: 'replay', responseBody: '{"runId":"before-restart"}' });
@@ -463,8 +464,8 @@ describe('ADR 0549 P0 — the digest survives a process restart', () => {
  * `idempotencyLeaseMs()` and the config-invariant test at the bottom.
  */
 describe('ADR 0549 P1 — lease, reclaim, CAS and release', () => {
-  const ENDPOINT = 'POST:/v1/runs';
-  const digest = canonicalRequestDigest({ text: 'p1' }, 'POST:/v1/runs');
+  const ENDPOINT = RUNS_IDEMPOTENT_ENDPOINT;
+  const digest = canonicalRequestDigest({ text: 'p1' }, RUNS_IDEMPOTENT_ENDPOINT);
 
   it('a claim returns a token, and a second caller is in-flight while the lease is live', async () => {
     const s = await openStorage(':memory:');
@@ -687,10 +688,10 @@ describe('ADR 0549 P1 — the route releases a claim it never committed', () => 
     const body = { workflowId: 'openwop-app.uppercase', tenantId: 'demo', inputs: { text: 'keep' } };
     const first = await post<CreateRunBody>('/runs', body, { 'idempotency-key': key });
     expect(first.status).toBe(201);
-    const row = await appStorage.claimIdempotentResponse({
-      tenantId: 'demo', endpoint: RUNS_IDEMPOTENT_ENDPOINT, key,
-      requestDigest: canonicalRequestDigest(body, RUNS_IDEMPOTENT_ENDPOINT),
-      createdAt: new Date().toISOString(), leaseMs: LEASE_MS,
+    // ADR 1194 I1 — through the one ledger helper, as the route claims: the row
+    // lives in the persisted namespace, and a bare canonical claim would miss it.
+    const row = await claimIdempotentLedger(appStorage, {
+      tenantId: 'demo', endpoint: RUNS_IDEMPOTENT_ENDPOINT, key, body, leaseMs: LEASE_MS,
     });
     expect(row.outcome, 'the completed ledger row survived the finally').toBe('replay');
     if (row.outcome !== 'replay') throw new Error('unreachable');

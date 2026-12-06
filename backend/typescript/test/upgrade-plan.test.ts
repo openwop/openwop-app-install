@@ -46,6 +46,7 @@ import {
   planUpgrade,
   formatPlan,
   readManifest,
+  fixtureSet,
   PlanError,
   type ReleaseEntry,
   type ReleaseManifest,
@@ -112,8 +113,8 @@ describe('the real releases.json', () => {
         expect(plan.steps[0]!.from).toBe(from);
         expect(plan.steps.at(-1)!.to).toBe(to);
         plan.steps.forEach((s, i) => { if (i > 0) expect(s.from).toBe(plan.steps[i - 1]!.to); });
-        // every crossed release's actions, once each, nothing extra
-        const want = crossed.flatMap((r) => r.breakingConfig.map((c) => `${r.version}: ${c}`));
+        // every crossed release's actions (breakingConfig, then operatorActions), once each, nothing extra
+        const want = crossed.flatMap((r) => [...r.breakingConfig, ...(r.operatorActions ?? [])].map((c) => `${r.version}: ${c}`));
         expect(plan.steps.flatMap((s) => s.operatorActions)).toEqual(want);
         // stop-old-binary iff a crossed release is not rolling-safe
         expect(plan.steps.some((s) => s.stopOldBinary), `${from}→${to}`).toBe(crossed.some((r) => !r.rollingSafe));
@@ -228,5 +229,39 @@ describe('the CLI', () => {
     const down = spawnSync('node', [SCRIPT, real.latest, '0.1.0'], { encoding: 'utf8' });
     expect(down.status).toBe(2);
     expect(down.stderr).toMatch(/downgrade/);
+  });
+});
+
+/**
+ * ADR 1201 D8 — the upgrade fixture set is computed from the manifest: the
+ * oldest release, every release that changed how migrations run, and the three
+ * newest. Red when the set drops one of those groups, or stops following the
+ * manifest (a new rolling-unsafe release, or a migrationRunnerChange, must join).
+ */
+describe('ADR 1201 D8 — the upgrade fixture set', () => {
+  it('is the oldest, every migration-path change, and the three newest, oldest first', () => {
+    const set = fixtureSet(real);
+    const sorted = [...real.releases].sort((a, b) => compareVersions(a.version, b.version)).map((r) => r.version);
+    const expected = new Set<string>([
+      sorted[0]!,
+      ...real.releases.filter((r) => r.rollingSafe === false || r.requiredStop === true || (typeof r.migrationRunnerChange === 'string' && r.migrationRunnerChange.trim() !== '')).map((r) => r.version),
+      ...sorted.slice(-3),
+    ]);
+    expect(set.map((f) => f.version)).toEqual(sorted.filter((v) => expected.has(v)));
+    // On today's manifest that is these seven (re-measure when a release is cut).
+    expect(set.map((f) => f.version)).toEqual(expect.arrayContaining(['0.1.0', '0.2.0', '0.11.0', '0.14.0']));
+    expect(set.find((f) => f.version === '0.1.0')!.reasons).toContain('oldest published release');
+    expect(set.find((f) => f.version === '0.14.0')!.reasons).toContain('required stop');
+  });
+
+  it('follows the manifest: a migration-runner change joins, and a bad value is refused', () => {
+    const m = clone();
+    m.releases.find((r) => r.version === '0.5.0')!.migrationRunnerChange = 'migrations take a cross-instance lock (ADR 1163)';
+    expect(validateReleases(m)).toEqual([]);
+    expect(fixtureSet(m).find((f) => f.version === '0.5.0')?.reasons).toEqual(['migration runner changed: migrations take a cross-instance lock (ADR 1163)']);
+    const bad = clone();
+    (bad.releases[1] as { migrationRunnerChange?: unknown }).migrationRunnerChange = '  ';
+    expect(validateReleases(bad)).toEqual([expect.stringMatching(/migrationRunnerChange/)]);
+    expect(execFileSync('node', [SCRIPT, '--fixture-set'], { encoding: 'utf8' })).toMatch(/^0\.1\.0 +oldest published release/m);
   });
 });

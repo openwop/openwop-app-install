@@ -88,7 +88,7 @@ async function publishedShowWithEpisode(): Promise<{ c: Client; orgId: string; t
   const showId = created.body.show.id;
   const showSlug = created.body.show.slug;
   expect((await c.post(`${P}/shows/${showId}/publish`)).status).toBe(200);
-  const asset = await storeMediaAsset(tenantId, { contentBase64: Buffer.alloc(256, 7).toString('base64'), contentType: 'audio/mpeg' });
+  const asset = await storeMediaAsset(tenantId, { owner: { orgId: tenantId }, contentBase64: Buffer.alloc(256, 7).toString('base64'), contentType: 'audio/mpeg' });
   const ep = await createEpisode(tenantId, orgId, { notebookId: 'nb-1', episodeProfileId: 'ep-1', title: 'Episode One' });
   await recordEpisodeResult(tenantId, ep.id, { audioMediaRef: asset.url });
   const pub = await c.post<{ episode: PodcastEpisode }>(`${P}/episodes/${ep.id}/publish`, { showId, descriptionOverride: 'A fine first episode.' });

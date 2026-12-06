@@ -28,7 +28,7 @@ export function startTimerSweepDaemon(deps: {
       log.warn('timer sweep tick failed', { error: err instanceof Error ? err.message : String(err) }),
     );
   };
-  const handle = setInterval(() => runUnderWorkerContract(tick), intervalMs);
+  const handle = setInterval(() => runUnderWorkerContract(tick, { job: 'timer-sweep' }), intervalMs);
   handle.unref?.();
   return { stop: () => clearInterval(handle) };
 }

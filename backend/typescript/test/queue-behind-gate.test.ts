@@ -11,7 +11,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { createVitest } from 'vitest/node';
-import { skipReason } from './setup/queueBehindGate.js';
+import { heavySkipReason, skipReason } from './setup/queueBehindGate.js';
 
 const full = { env: {}, filenamePattern: [], testNamePattern: undefined, watch: false, scriptExists: true };
 
@@ -32,6 +32,21 @@ describe('queueBehindGate — who waits', () => {
     ['a vitest without the internal field', { filenamePatternKnown: false }, 'this vitest has no filenamePattern field (cannot tell a targeted run)'],
   ])('%s does not wait', (_label, over, reason) => {
     expect(skipReason({ ...full, ...over })).toBe(reason);
+  });
+});
+
+// ADR 1166 D2 — a waiting full run also takes the machine-wide heavy slot, except
+// where there is no slot to take or this run is already inside the holder.
+describe('queueBehindGate — who takes the heavy slot', () => {
+  it('a full run with the script and no holder takes it', () => {
+    expect(heavySkipReason({}, true)).toBeNull();
+  });
+  it.each([
+    ['the opt-out', { OPENWOP_HEAVY_SLOT: 'off' }, true, 'OPENWOP_HEAVY_SLOT=off'],
+    ['a run under a holder', { OPENWOP_HEAVY_HELD: '4242' }, true, 'already inside the heavy slot'],
+    ['a checkout without heavy.sh', {}, false, 'no scripts/heavy.sh'],
+  ])('%s does not', (_label, env, exists, reason) => {
+    expect(heavySkipReason(env, exists)).toBe(reason);
   });
 });
 

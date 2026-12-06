@@ -6,6 +6,7 @@
  * @see docs/adr/0210-crm-stage-history-snapshots-reports.md
  */
 
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
 import { listAllPipelinesUnscoped } from './pipelines.js';
 
@@ -27,6 +28,10 @@ export interface CrmSnapshot {
 }
 
 const snapshots = new DurableCollection<CrmSnapshot>('crm:snapshot', (s) => s.snapshotId, undefined, (s) => s.tenantId);
+declareCollection('crm:snapshot', { // ADR 1169 P2
+  owner: 'crm', description: 'A weekly snapshot of stage counts and sums for one pipeline', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'count-capped: at most 104 weekly rows per pipeline, oldest pruned' },
+  references: [{ field: 'pipelineId', target: 'crm:pipeline', onDelete: 'keep' }],
+});
 
 /** Cap: prune oldest (by `isoWeek`) so at most 104 rows persist per (org,pipeline). */
 export const MAX_SNAPSHOTS_PER_PIPELINE = 104;

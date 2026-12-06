@@ -19,6 +19,8 @@
  *   byok_secrets      encrypted-at-rest BYOK credential records
  */
 
+import { MigrationLockTimeoutError } from '../storage.js';
+
 /**
  * Minimal client surface the migrations need. `pg.Client` and
  * `pg.PoolClient` both satisfy it (their `query` method shape is
@@ -629,7 +631,7 @@ export const MIGRATIONS: Record<number, (client: Queryable) => Promise<void>> = 
     // tenant every pre-RFC registration actually ran under (tenantOf()
     // fallback). Mirrors sqlite mig 24.
     await client.query(`
-      ALTER TABLE webhooks ADD COLUMN tenant_id TEXT;
+      ALTER TABLE webhooks ADD COLUMN IF NOT EXISTS tenant_id TEXT;
       UPDATE webhooks SET tenant_id = 'default' WHERE tenant_id IS NULL;
       CREATE INDEX IF NOT EXISTS idx_webhooks_tenant ON webhooks (tenant_id);
     `);
@@ -642,7 +644,7 @@ export const MIGRATIONS: Record<number, (client: Queryable) => Promise<void>> = 
     // interrupt_expired. Pre-existing rows keep NULL (non-expiring) — see
     // sqlite mig 25 for the rationale.
     await client.query(`
-      ALTER TABLE interrupts ADD COLUMN expires_at TIMESTAMPTZ;
+      ALTER TABLE interrupts ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
     `);
   },
   23: async (client) => {
@@ -805,7 +807,7 @@ export const MIGRATIONS: Record<number, (client: Queryable) => Promise<void>> = 
     // of duplicating). Mirrors sqlite mig 36 (which rebuilds the table —
     // sqlite can't ALTER a PK).
     await client.query(`
-      ALTER TABLE user_agents DROP CONSTRAINT user_agents_pkey;
+      ALTER TABLE user_agents DROP CONSTRAINT IF EXISTS user_agents_pkey;
       ALTER TABLE user_agents ADD PRIMARY KEY (tenant_id, agent_id);
     `);
   },
@@ -1081,6 +1083,234 @@ export const MIGRATIONS: Record<number, (client: Queryable) => Promise<void>> = 
       ALTER TABLE invocation_log ADD COLUMN IF NOT EXISTS llm_cache_key TEXT;
     `);
   },
+  53: async (client) => {
+    // ADR 1165 — tenant keys on the audit log and the run's child tables, and
+    // two duplicate indexes retired. Mirrors sqlite mig 55.
+    //
+    // Every column is NULLABLE WITH NO DEFAULT, so `ADD COLUMN` rewrites no
+    // rows and holds its lock only for the catalog change. New rows are filled
+    // at write time; existing rows are filled by background conversions
+    // (`audit-tenant-column`, `run-children-tenant-column`, ADR 1164), never
+    // here: a boot migration must not do work proportional to data volume
+    // (ADR 0789).
+    //
+    // `audit_log.tenant_id` is deliberately EXEMPT from tenant teardown and the
+    // tenant fold (`TENANT_BULK_EXEMPT_TABLES` in the adapters): security
+    // events persist past deletion by design.
+    //
+    // No index on the child tables' `tenant_id` yet: nothing queries by it until
+    // database-enforced isolation lands, and building one on `events` here would
+    // hold a write lock on the largest table in the system.
+    //
+    // Lock bound (grade-code MIG-1). Each `ALTER` needs an ACCESS EXCLUSIVE lock
+    // for a moment, but WAITING for it queues every later reader and writer of
+    // that table behind it — and the previous revision is still writing `events`
+    // while this boots. `lock_timeout` makes a contended step fail fast (the
+    // step rolls back whole and the next boot retries it, ADR 1163) instead of
+    // stalling the live run log. `SET LOCAL` is scoped to the step's own
+    // transaction (ADR 1163: every step runs in one), so it never leaks into
+    // later steps or the pooled session.
+    await client.query(`SET LOCAL lock_timeout = '5s'`);
+    await client.query(`
+      ALTER TABLE audit_log ADD COLUMN IF NOT EXISTS tenant_id TEXT;
+      ALTER TABLE events ADD COLUMN IF NOT EXISTS tenant_id TEXT;
+      ALTER TABLE interrupts ADD COLUMN IF NOT EXISTS tenant_id TEXT;
+      ALTER TABLE invocation_log ADD COLUMN IF NOT EXISTS tenant_id TEXT;
+      ALTER TABLE invocation_claim ADD COLUMN IF NOT EXISTS tenant_id TEXT;
+      DROP INDEX IF EXISTS idx_events_run_seq;
+      DROP INDEX IF EXISTS idx_workspace_files_owner;
+    `);
+    // The audit index is built as its own statement, under the same lock bound.
+    // A plain CREATE INDEX holds a lock that blocks writes to `audit_log` for
+    // the build (a scan of the table). An operator with a large `audit_log` can
+    // pre-build it without that lock, `CREATE INDEX CONCURRENTLY IF NOT EXISTS
+    // idx_audit_tenant_ts ON audit_log (tenant_id, timestamp DESC) WHERE
+    // tenant_id IS NOT NULL;`, before deploying, and this statement is then a
+    // no-op (IF NOT EXISTS) — the route mig 49 documents for `runs`. On a fresh
+    // or small table every row is still NULL here, so the partial index is
+    // near-empty and the build is a short scan.
+    await client.query(
+      `CREATE INDEX IF NOT EXISTS idx_audit_tenant_ts ON audit_log (tenant_id, timestamp DESC) WHERE tenant_id IS NOT NULL;`,
+    );
+  },
+  54: async (client) => {
+    // ADR 1180 P2 (DOC-2 expand) — `host_ext_kv` gains the columns the feature
+    // store will be read by. Mirrors sqlite mig 56. EXPAND ONLY: nothing reads
+    // them yet, CAS still compares text, and every existing row keeps NULLs (a
+    // later backfill on the ADR 1164 runner fills `ns`/`tenant_id`).
+    //  - `ns`: the owning collection name, stamped at write time (it cannot be
+    //    parsed from the key: `hostext:workflow:ownership:<id>`).
+    //  - `tenant_id`: stamped only by a writer that knows it.
+    //  - `version`: bumped BY THE DATABASE on every write. `ADD COLUMN … NOT NULL
+    //    DEFAULT 0` with a constant default is metadata-only on Postgres 11+ (no
+    //    table rewrite), so a pre-existing row reads 0 until its next write.
+    //  - `expires_at`: ISO-8601 TEXT like `updated_at`; nothing writes it yet.
+    // IF NOT EXISTS throughout, so the step is safe to re-run.
+    await client.query(`
+      ALTER TABLE host_ext_kv ADD COLUMN IF NOT EXISTS ns TEXT;
+      ALTER TABLE host_ext_kv ADD COLUMN IF NOT EXISTS tenant_id TEXT;
+      ALTER TABLE host_ext_kv ADD COLUMN IF NOT EXISTS version BIGINT NOT NULL DEFAULT 0;
+      ALTER TABLE host_ext_kv ADD COLUMN IF NOT EXISTS expires_at TEXT;
+    `);
+    // The indexes are built as their own statements, the mig 49 route. A plain
+    // CREATE INDEX blocks writes to `host_ext_kv` for one scan of the table (the
+    // ~87k-row table measured in mig 31 builds in seconds, and the new columns
+    // are all NULL, so the entries are tiny). An operator with a much larger
+    // table can pre-build both without the write lock before deploying, and
+    // these statements are then no-ops:
+    //   CREATE INDEX CONCURRENTLY IF NOT EXISTS host_ext_kv_ns_tenant ON host_ext_kv (ns, tenant_id);
+    //   CREATE INDEX CONCURRENTLY IF NOT EXISTS host_ext_kv_expires_at ON host_ext_kv (expires_at) WHERE expires_at IS NOT NULL;
+    await client.query(`CREATE INDEX IF NOT EXISTS host_ext_kv_ns_tenant ON host_ext_kv (ns, tenant_id);`);
+    await client.query(`CREATE INDEX IF NOT EXISTS host_ext_kv_expires_at ON host_ext_kv (expires_at) WHERE expires_at IS NOT NULL;`);
+  },
+  55: async (client) => {
+    // ADR 1186 (WS14 ANA-2) — the analytics event outbox. Mirrors sqlite mig 57.
+    // A NEW, empty table, so no lock on any existing one. EXPAND ONLY: nothing
+    // reads it yet, and nothing writes it unless OPENWOP_ANALYTICS_OUTBOX=on.
+    // Named apart from `dispatch_outbox` (the run-dispatch queue) on purpose.
+    //  - `dedupe_key` UNIQUE: a retried write is `ON CONFLICT DO NOTHING`.
+    //  - `tenant_id` NOT NULL: tenant teardown and the anon→user fold reach the
+    //    table through the `tenant_id` introspection (ADR 0284).
+    //  - `exported_at` NULL until the exporter (ANA-3) has shipped the row; the
+    //    partial index is the exporter's work queue.
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS analytics_event_outbox (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        subject_ref TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        occurred_at TIMESTAMPTZ NOT NULL,
+        source TEXT NOT NULL,
+        properties JSONB NOT NULL,
+        dedupe_key TEXT NOT NULL UNIQUE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        exported_at TIMESTAMPTZ
+      );
+      CREATE INDEX IF NOT EXISTS idx_analytics_outbox_unexported ON analytics_event_outbox (created_at) WHERE exported_at IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_analytics_outbox_tenant ON analytics_event_outbox (tenant_id, occurred_at);
+    `);
+  },
+  56: async (client) => {
+    // ADR 1180 P7 (D5, DOC-10) — a JSONB copy of each `host_ext_kv` value,
+    // written beside the TEXT `v`. Mirrors sqlite mig 58 (a marker: sqlite keeps
+    // `v` only and reads it with json_extract). EXPAND ONLY: nothing reads it
+    // yet. Nullable with no default, so `ADD COLUMN` is catalog-only (no table
+    // rewrite, a brief ACCESS EXCLUSIVE lock and no scan). Existing rows read
+    // NULL until their next write or the `kv-json-copy` backfill (ADR 1164
+    // runner). NULL means "no copy" (a value that is not JSON stays NULL for
+    // good). No index yet: the read switch adds expression indexes (DOC-6).
+    // IF NOT EXISTS, so the step is safe to re-run.
+    // KVJ-2 (grade fix) — bound the ACCESS EXCLUSIVE wait on the busiest table,
+    // as mig 53 does: a contended step fails fast and rolls back whole (ADR
+    // 1163), and the next boot retries it, instead of queueing every reader and
+    // writer of `host_ext_kv` behind it. `SET LOCAL` ends with the step's own
+    // transaction.
+    await client.query(`SET LOCAL lock_timeout = '5s'`);
+    await client.query(`ALTER TABLE host_ext_kv ADD COLUMN IF NOT EXISTS v_json JSONB;`);
+    // ADR 1180 P7 review (HIGH-4) — a binary from before this step (a superseded
+    // revision still serving, or a rollback) writes `v` and never `v_json`. That
+    // would leave the copy of the OLD value in place for good: the backfill
+    // fills NULL rows only. So a write that changes `v` without changing
+    // `v_json` clears the copy; NULL is always correct, and the backfill then
+    // refills it. A new-binary write whose new copy happens to equal the old one
+    // (the same JSON re-spaced) is cleared too, which costs that row its copy
+    // until the backfill, never correctness. `UPDATE OF v` fires for a plain
+    // UPDATE and for the DO UPDATE arm of INSERT … ON CONFLICT that sets `v`;
+    // the backfill's fill sets only `v_json`, so it never fires there. CREATE OR
+    // REPLACE + DROP IF EXISTS, so the step stays re-runnable.
+    try {
+      await client.query(`
+        CREATE OR REPLACE FUNCTION host_ext_kv_vjson_guard() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          IF NEW.v IS DISTINCT FROM OLD.v AND NEW.v_json IS NOT DISTINCT FROM OLD.v_json THEN
+            NEW.v_json := NULL;
+          END IF;
+          RETURN NEW;
+        END $$;
+      `);
+    } catch (err) {
+      // pg-mem (the hermetic vitest harness) has no plpgsql and cannot parse
+      // CREATE TRIGGER, the mig 31 situation: skip the guard there (it only
+      // protects against an old binary, which no hermetic test runs). Real
+      // Postgres always has plpgsql and never reaches this branch; anything
+      // other than pg-mem's missing-language error still throws.
+      if (!(err instanceof Error) || !/language "plpgsql"/i.test(err.message)) throw err;
+      // KVJ-6 — never silent: a real Postgres reaching this branch would run
+      // with no guard, so say so (pg-mem prints it once per hermetic boot).
+      console.warn('[storage] mig 56: plpgsql is unavailable (pg-mem); the host_ext_kv v_json guard trigger was NOT created');
+      return;
+    }
+    await client.query(`DROP TRIGGER IF EXISTS host_ext_kv_vjson_guard ON host_ext_kv;`);
+    // KVJ-3 (grade fix) — `WHEN (OLD.v_json IS NOT NULL)`: a row with no copy
+    // has nothing to clear, so the function is not even called for it (every
+    // write before the backfill reaches it, and every non-JSON row for good).
+    await client.query(`
+      CREATE TRIGGER host_ext_kv_vjson_guard BEFORE UPDATE OF v ON host_ext_kv
+        FOR EACH ROW WHEN (OLD.v_json IS NOT NULL) EXECUTE FUNCTION host_ext_kv_vjson_guard();
+    `);
+  },
+  57: async (client) => {
+    // ADR 1202 (WS15 SEC-3) — `byok_secrets.expires_at`. Mirrors sqlite mig 59
+    // (on `byok_tenant_secrets`). EXPAND ONLY: nullable with no default, so
+    // `ADD COLUMN` is catalog-only (no rewrite, no scan). Every existing row
+    // reads NULL = never expires; nothing writes a value until
+    // OPENWOP_BYOK_ANON_PERSIST=on stores an anonymous-tenant row. The partial
+    // index is the retention sweep's purge queue (empty on an install that never
+    // enables the option). A FULL index, not a partial one: pg-mem (the
+    // hermetic harness) answers `expires_at IS NULL OR …` through a partial
+    // `WHERE expires_at IS NOT NULL` index and drops every NULL row, which
+    // would hide every signed-in secret in tests (MEASURED). The table is one
+    // row per (tenant, ref), so the NULL entries cost little. The lock wait is bounded like mig 56's: a contended
+    // step rolls back whole and the next boot retries it.
+    await client.query(`SET LOCAL lock_timeout = '5s'`);
+    await client.query(`ALTER TABLE byok_secrets ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_byok_secrets_expires ON byok_secrets (expires_at);`);
+  },
+  58: async (client) => {
+    // ADR 1185 ISO-9 (corrected scope, Data A+ Wave 3 P6) — a tenant key on the
+    // four tables that had none: `chat_messages`, `relay_outbound`,
+    // `effect_escape_ledger` and `run_budget`. Mirrors sqlite mig 60.
+    //
+    // EXPAND ONLY. Each column is NULLABLE WITH NO DEFAULT, so `ADD COLUMN` is a
+    // catalog change: no table rewrite and no scan. New rows are stamped at write
+    // time from their parent (session, relay device, run) or, for `run_budget`,
+    // from the caller's tenant. Rows that predate the column are filled by the
+    // `parent-tenant-columns` conversion (ADR 1164 runner), never here: a boot
+    // migration must not do work proportional to data volume (ADR 0789).
+    //
+    // No index on these columns: nothing reads by them until database-enforced
+    // isolation (ADR 1185 group 3), and the tenant-wide bulk operations reach the
+    // rows through their parent keys (`PARENT_TENANT_TABLES`, `auditTenant.ts`).
+    //
+    // Lock bound, as migs 53 and 56: each ALTER takes ACCESS EXCLUSIVE for a
+    // moment, and WAITING for it would queue every later reader and writer of the
+    // table behind it while the previous revision still serves. A contended step
+    // fails fast, rolls back whole (ADR 1163), and the next boot retries it.
+    // `SET LOCAL` ends with the step's own transaction. IF NOT EXISTS throughout,
+    // so the step is safe to re-run.
+    await client.query(`SET LOCAL lock_timeout = '5s'`);
+    await client.query(`
+      ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS tenant_id TEXT;
+      ALTER TABLE relay_outbound ADD COLUMN IF NOT EXISTS tenant_id TEXT;
+      ALTER TABLE effect_escape_ledger ADD COLUMN IF NOT EXISTS tenant_id TEXT;
+      ALTER TABLE run_budget ADD COLUMN IF NOT EXISTS tenant_id TEXT;
+    `);
+  },
+  59: async (client) => {
+    // ADR 1200 SEC-7 finding — `messaging_routing_rules.workflow_id` becomes
+    // NULLABLE. Mirrors sqlite mig 61. Mig 9 created it `NOT NULL`, and mig 13
+    // then let a rule bind to an agent INSTEAD of a workflow (the route enforces
+    // exactly one of the two). So every agent-only rule failed its insert and
+    // `POST …/messaging/routing` answered 500. Found by the storage contract
+    // suite.
+    //
+    // EXPAND ONLY. `DROP NOT NULL` is a catalog change: no rewrite, no scan, and
+    // every existing row keeps its workflow_id. It is idempotent (dropping an
+    // absent NOT NULL is a no-op). The lock wait is bounded like migs 53, 56 and 57: a
+    // contended step rolls back whole and the next boot retries it.
+    await client.query(`SET LOCAL lock_timeout = '5s'`);
+    await client.query(`ALTER TABLE messaging_routing_rules ALTER COLUMN workflow_id DROP NOT NULL;`);
+  },
 };
 
 /** Highest defined migration — DERIVED from MIGRATIONS, never a hand-bumped cap.
@@ -1090,7 +1320,28 @@ export const MIGRATIONS: Record<number, (client: Queryable) => Promise<void>> = 
  *  structurally impossible. */
 export const LATEST_SCHEMA_VERSION = Math.max(...Object.keys(MIGRATIONS).map(Number));
 
-export async function applyMigrations(client: Queryable): Promise<void> {
+/**
+ * Apply every pending schema migration, ONE TRANSACTION PER STEP (ADR 1163).
+ *
+ * Each step runs inside `BEGIN … COMMIT` together with the write that stamps
+ * its version, so a step either lands whole WITH its stamp or not at all. Before
+ * ADR 1163 the version was written once, after the last step: a crash between
+ * steps left the schema ahead of the stamp, and the next boot re-ran steps that
+ * were not all re-runnable (v21, v22 and v34 were plain `ADD COLUMN` /
+ * `DROP CONSTRAINT`). Postgres DDL is transactional, so this is exact.
+ *
+ * A step MUST NOT need to run outside a transaction (`CREATE INDEX
+ * CONCURRENTLY`, `VACUUM`, `ALTER TYPE … ADD VALUE` on old servers). None does
+ * today. If one ever must, give it its own runner path; do not weaken this one.
+ *
+ * This function takes NO lock. Production boots go through
+ * {@link applyMigrationsLocked}, which serialises instances. `migrations` is
+ * injectable for tests only.
+ */
+export async function applyMigrations(
+  client: Queryable,
+  migrations: Record<number, (client: Queryable) => Promise<void>> = MIGRATIONS,
+): Promise<{ from: number; to: number; applied: number[] }> {
   await client.query(`
     CREATE TABLE IF NOT EXISTS __schema_version (
       id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -1102,22 +1353,132 @@ export async function applyMigrations(client: Queryable): Promise<void> {
     `SELECT version FROM __schema_version WHERE id = 1`,
   );
   const current = cur.rows[0]?.version ?? 0;
+  const latest = Math.max(...Object.keys(migrations).map(Number));
+  let stamped = cur.rows.length > 0;
+  const applied: number[] = [];
 
-  for (let v = current + 1; v <= LATEST_SCHEMA_VERSION; v++) {
-    const migration = MIGRATIONS[v];
+  for (let v = current + 1; v <= latest; v++) {
+    const migration = migrations[v];
     if (!migration) throw new Error(`Missing Postgres migration for schema version ${v}`);
-    await migration(client);
+    await client.query('BEGIN');
+    try {
+      await migration(client);
+      if (stamped) {
+        await client.query(
+          `UPDATE __schema_version SET version = $1, applied_at = NOW() WHERE id = 1`,
+          [v],
+        );
+      } else {
+        await client.query(
+          `INSERT INTO __schema_version (id, version, applied_at) VALUES (1, $1, NOW())`,
+          [v],
+        );
+      }
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => { /* connection already broken */ });
+      throw new Error(
+        `Postgres schema migration v${v} failed and was rolled back; the database is at v${v - 1}: ` +
+          (err instanceof Error ? err.message : String(err)),
+        { cause: err },
+      );
+    }
+    stamped = true;
+    applied.push(v);
   }
+  return { from: current, to: applied.length > 0 ? applied[applied.length - 1]! : current, applied };
+}
 
-  if (current === 0) {
-    await client.query(
-      `INSERT INTO __schema_version (id, version, applied_at) VALUES (1, $1, NOW())`,
-      [LATEST_SCHEMA_VERSION],
-    );
-  } else if (current < LATEST_SCHEMA_VERSION) {
-    await client.query(
-      `UPDATE __schema_version SET version = $1, applied_at = NOW() WHERE id = 1`,
-      [LATEST_SCHEMA_VERSION],
-    );
+/** Advisory-lock key for schema + app migrations. Two int4 keys: the class is
+ *  the ASCII bytes of `owpm` ("OpenWOP migrations"), the object id separates the
+ *  schema runner (1) from the app-migration runner (2). Event appends use the
+ *  one-argument-hash form with partition ids 1 and 3 (`postgres/index.ts`), a
+ *  different key space, so these cannot collide with them. */
+export { MigrationLockTimeoutError };
+
+/** SQLSTATE 42883 (undefined_function), or pg-mem's wording for the same. */
+function isUndefinedFunction(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  if (code === '42883') return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /function pg_(try_)?advisory_(un)?lock\b[^]*does not exist/i.test(msg);
+}
+
+export const MIGRATION_LOCK_CLASS = 0x6f77706d;
+export const SCHEMA_MIGRATION_LOCK_ID = 1;
+export const APP_MIGRATION_LOCK_ID = 2;
+
+/**
+ * Run `fn` while holding a SESSION-level advisory lock on `client` (ADR 1163).
+ *
+ * Session-level, not transaction-level, because the migrations inside open and
+ * commit their own transactions. The lock belongs to the connection, so a
+ * crashed holder releases it when its connection closes — nothing can stay
+ * locked across a dead process. `pg_try_advisory_lock` is polled rather than
+ * blocking in `pg_advisory_lock`, so the wait is bounded and observable.
+ */
+export async function withAdvisoryLock<T>(
+  client: Queryable,
+  lockId: number,
+  fn: () => Promise<T>,
+  opts: { timeoutMs?: number; pollMs?: number; onWait?: (waitedMs: number) => void; onUnavailable?: (reason: string) => void } = {},
+): Promise<T> {
+  const timeoutMs = opts.timeoutMs ?? 10 * 60_000;
+  const pollMs = opts.pollMs ?? 500;
+  const started = Date.now();
+  let announced = false;
+  for (;;) {
+    let got: { rows: Array<{ locked: boolean }> };
+    try {
+      got = await client.query<{ locked: boolean }>(
+        `SELECT pg_try_advisory_lock($1, $2) AS locked`,
+        [MIGRATION_LOCK_CLASS, lockId],
+      );
+    } catch (err) {
+      // A database with NO advisory-lock functions: pg-mem (every hermetic
+      // adapter test), and some Postgres-compatible services an operator may
+      // point a white-label install at. Real Postgres always has them. Run
+      // unlocked — exactly the behaviour before ADR 1163 — and say so, rather
+      // than refuse to boot. Any OTHER error (a dropped connection) is thrown.
+      if (!isUndefinedFunction(err)) throw err;
+      opts.onUnavailable?.(err instanceof Error ? err.message : String(err));
+      return fn();
+    }
+    // `SELECT pg_try_advisory_lock(…)` returns exactly one row on any real
+    // Postgres. No row means this is not a Postgres that implements it (a
+    // scripted driver, a partial emulation): polling would wait the whole
+    // timeout for an answer that cannot come. Same handling as above.
+    if (got.rows.length === 0) {
+      opts.onUnavailable?.('pg_try_advisory_lock returned no row');
+      return fn();
+    }
+    if (got.rows[0]?.locked === true) break;
+    const waited = Date.now() - started;
+    if (waited >= timeoutMs) throw new MigrationLockTimeoutError(waited);
+    if (!announced) { announced = true; opts.onWait?.(waited); }
+    await new Promise<void>((resolve) => setTimeout(resolve, pollMs));
   }
+  try {
+    return await fn();
+  } finally {
+    await client
+      .query(`SELECT pg_advisory_unlock($1, $2)`, [MIGRATION_LOCK_CLASS, lockId])
+      .catch(() => { /* the connection is gone; the session lock went with it */ });
+  }
+}
+
+/**
+ * The production entry point: serialise schema migrations across instances.
+ *
+ * Two instances booting together (a scale-out, or a rolling deploy) used to
+ * BOTH run every pending step. The second instance now waits, then finds the
+ * version already current and applies nothing — `applyMigrations` re-reads the
+ * version after the lock is held, which is what makes the wait meaningful.
+ */
+export async function applyMigrationsLocked(
+  client: Queryable,
+  opts: { timeoutMs?: number; pollMs?: number; onWait?: (waitedMs: number) => void; onUnavailable?: (reason: string) => void } = {},
+  migrations: Record<number, (client: Queryable) => Promise<void>> = MIGRATIONS,
+): Promise<{ from: number; to: number; applied: number[] }> {
+  return withAdvisoryLock(client, SCHEMA_MIGRATION_LOCK_ID, () => applyMigrations(client, migrations), opts);
 }

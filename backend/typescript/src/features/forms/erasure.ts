@@ -76,16 +76,17 @@
  * into delivery — the `createdBy` posture below. It is projected out of every
  * read the agent or a run sees (`SUB_INTERNAL`).
  *
- * WHAT THIS DELIBERATELY DOES NOT ERASE, stated here rather than left implicit
- * (the `crm:suppression` precedent — an unstated omission is how a whole feature
+ * WHAT THIS DOES NOT ERASE, stated here rather than left implicit (the
+ * `crm:suppression` precedent — an unstated omission is how a whole feature
  * package went unnoticed). `forms:def` — the form DEFINITION — carries
  * `createdBy` and is an ORG CONFIG record: a public page that must keep working
- * when its author leaves the workspace. The honest erasure for it is RE-ATTRIBUTE
- * to a surviving owner, not delete and not tombstone, and re-attribution needs a
- * target this change has no way to choose. It is left untouched on purpose. Note
- * that the ADR 0464 feature-store ratchet resolves coverage at MODULE level, so
- * registering here makes `forms:def` read as covered; the ratchet asserts this
- * paragraph exists so that reading cannot be mistaken for a claim.
+ * when its author leaves the workspace. Its erasure is RE-ATTRIBUTE, never
+ * delete, and it is NOT done here: FORM-1 left it untouched for want of a
+ * surviving owner to re-attribute to, and CAT-11 (ADR 1169/1170) chose the
+ * `ERASED_USER_REF` tombstone as that target (nothing reads `createdBy` for
+ * authority). `eraseFormDefinitionsSubject` in `formsService.ts`, beside the
+ * store, does it. The ADR 0464 feature-store ratchet resolves coverage at MODULE
+ * level, so this paragraph says which eraser reaches which store.
  *
  * Idempotent by construction (the contract requires it — the eraser runs once per
  * linked identity key, so a K-times side effect would be a defect): every write
@@ -94,6 +95,7 @@
 
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { createLogger } from '../../observability/logger.js';
 import { patchSubmission, ERASED_SUBMISSION_VALUE, type Submission } from './formsService.js';
 
@@ -175,6 +177,32 @@ export async function eraseFormsSubject(tenantId: string, subjectKey: string): P
   return { rowsTouched: touched };
 }
 
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseFormsSubject`: the submissions
+ * the eraser anonymizes, matched by the SAME three legs (contactId, analytics
+ * session key, and an exact case-folded email answer for an email-shaped key).
+ * `releasedBy` is left out: it is the operator who released the row from
+ * quarantine, another person's id. Read only.
+ */
+export async function exportFormsSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const key = fold(subjectKey);
+  const emailShaped = key.includes('@');
+  const rows: unknown[] = [];
+  for (const s of await submissions.listForTenantIndexed(tenantId)) {
+    if (s.tenantId !== tenantId) continue;
+    const byContact = !!s.contactId && s.contactId === subjectKey;
+    const bySession = !!s.meta?.sessionKey && s.meta.sessionKey === subjectKey;
+    const byValue = emailShaped
+      && Object.values(s.values ?? {}).some((v) => typeof v === 'string' && fold(v) === key);
+    if (!byContact && !bySession && !byValue) continue;
+    const { releasedBy: _operator, ...rest } = s;
+    rows.push(rest);
+  }
+  return rows.length ? { formSubmissions: rows } : {};
+}
+
 export function registerFormsErasure(): void {
   registerSubjectEraser(eraseFormsSubject);
+  registerSubjectExporter(exportFormsSubject, { mirrors: ['eraseFormsSubject'] });
 }

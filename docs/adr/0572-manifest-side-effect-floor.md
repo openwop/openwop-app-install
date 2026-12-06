@@ -2,6 +2,16 @@
 
 Status: Accepted — Phase 1 + Phase 2 implemented 2026-08-15; Phase 3 implemented 2026-08-17
 
+> **Accepted design correction, 2026-11-19 — ADR 1151.** The historical AI subtraction
+> below is not an exception to a selected pack's explicit side-effect role.
+> Current major2 requires its matching source terminal, not merely a safe
+> invocation miss. The staged Phase4 scenario behind that rationale is major1
+> only in pinned suite2.49.7; `/v1/runs` is not a current-major2 probe.
+> Conditional refusal remains required for actual unsuppressed execution.
+> ADR1151 defines a module-bound runtime floor and selected-owner census.
+> These original decisions remain history; source/native acceptance and whole
+> outcome evidence are still pending.
+
 > **CORRECTION (2026-11-03) — ADR 1048 adds a RUNTIME half of requirement 4.**
 > This ADR's floor is a build-time snapshot over upstream's `packs/`, and
 > `isSideEffectingNode` returned false for any pack node that snapshot never saw

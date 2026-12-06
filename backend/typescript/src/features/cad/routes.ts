@@ -21,7 +21,7 @@ import { validateCadDoc } from './validateCadDoc.js';
 import { createMeshAsset, getMeshAsset, projectMeshAsset, MAX_MESH_BYTES } from './meshAssets.js';
 import { exportCad, isCadExportFormat, CAD_EXPORT_FORMATS } from './cadExport.js';
 import { generateBom, bomCsv } from './bom.js';
-import { storeMediaAsset } from '../../host/inMemorySurfaces.js';
+import { mediaOwnerOf, storeMediaAsset } from '../../host/inMemorySurfaces.js';
 
 const CAD_FEATURE = { toggleId: 'cad', label: 'CAD' };
 const log = createLogger('features.cad');
@@ -106,7 +106,7 @@ export function registerCadEditorRoutes(deps: RouteDeps): void {
           }
           const canvas = await loadCanvas(tenantId, orgId, req.params.canvasId, user.userId, 'read');
           const startedAt = Date.now();
-          const result = await exportCad(tenantId, canvas.state as Record<string, unknown>, body.format);
+          const result = await exportCad(tenantId, canvas.state as Record<string, unknown>, body.format, mediaOwnerOf(tenantId, canvas)); // ADR 1211 D4
           log.info('cad_exported', { tenantId, format: body.format, bytes: result.sizeBytes, triangles: result.triangleCount, ms: Date.now() - startedAt });
           res.status(201).json(result);
         } catch (err) { next(err); }
@@ -123,6 +123,7 @@ export function registerCadEditorRoutes(deps: RouteDeps): void {
           const stored = await storeMediaAsset(tenantId, {
             contentBase64: Buffer.from(csv, 'utf8').toString('base64'),
             contentType: 'text/csv; charset=utf-8',
+            owner: mediaOwnerOf(tenantId, canvas), // ADR 1211 D4
           });
           res.status(201).json({ bom, csvUrl: stored.url });
         } catch (err) { next(err); }

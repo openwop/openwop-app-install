@@ -14,8 +14,10 @@
 
 import { createHash } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { cleanContent, cleanString } from '../../host/boundedStrings.js';
+import { tombstoneSubjectFields } from '../../host/subjectFieldTombstone.js';
 
 export interface HookVariant {
   /** The hook line itself (the scroll-stopper). */
@@ -40,7 +42,18 @@ export interface AdAngle {
   createdAt: string;
 }
 
+// The constructor below spells its key inline: the teardown-reachability gate reads
+// the constructor's key text for `.tenantId`. Keep the two formulas the same.
+const angleKey = (a: AdAngle): string => `${a.tenantId}::${a.briefId}::${a.id}`;
 const angles = new DurableCollection<AdAngle>('campaign-brief:ad-angle', (a) => `${a.tenantId}::${a.briefId}::${a.id}`);
+declareCollection('campaign-brief:ad-angle', { // ADR 1169 P2
+  owner: 'campaign-brief', description: 'A generated ad angle for a brief: claim, positioning lens, proof refs, hook variants and the creating user', tenantKey: 'id-prefix', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the angle or its brief' }, references: [{ field: 'briefId', target: 'campaign-brief:brief', onDelete: 'cascade' }],
+});
+
+/** Census wave F — subject erasure keeps the angle and tombstones its author. */
+export async function tombstoneAngleActors(tenantId: string, forms: ReadonlySet<string>): Promise<number> {
+  return tombstoneSubjectFields(angles, angleKey, tenantId, forms, ['createdBy'], { list: 'key-prefix' });
+}
 
 const CLAIM_MAX = 500;
 const LENS_MAX = 200;
@@ -179,4 +192,9 @@ export async function deleteAnglesForBrief(tenantId: string, briefId: string): P
 /** Test-only. */
 export async function __resetAngleStore(): Promise<void> {
   await angles.__clear();
+}
+
+/** ADR 1170 P2 — the rows `eraseCampaignBriefSubject` re-attributes, for the access export. */
+export async function listAnglesAuthoredBy(tenantId: string, forms: ReadonlySet<string>): Promise<unknown[]> {
+  return (await angles.listByPrefix(`${tenantId}::`)).filter((r) => forms.has(r.createdBy));
 }

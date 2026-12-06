@@ -25,7 +25,8 @@
  * events are also appended to the durable log (`host/hostEventLog.ts`), the
  * NOTIFY carries the log sequence and drops the body when it is too large, and
  * a receiving instance reads such an event from the log, so oversized events
- * reach every instance. `?replay=required` resumes from the log through
+ * reach every instance. ADR 1173: with a sequence, NOTIFY never carries the
+ * body, whatever its size. `?replay=required` resumes from the log through
  * `attachHostEventReplaySubscriber`. Without the wire, all of this is inert and
  * the stream behaves exactly as before.
  */
@@ -80,6 +81,27 @@ function deliverLocally(tenantId: string, event: HostEventEnvelope): void {
  */
 const tenantQueues = new Map<string, Promise<void>>();
 
+/** ADR 1173 D4 (review) — a pointer-only NOTIFY makes delivery depend on one log
+ *  read per event per instance. A transient read failure, or a row not yet
+ *  visible, is retried once after a short pause before the event is given up on
+ *  this instance (and logged as such, distinct from a delivery failure). */
+const POINTER_RETRY_MS = 200;
+async function readPointed(tenantId: string, seq: number): Promise<HostEventEnvelope | null> {
+  try {
+    const first = await loggedHostEvent(tenantId, seq);
+    if (first) return first;
+  } catch { /* fall through to the one retry */ }
+  await new Promise((r) => setTimeout(r, POINTER_RETRY_MS));
+  try {
+    const second = await loggedHostEvent(tenantId, seq);
+    if (!second) log.warn('host_event_stream_pointer_unresolved', { tenantId, seq });
+    return second;
+  } catch (err) {
+    log.warn('host_event_stream_pointer_unresolved', { tenantId, seq, error: err instanceof Error ? err.message : String(err) });
+    return null;
+  }
+}
+
 function deliverInOrder(tenantId: string, resolve: () => Promise<HostEventEnvelope | null>): void {
   const run = (tenantQueues.get(tenantId) ?? Promise.resolve()).then(async () => {
     const event = await resolve();
@@ -111,7 +133,7 @@ export async function ensureHostEventStreamSubscribed(storage: Storage): Promise
         }
         const seq = typeof msg.seq === 'number' ? msg.seq : null;
         if (event) deliverInOrder(tenantId, async () => event);
-        else if (seq !== null) deliverInOrder(tenantId, () => loggedHostEvent(tenantId, seq));
+        else if (seq !== null) deliverInOrder(tenantId, () => readPointed(tenantId, seq));
       } catch { /* skip malformed */ }
     });
     subscribedTo = storage;
@@ -144,13 +166,18 @@ export function hostEventPublishWouldBeLocalOnly(storage: Storage | null, tenant
 
 export async function publishHostEventToStream(storage: Storage | null, tenantId: string, event: HostEventEnvelope, seq: number | null = null): Promise<void> {
   try {
-    const payload = JSON.stringify(seq === null ? { tenantId, event } : { tenantId, event, seq });
-    if (storage !== null && subscribedTo === storage && Buffer.byteLength(payload, 'utf8') <= NOTIFY_MAX_BYTES) {
-      await storage.publish(CHANNEL, payload);
-      return;
-    }
+    // ADR 1173 — once the event is in the durable log (`seq`), NOTIFY carries
+    // only the pointer, whatever the body's size. One path, not two: every
+    // instance reads the body from the log in sequence order, so delivery order
+    // and content never depend on whether a body fitted in 8000 bytes, and no
+    // tenant data rides the database notification channel.
     if (storage !== null && subscribedTo === storage && seq !== null) {
       await storage.publish(CHANNEL, JSON.stringify({ tenantId, seq, eventId: event.eventId }));
+      return;
+    }
+    const payload = JSON.stringify({ tenantId, event });
+    if (storage !== null && subscribedTo === storage && Buffer.byteLength(payload, 'utf8') <= NOTIFY_MAX_BYTES) {
+      await storage.publish(CHANNEL, payload);
       return;
     }
     if (storage !== null && subscribedTo === storage) log.warn('host_event_stream_payload_too_large', { type: event.type, bytes: Buffer.byteLength(payload, 'utf8') });

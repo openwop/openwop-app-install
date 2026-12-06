@@ -10,6 +10,7 @@
  * @see docs/adr/0008-crm-full-port.md
  */
 
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
 import { onCrmRecordDeleted } from '../../../host/crmRecordLifecycle.js';
@@ -42,6 +43,10 @@ export interface Task {
 }
 
 const tasks = new DurableCollection<Task>('crm:task', (t) => t.taskId, undefined, (t) => t.tenantId);
+declareCollection('crm:task', { // ADR 1169 P2
+  owner: 'crm', description: 'A CRM to-do: title, status, due date, assignee, linked deal, contact or company, and its creator', tenantKey: 'indexed', pii: ['assignee', 'createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the org to-do is kept; a deleted contact, company or deal is unlinked and the task stays' },
+  references: [{ field: 'contactId', target: 'crm:contact', onDelete: 'unlink' }],
+});
 
 // ADR 0627 D7 (`CRM-25`) — UNLINK-AND-KEEP on the ADR 0580/0283 delete seam,
 // mirroring `deals-crm-unlink` (deals.ts) and this file's merge-relink slice: a
@@ -263,6 +268,37 @@ export async function __clearTasks(): Promise<void> {
  * assignee that matches a form of the subject key; a removal from the workspace
  * ROOT unassigns that person's OPEN tasks (done tasks keep their history).
  */
+/** RI-3 (Data A+ assessment) — replace a person's id in `createdBy` with
+ *  `marker` on every task they created; the task is kept (it is the org's
+ *  record). CAS with a re-read, like `clearTaskAssignee`. Returns tasks changed. */
+export async function scrubTaskCreator(tenantId: string, matches: (createdBy: string) => boolean, marker: string): Promise<number> {
+  let n = 0;
+  for (const first of await tasks.listForTenantIndexed(tenantId)) {
+    let t: Task | null = first;
+    for (let attempt = 0; t && attempt < 4; attempt += 1) {
+      if (!matches(t.createdBy)) break;
+      if (await tasks.compareAndSwap(t, { ...t, createdBy: marker, updatedAt: nowIso() })) { n += 1; break; }
+      t = await tasks.get(t.taskId);
+    }
+  }
+  return n;
+}
+
+/** ADR 1170 P2 — the read half of `clearTaskAssignee` + `scrubTaskCreator` for a
+ *  DSAR (the same predicate on `assignee` and `createdBy`, every status): each
+ *  task the person is assigned to or created. The other of the two, when it is
+ *  someone else, is `other-participant`. Read only. */
+export async function tasksNaming(tenantId: string, matches: (id: string) => boolean): Promise<Task[]> {
+  return (await tasks.listForTenantIndexed(tenantId))
+    .filter((t) => t.tenantId === tenantId && ((t.assignee !== undefined && matches(t.assignee)) || matches(t.createdBy)))
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.taskId.localeCompare(b.taskId))
+    .map((t) => ({
+      ...t,
+      createdBy: matches(t.createdBy) ? t.createdBy : 'other-participant',
+      ...(t.assignee !== undefined ? { assignee: matches(t.assignee) ? t.assignee : 'other-participant' } : {}),
+    }));
+}
+
 export async function clearTaskAssignee(tenantId: string, matches: (assignee: string) => boolean, onlyOpen: boolean): Promise<number> {
   let n = 0;
   for (const first of await tasks.listForTenantIndexed(tenantId)) {

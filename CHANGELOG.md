@@ -18,9 +18,469 @@ Commits by the `/cut-app-release` skill; required upgrade stops are tracked in
 
 ## [Unreleased]
 
+## [0.24.0] — 2026-12-05
+
+A MINOR release under ADR 0052. It carries the Data A+ plan (Waves 1–3: migration
+lock, background conversions, tenant keys, recovery tiers, Data Health, Download my
+data, the data catalog), collaborator chat attachments on the client portal (ADR
+1197), Meta sign-in and Facebook Page posting (ADR 1204, ADR 0953), asset owner
+scoping (ADR 1211, off by default) and many fixes. **Schema migrations run**
+(sqlite 54 → 61, postgres 52 → 59; app migrations unchanged at 27), all expand-only,
+and **the migration runner changed** (ADR 1163). No route, env var or config key is
+removed or renamed. One in-process API change (`storeMediaAsset` / `mediaStorage.put`
+need `input.owner`, see Security) and deploy-pack changes that apply when a pack is
+re-applied (see Changed). Read "Upgrading from 0.23.0".
+
+### Added
+
+- **Connections warn a week before a sign-in that cannot refresh ends** (ADR 1204 P2, #6555). A Meta connection's long-lived token has no refresh token. The owner (or, for an org connection, the workspace admins) now gets a notice and a `reconnectBy` date, instead of finding out when scheduled posts start failing. Merged after the first 0.24.0 notes were written; it is in the 0.24.0 release commit.
+- **One site header and footer for every public page (ADR 1213 D1–D3).** The
+  site-tier pages (`SiteShell`: a white-label's own product pages such as
+  `/today` or `/guide`) now render the same header as the CMS and public pages:
+  the grouped menu with theme and language in its closing row, the site call to
+  action, and sign-in, with the product strip as the primary nav. They also get
+  the site footer. `VITE_BRAND_SITE_PUBLIC_MENU` is retired: still accepted, no
+  effect; delete it when convenient.
+- **A full-height agent chat page (ADR 1213 D4–D5, ADR 1040 D5).**
+  `AgentChatPage` (from `chat/public.ts`) puts one agent's saved conversations,
+  the chat and an optional right rail on one page. A `site` route declared
+  `chrome: 'chat'` fills the viewport under the header with no footer, so only
+  the message feed scrolls. `useChatSessions({ agentId })` lists one agent's
+  conversations.
+
+- **Each install declares a recovery tier (ADR 1201).** `OPENWOP_RECOVERY_TIER`
+  is `evaluation`, `small-team` (zero extra database spend: daily backups, RPO 24
+  hours, RTO 4 hours) or `production` (HA and point-in-time recovery: RPO 5
+  minutes, RTO 60 minutes). `OPENWOP_RECOVERY_PITR=true` gives small-team a
+  5-minute RPO. A value the app does not know, `production` on SQLite, or
+  `production` with `OPENWOP_RECOVERY_PITR=false` stops the server from starting.
+  Unset changes nothing: Postgres installs are assumed `small-team`, others
+  `evaluation`, and Data Health says it was assumed. Data Health and
+  `scripts/doctor.mjs` show the tier, what the app could observe, and the
+  targets. **Operator action:** declare the tier that matches your database.
+- **A feature can replace the public header and footer on pages it names (#6288).** `FrontendFeature.publicChrome` declares `{ match, Header?, Footer? }`. On a matching path (for example `/sign/:token`, `/shared/:token`, `/f/:formId` or a feature's own public page), `PublicShell` renders that `Header` and `Footer` in place of the menu, primary nav, wordmark and grouped footer. The skip link, `<main>`, page actions and a legal row stay: the privacy link, plus "Privacy choices" when `VITE_BRAND_CONSENT_FOOTER=link` points at the built-in privacy page. With no declaration nothing changes. See ADR 0630's note of 2026-11-27 and `frontend/react/WHITE-LABEL.md`.
+- **Feature-store rows get their collection and tenant filled in (ADR 1180, #6395).**
+  A background conversion stamps rows written before the upgrade. It fills
+  empty columns only, never changes a value, and shows its progress on Data
+  Health.
+- **Compare-and-swap on the feature store also checks the row's version (ADR
+  1180, #6398).** A write that changed a row and then changed it back between
+  a read and a dependent write is now caught. No operator action.
+- **The upgrade window is written down (ADR 1201).** Every published release
+  upgrades to the current one. From 1.0, any release within 12 months upgrades
+  directly and older ones go through a named upgrade stop.
+  `node scripts/upgrade-plan.mjs --fixture-set` lists the releases upgrade
+  fixtures start from. `releases.json` entries may carry `migrationRunnerChange`.
+- **A nightly report of rows pointing at missing records (ADR 1181, #6399).**
+  It deletes nothing. It runs after the retention sweep under a time budget,
+  and Data Health shows the result. `OPENWOP_ORPHAN_SCAN=false` turns it off.
+- **The restore drill checks your recovery tier's targets (ADR 1201).**
+  `scripts/restore-drill.sh --tier <tier>` fails a restore slower than the
+  tier's budget (half its RTO), and with `--newest-backup` a backup more than 25
+  hours old. The report lists each target's verdict. Without a tier it behaves
+  as before.
+- **Vectors record which embedder made them (ADR 1184, #6402).** A search
+  compares only vectors from its own embedder. Collections re-stamp themselves
+  on their first search after the upgrade. The pgvector index is built in the
+  background and never blocks boot.
+- **The local secret key can be rotated (ADR 1183, #6400).** New secrets
+  record their key id and are bound to their row. To rotate, set a new
+  `OPENWOP_BYOK_ENCRYPTION_KEY_ID`, keep the old key in
+  `OPENWOP_BYOK_ENCRYPTION_KEY_PREVIOUS`, wait for the re-encrypt job to
+  finish, retire old revisions, then remove the old key. The compose, fly and
+  render packs now generate the key in hex (`openssl rand -hex 32`); the old
+  base64 instruction failed at boot.
+- **An analytics outbox, off by default (ADR 1186, #6409).** With
+  `OPENWOP_ANALYTICS_OUTBOX=on`, run events also write one outbox row each, in
+  the same transaction. Postgres migration 55 and SQLite migration 57 add the
+  table. Nothing reads it yet.
+- **Feature-store guards (ADR 1180, #6411).** A value over 256 KB is refused
+  in development and tests and logged as `hostext_value_over_cap` in
+  production. `OPENWOP_HOSTEXT_VALUE_CAP_MODE` and
+  `OPENWOP_HOSTEXT_VALUE_CAP_BYTES` override it.
+- **Feature-store collections can declare a row schema (ADR 1182 P5).** A
+  write that does not match is still stored, counted, and logged as
+  `hostext_value_schema_invalid` (the path and rule, never the value); Data
+  Health shows the count. Tests refuse such writes. `workflow:ownership` and
+  `workflow:revision` declare one. `OPENWOP_HOSTEXT_SCHEMA_MODE`
+  (`warn`/`enforce`/`off`) overrides the mode. No operator action.
+
+- **The feature store records what each row is (ADR 1180, #6391).** Every write
+  now stamps the owning collection, the tenant where known, a version number
+  and an expiry column. Existing rows are left as they are and are filled in by
+  a later background job. Postgres migration 54 and SQLite migration 56 run on
+  boot and add columns and indexes only. An operator with a very large
+  `host_ext_kv` table can pre-build the two indexes without a write lock (the
+  commands are in the migration's comment).
+- **Data Health shows the feature store's shape (ADR 1180, #6392, #6393).**
+  "Count everything" now also lists the 25 largest collections by size, with
+  rows, largest value and oldest write, and `scripts/doctor.mjs --deep` prints a
+  summary.
+- **Download my data (ADR 1170).** A signed-in person can download a copy of
+  their own data from the account menu, covering their personal workspace and
+  every shared workspace they belong to. Workspace admins can export one
+  person's data from the consent console's data-subject lane
+  (`GET …/consent/orgs/:orgId/subjects/:subjectKey/export`). Covers account
+  records, CRM contacts (with bookings, signature requests and suppressions),
+  commerce orders, carts and saved payment methods, conversations, message
+  ratings and reactions, read markers, approval-email preferences, personal
+  memory, twin grants, email history, consent records, profile, form
+  submissions, comments, notifications, kanban cards, projects, chat posts,
+  service-desk tickets, schedules, approvals, documents, canvases, strategy
+  check-ins, priority-matrix votes, knowledge-base documents, CMS page
+  attribution, team-ledger changes, media, WhatsApp windows, assistant
+  actions, org invitations, connections (no credentials), goals, follow-ups
+  creative briefs and videos, brand edits, podcasts, social posts, marketplace
+  listings, sales commissions, dealer registrations, territories, job
+  applications, voice sessions, tutorial and walkthrough progress, email topic
+  opt-outs, job-search drafts and answers, personal settings, the navigation
+  menu, the prompt library (with its share links), job-search attestations,
+  campaign days, queue and steering, scheduled agent chats, debug pins, tool
+  summaries, workflow budgets, proposal policies, workspace joins, project client threads
+  and memory proposals, decision suggestions, computer-use sessions, builder
+  pairing, agent drafts, knowledge bindings, Teams approval delivery, review
+  votes, proposals, customer-success accounts, share links, lead intel, channel
+  conversations, external-collaborator records, compensation reasons, dashboard,
+  memory-extraction grants, model-router config, manual-test runs, per-client
+  channel consent, approval delegations, relay devices, arena verdicts, experiment exposures,
+  BI metrics, promotions, workflow and agent revisions, operator access,
+  sign-in blocks, webinar registrations, directory sharing, app-builder repo
+  bindings, workspace memberships, analytics events, developer-key details (no
+  key material), knowledge-sync sources, agent purchases, journeys, autonomy
+  policy, campaign intel and playbooks, approvals and decisions, feature-toggle
+  cohorts, evals, session replays, CDP events, campaign ops, CRM tasks, Claude
+  Code devices, managed usage and the person's own data-subject
+  requests. Every store an erasure reaches is now covered, except three
+  that hold nothing per person. No operator action.
+- **Data-subject request log (ADR 1178).** Every access and erasure request is
+  recorded with its 30-day due date. Admins can log a request that arrived by
+  email; the export or erasure that answers it closes it. An hourly check logs
+  `dsar_request_due` for requests open longer than 20 days; alert on it. The
+  consent page shows the log with each request's due date and urgency, and
+  has an **Export Data** button beside Erase.
+- **Data catalog (ADR 1182).** Settings → Deployment → Data catalog lists every
+  store the install keeps (all 607 are now declared), with its owner, personal data, erasure route and
+  retention.
+- **Collaborators can attach files in the client portal chat (ADR 1197 P2–P4,
+  #6478, #6626, #6633).** The firm's client tools read the attachment text through
+  one shared, bounded file-to-text seam (`host/fileText`, ADR 1197 P1, #6453,
+  #6500).
+- **An untrusted chat tool reads the person's own turn and its files (ADR 1195 P1,
+  #6432).**
+- **Meta sign-in: long-lived tokens, granted permissions and Login for Business
+  (ADR 1204 P1, #6394).** Facebook Page posting adapter (ADR 0953 P1a, #6310), with
+  one library image per Page post (P1b, #6496).
+- **Campaign Studio: guided home (ADR 1154 P4, #6304, #6465), per-step depth (P5,
+  #6485), channel chains note their state on the campaign (D4, #6308), the canvas
+  agent is "Campaign Planner" (D10, #6305), and Go live on the Launch step (D8,
+  #6539), with its `GET …/campaigns/:id/launch-plan` and `POST …/go-live` routes
+  (#6486 via #6637).**
+- **Both the agency and the client approve (ADR 0924 P2b, #6296).** Listed early in
+  the 0.23.0 notes; it ships in this release.
+- **A workspace's own logo in the signed-in shell (ADR 1193, #6428).**
+- **Canvas types get a rail-section slot and `selectFrame` (ADR 1196, #6430).**
+- **Form fields can carry an allow-listed autofill token (WCAG 1.3.5, #6589).**
+- **`defineTable`, a typed-table storage port for features (ADR 1203 P1, #6538).**
+- **Asset owner scope (ADR 1211 P1–P2, #6603, #6604).** The library, upload and node
+  routes record the owner, the library filters by it, a backfill stamps older
+  assets, and `registerAssetOwnerRefSource` lets a feature name its owners. Data
+  Health checks it.
+- **Anonymous BYOK secrets can persist with an expiry, off by default (ADR 1202,
+  #6491).** Postgres migration 57 / SQLite 59 add `expires_at`.
+- **Database-enforced tenant isolation, observe only (ADR 1185, #6459, #6470).** An
+  RLS table-to-shape map, a read-only isolation posture probe and shadow policies on
+  table group 1, all off by default. Tenant keys reach the last four tables
+  (ISO-9, #6492; postgres 58 / sqlite 60).
+- **OAuth: the next (unversioned) redirect URI is shown beside the current one (ADR
+  1194 O0, #6438);** idempotency keys dual-read the v2 namespace and still write v1
+  (I1, #6439).
+- **Deploy tooling:** a post-deploy browser smoke with opt-in automatic rollback (ADR
+  1198, #6447); a canary window, auto-rollback and migration guardrails (ADR 1169
+  F5/F6, #6325).
+
+### Changed
+
+- **Deploy packs take a recovery tier (ADR 1201).** `aws` (`recovery_tier`),
+  `azure` (`recoveryTier`) and `gcp` (`OPENWOP_RECOVERY_TIER` for `up.sh`) choose
+  `small-team` or `production` and set the same tier on the app. **What changes
+  for an existing stack:** AWS now turns deletion protection on by default (set
+  `db_deletion_protection = false` and apply before a destroy) and refuses
+  `db_backup_retention_days = 0`; Azure adds a `CanNotDelete` lock on the
+  database server, and `dbHighAvailabilityMode` other than `Disabled` now moves
+  the server to a General Purpose SKU; Compose without the backup override now
+  declares `evaluation`, and with it `small-team`. Compose does not offer
+  `production`. DEPLOY.md §11 gives the Cloud SQL command per tier.
+- **New installs keep finished runs for 180 days by default (ADR 1172).** An
+  install created on this release or later removes finished runs (with their
+  events) 180 days after they finish, unless `OPENWOP_RUN_RETENTION_DAYS` is set.
+  Set it to `0` to keep runs forever. **Existing installs are unchanged** and
+  keep runs forever unless you set the variable. Data Health shows which
+  applies.
+
+- **New production installs refuse unsigned registry chain packs (ADR 1172
+  D6).** On an install created on this release or later with the strict
+  profile, a registry-installed chain pack that fails signature verification is
+  refused. Set `OPENWOP_REQUIRE_CHAINPACK_SIGNATURES=false` to keep the old
+  warn-only behaviour. **Existing installs are unchanged**; set it to `true` to
+  enforce.
+- **A transient OAuth refresh failure is retried instead of asking for a reconnect
+  (ADR 1214 P1, #6624).**
+- **Meta Marketing API v27.0, accepting its new create defaults (ADR 0907, #6568,
+  #6569).**
+- **`core.openwop.ai` 1.6.0: `chatCompletion` accepts a bare string input (ADR 0498,
+  #6522).**
+- **Per-locale i18n catalogs are split so no locale chunk sits at the size budget
+  (#6475).**
+- Desktop: electron 45.3.4 → 45.5.0 (#6408).
+
+### Security
+
+- **Untrusted framing needs a complete frame (`core.openwop.ai` 1.6.1, #6592).**
+- **Dependency advisories patched:** dompurify 3.5.1 (two high advisories, #6623);
+  ws and tar (#6529, #6536); two tar < 8 DoS advisories in desktop packaging are
+  excepted, build-time only (#6565), as are the 12-05 desktop tar and glob highs
+  (#6640).
+- **Tenant scope holds for bare `BEGIN`s and aborted requests (ADR 1189, #6488).**
+- **Auth: a bound person's bearer-only request keeps its shared workspace (ADR 1187
+  P1, #6407); the cookie path honours the workspace selection token (#6405); an
+  unbound cookie resolves the canonical subject of a re-keyed shared workspace (P2,
+  #6468).**
+
+- **An asset's bytes carry their owning org and project (ADR 1211 P0, #6504).**
+  Every stored media file now records the org that owns it, and the project when
+  the writer knows one. `OPENWOP_ASSET_SCOPE` (`off` by default, `report` or
+  `enforce`) makes a signed-in read of `GET /host/openwop-app/assets/:token` also
+  need read access in that org and, for a private project, in that project.
+  `report` serves and logs `asset_access_scope_would_deny`; `enforce` refuses with
+  the same 404 an unknown asset gets. It only narrows reads, and does nothing
+  while `OPENWOP_ASSET_ACCESS` is `off`. Public grants, signed reads and operators
+  are unchanged, and files written before this release stay readable by the whole
+  workspace (counted as `asset_access_scope_unscoped`) until the P2 backfill. Boot
+  warns `asset_access_off_in_production`, `asset_scope_inert` and
+  `asset_scope_enforce_under_report`.
+  **Breaking for in-process adopters:** `storeMediaAsset(tenantId, input)` and
+  `mediaStorage.put(tenantId, input)` now require `input.owner`. Pass the org you
+  already pass to `createAsset`/`withOrgCapacity`: `owner: { orgId }`
+  (`{ orgId: tenantId }` for workspace-wide bytes).
+
+- **Signing out clears personal data from the browser (ADR 1171).** Cached
+  chat threads, unsent drafts and provider choices are removed from the browser
+  on sign-out, and when the server ends a session (account disabled or erased,
+  sign out everywhere). Themes and other device preferences stay. Saved prompts
+  are kept because they exist only in that browser. No operator action.
+
+- **Rate limits hold across instances (ADR 1174).** On Postgres installs, the
+  per-IP, per-key, MCP, A2A and channel limits are now shared by every
+  instance, with no extra database call per request. Set
+  `OPENWOP_RATELIMIT_SHARED=off` to count per instance as before.
+
+- **Dependency advisories patched.** react-router and react-router-dom
+  7.18.2 → 7.18.5 (GHSA-2rq8-3rm6-2w8f, GHSA-qhgm-jj2j-75wj,
+  GHSA-mjj8-rxh9-q8f5) in the web app, and cross-spawn 7.0.6 → 7.1.2
+  (GHSA-ghv9-86vm-4v8m) in the backend and the desktop shell. Patch releases
+  only; no operator action.
+
+### Fixed
+
+- **Messaging: agent-only routing rules are stored (ADR 1200 SEC-7, #6516).** They
+  failed their insert and the route answered 500. Postgres migration 59 / SQLite 61
+  make `workflow_id` nullable.
+- **Replay binds the selected pack roles to replay outcomes (ADR 1151, #6519).**
+- **Campaign Studio guided flow (ADR 1154, #6637):** the Brief step can finish
+  (**Confirm brief**), it shows the review cards while it needs a decision, an
+  artifact-only approval preview shows the evidence instead of "Linked artifact:
+  <id>", and a new campaign's Create step no longer says its drafts predate recording.
+- **Campaign Studio keeps a lost landing-publish lease lost (ADR 0162 / ADR 0585,
+  #6601),** and preflight names a channel whose feature is off (ISS-060, #6412).
+- **Chat:** a second agent's reply is not settled by the first agent's replayed
+  error (ISS-021, #6404); dollar amounts render as text, not math (ISS-062, #6396);
+  the default assistant's subline uses the brand's assistant name (ISS-026, #6397).
+- **Pack nodes' typed refusals name their cause in the run-failed notice (#6354).**
+- **`/privacy` names the page, and the adopter policy seam is documented (#6401).**
+  Public pages' lazy-load fallbacks hold the full-height box (#6390). An adopter
+  collision entry whose owner is not composed is dormant, not stale (#6449).
+- **Consent: a data-subject request is logged from a dialog (#6479).**
+- **`packs:prune` reports stale registry chain packs and parks them on
+  `--park-stale` (#6364).**
+- **Deploy packs:** the AWS RDS maintenance window is pinned clear of the backup
+  window (#6315); the frontend deploy runs as the service account (#6322).
+- **Recovery tiers: honest numbers and a drill that works outside UTC (ADR 1201
+  grade fixes).** The production tier no longer shows an invented "fails over in
+  about 5 minutes": it says "automatic, in minutes". The AWS and Azure packs keep
+  at least 7 days of backups in every tier (Terraform refuses to plan below it;
+  Bicep raises it). `scripts/restore-drill.sh --newest-backup` reads the dump's
+  creation time in `--backup-tz` (default `UTC`) instead of failing on a drill
+  machine in another zone, refuses to run without a tier, and its report gains
+  `targetsMet` (`all` or `partial`). Render no longer generates
+  `OPENWOP_BYOK_ENCRYPTION_KEY`: set it yourself (`openssl rand -hex 32`) and
+  keep a copy outside Render; an existing Render service keeps its current value.
+- **Product search no longer lists unrelated products after the real matches (ADR 1110 P2, #6217).** A product that only semantic recall found joined the result whatever its score, because the vector store returns its top 96 regardless of relevance, so a search could list up to 96 unrelated products and count them in `total`. A semantic-only product now joins only at a cosine similarity of at least 0.05, measured on the seeded catalogs: unrelated products score 0, and the weakest real match scores 0.12. Set `OPENWOP_DISCOVERY_SEMANTIC_MIN_SCORE` (a cosine from -1 to 1) to change it, for example for an embedder that scores differently. Products the keyword search finds, and the ranking inside a collection, are unchanged.
+
+- **A tool approval lasts only while its approver still has authority (#6386).**
+  When a conversation changes owner, approvals given by the old owner are
+  dropped and the next call asks again. Unanswered in-app asks are removed after
+  30 days (`OPENWOP_PENDING_ASK_RETENTION_DAYS`). A voice call stops using a
+  conversation that was deleted or that its owner can no longer see; a brief
+  database error refuses one tool call instead of ending the call. A commission
+  deal held by a statement that no longer exists is released, so it can be paid.
+- **Promoting a chat to a board group keeps its tool limits (#6387).** Before,
+  the agent's tools widened back to its full set.
+- **Deleting a user agent closes its open deployment approvals and retires its
+  policy (#6389).** A new agent with the same name no longer inherits them. If
+  the clean-up fails it is retried, and re-creating the agent waits for it.
+  Deleting a funnel or a CMS page removes its stats or SEO settings, so the org
+  can be deleted afterwards.
+- **More rows are removed with what they belong to (#6385, #6389).** Campaign
+  vetoes, creative-review bindings, waiting approvals of finished runs, channel
+  threads of deleted conversations, old Claude Code tasks and terminals, webinar
+  rows, trigger deliveries (30 days, legal hold honoured) and an org's webinar
+  sync state.
+- **Erasing a person reaches about 40 more stores (#6384, #6388).** Their name
+  is replaced by `[erased]` on records others still need (policies, domains,
+  host bindings, funnels, forms, vendors and others), their own preferences are
+  deleted, and text that names them by email or user id is redacted. Bare names
+  are never matched. Host-wide records change only from a super-admin
+  workspace. Erasure and Download My Data now also find the `user:` form of an
+  id. Unfinished Copilot sign-ins expire after a day, and break-glass client
+  IPs are dropped after 90 days.
+- **Data clean-up gaps (#6377).** Deleting an org removes its pending invites;
+  deleting a roster agent removes its tool-allowlist override, so a new agent
+  under the same persona no longer inherits its tool grants; finished
+  agent-to-agent tasks age out after 90 days; managed-spend and plan counters
+  age out (400 / 62 days); the media sweep no longer reclaims 3D mesh files.
+- **A second bill, time-off request or ticket that looks like an earlier one is
+  no longer dropped (#6376).** The ERP, HR and ticket steps deduplicated on
+  content alone, forever. They now use the invoice, request or external id
+  when given, and otherwise the run and step, and forget after 400 / 180 days.
+  Replays return the original result instead of writing again.
+- **The workspace directory lists only people who still share their profile
+  there, and an erasure can no longer restore a withdrawn memory-extraction
+  consent (#6375).**
+- **Deleting a workspace ends its members' access to it (#6372).** A person
+  whose empty workspace an admin deleted could still pass the membership check
+  for that workspace id, because a fast membership index kept their entry.
+- **Orphans cleaned up (ADR 1182, #6371).** Deleting a document removes its
+  canvas mapping; purging an archived territory model clears the territory on
+  its dealers; deleting a brand unlinks its child brands.
+
+- Deleting an email topic now removes its opt-outs; deleting a conversation
+  removes every user's display state for it and its messages; deleting an
+  eval set or a workflow removes its online-eval daily counts. Before, these
+  rows were left behind. No operator action.
+
+- **Erasure reaches more places.** Erasing a person now also removes their user
+  id where it names them as the acting user: CRM tasks, merges, deal stage
+  history, segments, sender pauses and SMS sender bindings, and commerce orders,
+  refunds, stock movements, quotes, subscriptions and price lists, and campaign
+  change sets, jobs, versions, connector settings, send policies and every
+  campaign-brief artifact. The records themselves are kept.
+- **Signing in no longer fails to adopt anonymous work on a name clash (ADR
+  1175).** When an anonymous session and the account both held, for example, a
+  credential with the same name or usage for the same provider and day, the
+  adoption rolled back on every sign-in. The account's copy now wins, and usage
+  counts are added together.
+
+- **Long merges can no longer be overwritten by a second merge (ADR 1173).** The
+  per-workspace operation lock renews itself while work runs and checks it still
+  holds the lock before each irreversible write.
+
+### Data A+ plan, Wave 1 — operator notes (ADRs 1163–1165, 1167, 1168)
+
+These ship together. They are additive and **rolling-safe**. Nothing is deleted
+by the upgrade, and no default an existing install relies on changes.
+
+- **Migrations take a lock (ADR 1163).** Schema and app migrations now run one
+  step at a time, each with its own version stamp, under a cross-instance
+  advisory lock. Two instances booting together no longer both run every step.
+  A second instance logs `pg_schema_migration_waiting` and waits.
+- **Background data conversions (ADR 1164).** Data already in your database is
+  converted after boot, in small batches, on one instance, and resumes after a
+  restart. Pause them with `OPENWOP_BACKFILL_PAUSED=1` or from the Data health
+  page. Tune with `OPENWOP_BACKFILL_BATCH_SIZE` (default 200) and
+  `OPENWOP_BACKFILL_BATCH_DELAY_MS` (default 250). This release starts:
+  `audit-tenant-column` and `run-children-tenant-column`.
+- **Tenant keys on the audit log and run records (ADR 1165).** Schema: postgres
+  53, sqlite 55. New columns are nullable and filled in the background. The audit
+  log is still kept when an account is deleted, as before. The governance audit
+  view now filters by tenant in the database.
+- **Media can live in object storage (ADR 1168).** This release ships the code
+  that reads media from object storage, and keeps writing new media to the
+  database by default (`OPENWOP_MEDIA_BYTES=inline`). The next release changes
+  the default to `auto`. To start now, set `OPENWOP_MEDIA_BYTES=auto` on a host
+  with `OPENWOP_SURFACE_BLOB=s3` or `gcs`; existing files then move in the
+  background (`media-bytes-to-object-storage`). After opting in, do not roll back
+  to a release older than this one.
+- **Data health page and `scripts/doctor.mjs` (ADR 1167).** Superadmins get
+  Settings → Deployment → Data health: the database, backups, object storage,
+  the credential key, run retention, conversions and media, read from this
+  install. Backups always show "can't check from here": run the restore drill.
+- **Backup and restore (deploy packs).** `deploy/RESTORE.md` is the runbook, and
+  `scripts/restore-drill.sh` restores a backup into a scratch database and times
+  it. The AWS pack now keeps 7 days of backups and takes a final snapshot on
+  destroy; the Azure pack exposes backup retention and high availability; the
+  Compose pack has an optional backup sidecar; the Cloud SQL command in
+  `DEPLOY.md` uses REGIONAL and point-in-time recovery. **These apply only when
+  you re-apply your pack.**
+- **Frontend build on small machines.** The frontend typecheck now sets a 4 GB
+  heap, so `npm run build` completes on an 8 GB build host.
+
+### Tests, tooling and docs
+
+- **Gate and release tooling (ADR 1166, 1169, 1199, 1228–1234):** the
+  automated review lane, the batch integrator, merge-train pack-version allocation,
+  a docs-only fast lane, the heavy-slot scheduler, Tracegate entry by miss rate,
+  a gate-machine pool (off), and the train's flaky verdict, adaptive batches and
+  delta re-gate (ADR 1229, #6614). A read-only GCP cost sentinel
+  (`scripts/cost-sentinel/`, ADR 1234, #6636). Tracegate-ci re-vendored at v0.12.0.
+- **Tests:** a cross-tenant route suite (ADR 1185 ISO-10), a method-complete storage
+  adapter contract suite and an opt-in real-Postgres lane (ADR 1200 SEC-6/7), and
+  a round of CI flake fixes. No product change.
+- **Docs:** ADRs 1185, 1194, 1197, 1201, 1203, 1205, 1211, 1214 and 1215–1227, the
+  data-architecture corrections (DG-ARCH-1..10), the release-manager runbook, and
+  per-session status files.
+
+#### Upgrading from 0.23.0
+
+- **Required stop:** no. **Rolling-safe:** yes. `node scripts/upgrade-plan.mjs 0.23.0`
+  gives one step:
+  1. back up the database (and object store) — rollback is a restore, not a downgrade;
+  2. the schema permits 0.23.0 instances during 0.24.0 migrations; complete the
+     configuration below before deploying;
+  3. start 0.24.0. Migrations replay on boot: sqlite 54 → 61, postgres 52 → 59,
+     app 27 → 27;
+  4. check that `/readiness` reports version 0.24.0;
+  5. data conversions start in the background and run until done:
+     `audit-tenant-column`, `run-children-tenant-column`, `parent-tenant-columns`,
+     `kv-namespace-stamp`, `kv-json-copy`, `secret-envelope`. The app is fully
+     usable meanwhile; progress is on the Data Health page.
+- **Migrations:** all expand-only (new nullable columns, a new empty table, indexes,
+  a trigger, one `DROP NOT NULL`). Each `ALTER` on a busy table waits at most 5 s
+  for its lock, rolls back whole and is retried on the next boot. On a very large
+  `host_ext_kv`, pre-build the two indexes without a write lock (commands in
+  Postgres migration 54's comment).
+- **Migration runner changed (ADR 1163).** Steps run one at a time under a
+  cross-instance advisory lock with per-step stamps. A second booting instance logs
+  `pg_schema_migration_waiting` and waits.
+- **Config:** declare `OPENWOP_RECOVERY_TIER` to match your database (ADR 1201).
+  Every new switch defaults off or to existing behaviour (`OPENWOP_ASSET_SCOPE`,
+  `OPENWOP_ANALYTICS_OUTBOX`, `OPENWOP_BYOK_ANON_PERSIST`,
+  `OPENWOP_HOSTEXT_SCHEMA_MODE`, `OPENWOP_RATELIMIT_SHARED` is on for Postgres and
+  `off` restores per-instance counting).
+- **Deploy packs (on re-apply only):** AWS turns on deletion protection and refuses
+  `db_backup_retention_days = 0`; Azure adds a `CanNotDelete` lock; Render no
+  longer generates `OPENWOP_BYOK_ENCRYPTION_KEY` for a new service.
+- **In-process adopters:** pass `owner: { orgId }` to `storeMediaAsset` and
+  `mediaStorage.put` (ADR 1211 P0).
+- **Media in object storage:** after setting `OPENWOP_MEDIA_BYTES=auto`, do not roll
+  back below 0.24.0.
+- **Steps:** back up, deploy the new backend image and then the frontend, and check
+  that `/readiness` reports `"version": "0.24.0"`.
+
 ## [0.23.0] — 2026-11-27
 
 A MINOR release under ADR 0052. It brings the **client portal page** (ADR 1099 P4) and the read-only **portal section seam** adopters build on (D10), plus fixes. There is **no migration** (sqlite 54 / postgres 52, app-migration 27), and **no route, env var or config key is removed or renamed**. Behaviour changes:
+
+> **CORRECTED 2026-11-29:** two env vars WERE removed in this release, by #6256 (RFC 0266), and the notes as published did not say so: `OPENWOP_REGISTRY_TREE` and `OPENWOP_REGISTRY_LEGACY_V1_PATHS`. A registry without a v2 tree is now refused at boot. See "Removed" and the two new items under "Upgrading from 0.22.0". `releases.json` now lists both under `breakingConfig`. The rest of this section is as published.
 
 - a run's AI key can no longer be chosen by the caller through `metadata.aiDefault` (#6309);
 - the backend no longer reads any v1 corpus file (RFC 0266, #6256).
@@ -56,9 +516,35 @@ A MINOR release under ADR 0052. It brings the **client portal page** (ADR 1099 P
 - **The superadmin canvas backfill route: dry run, then a reviewed apply (ADR 1160 D4, #6275).**
 - **The machine-wide heavy-step slot as a tracked script (ADR 1166 D2, #6316).**
 
+### Removed
+
+> Added 2026-11-29; missing from the notes as published.
+
+- **`OPENWOP_REGISTRY_TREE` and `OPENWOP_REGISTRY_LEGACY_V1_PATHS` (RFC 0266, #6256).** The registry installer reads only the registry's v2 tree. There is no v1 or flat fallback and no switch back to them. A registry without `endpoints.v2` is refused with `registry_v2_tree_missing`.
+- **v1-signed chain packs load (RFC 0266, #6256).** A chain pack with a v1 signing block (`method`, `publicKeyRef` or `signatureRef`) is refused as `workflow_chain_pack_signing_v1`. `npm run chains:migrate-v2` strips the void block. The registry signs the v2 copy on submission.
+- **The vendored flat v1 `schemas/` tree (#6256).** Every loader reads `schemas/v2`, and the CORS spec header list is derived from the v2 OpenAPI only.
+
+### Fixed
+
+- **Erasing a person now reaches five more workspace records, and their WhatsApp conversations when the request names their email.** A company merge, a sender resume, an SMS number binding, a deal stage move and the WhatsApp no-training attestation kept the member's id; it is now replaced and each record kept. An erased client approver's approval links are removed and their id is replaced on the decisions they made. A deletion request filed by a contact's email or id now also reaches the WhatsApp rows stored under their phone number (ADR 0464 §9, census wave E).
+- **Erasing a person now reaches campaign briefs and eight more records that kept their id.** Personas & Campaign Brief had no eraser: a brief, its version snapshots, personas, hooks, ad angles, targeting packs and saved customer evidence kept the author's id. Each record is now kept and the id replaced, without creating a new version. Connector sync settings, a journey's send policy, a campaign version, the workspace API-key policy and a session-replay attestation now have the editor's id replaced too. A member's session-replay viewing grants and the CLI sign-ins they approved are deleted (ADR 0464 §9, census wave F).
+- **Every feature record that names a person is now classified for erasure.** The org's email settings now replace an erased member's id and keep the record, and a subject export lists the settings the person last saved. The environments promotion ledger keeps its actor as the accountability record of production changes. Host-global operator settings (platform firewall rules, OAuth clients, heartbeat and managed-tier) are deliberately not rewritten by a workspace's erasure request, and the heartbeat and managed-tier settings now record who saved them, not their workspace (ADR 0464 §9, census wave G).
+
+### Added
+
+- **Both the agency and the client approve (ADR 0924 P2b).** A client can be set
+  to "Require both agency and client": each change then needs one approve from
+  the agency and one from the client, in either order, and is written under the
+  agency approver. Client links for these clients always ask for a one-time code,
+  so this mode needs email to be set up. A client's reject is now "Request
+  changes" and says what to change. Changing a client's approval rules closes
+  the changes in review, which are regenerated to review them under the new
+  rules. Adding or removing a client approver on such a client tells the other
+  admins. Erasing a client approver now erases their comments too.
+
 ### Changed
 
-- **Share-link verification codes go out from the firm's own sender (ADR 1141 follow-up).** The code email used `OPENWOP_NOTIFY_EMAIL_FROM` for every org. It now sends from the link org's configured sender address (the one its other transactional email uses), with the org's name as the From name, and falls back to `OPENWOP_NOTIFY_EMAIL_FROM` only for an org that has none. Minting a verified link is refused (`422 share_verification_unavailable`) only when neither is set. The transport is unchanged: the workspace's email Connection.
+- **Share-link verification codes go out from the firm's own sender (ADR 1141 follow-up, #6267).** The code email used `OPENWOP_NOTIFY_EMAIL_FROM` for every org. It now sends from the link org's configured sender address (the one its other transactional email uses), with the org's name as the From name, and falls back to `OPENWOP_NOTIFY_EMAIL_FROM` only for an org that has none. Minting a verified link is refused (`422 share_verification_unavailable`) only when neither is set. The transport is unchanged: the workspace's email Connection.
 
 ### Fixed
 
@@ -81,7 +567,9 @@ A MINOR release under ADR 0052. It brings the **client portal page** (ADR 1099 P
 - **Migrations:** none.
 - **Client portal (ADR 1099 P4).** Nothing changes while `projects.client-portal` is off, which is the default. Turn it on per tenant, starting with a test tenant. An invite creates real outside access to one project. Adopters: see `docs/client-portal-adopter-guide.md`.
 - **`metadata.aiDefault` (#6309).** A client that set a run's AI key through run metadata now gets the host's resolution instead. Configure keys through BYOK or the provider settings.
-- **Config:** nothing required. `VITE_BRAND_SITE_PUBLIC_MENU` is optional.
+- **Registry settings removed (RFC 0266, #6256).** *(Added 2026-11-29; missing from the notes as published.)* Unset `OPENWOP_REGISTRY_TREE` and `OPENWOP_REGISTRY_LEGACY_V1_PATHS` if you set either. They are now ignored, and the host always reads `endpoints.v2`. A private registry must publish a v2 tree, or every boot install from it fails with `registry_v2_tree_missing`. Pinned versions must exist in that v2 tree. The default pins moved to `core.openwop.ai@1.5.2` and `core.openwop.http@2.1.3`, because the old `1.0.0` defaults existed only in v1.
+- **v1-signed chain packs (RFC 0266, #6256).** *(Added 2026-11-29.)* Install them from the registry's v2 tree. For a pack you authored, run `npm run chains:migrate-v2 -- <pack-dir> --write` in `backend/typescript` and submit it to the registry for a v2 signature.
+- **Config:** nothing required, except unsetting the two removed registry settings above if you set them. `VITE_BRAND_SITE_PUBLIC_MENU` is optional.
 - **Steps:** back up the database, deploy the new backend image and then the frontend, and check that `/readiness` reports `"version": "0.23.0"`.
 
 ## [0.22.0] — 2026-11-25
@@ -96,6 +584,17 @@ A MINOR release under ADR 0052, for new features (ADR 1099 P3a, ADR 1161, ADR 11
 - **The stray canvas lanes decide in the canvas's own org (ADR 1160 P2, #6265).** The collab ticket, claim-seed and upgrade now use `canvasReadAllowed`, as the REST editor does (before: the owner half only). A present-remote token's org must be the canvas's. A share link's org must be the canvas's, at mint and in the publisher re-check that keeps a public link serving. Comments on `canvas_document` / `canvas_slides` require the path org to be the canvas's, then `canvasReadAllowed`. A document's `promotedCanvasId` must be a canvas the caller may read in the document's org. An app-builder sync binding from another org no longer writes the canvas. The ui-plugin `demo-artifact` checks `artifacts:read`. `test/adr1160-canvas-raw-read-ratchet.test.ts` pins every raw canvas read per file. `ctx.canvas.invoke` is not an access lane (its id is only a causation tag), so it is unchanged.
 
 ### Added
+
+- **Facebook Page posting adapter (ADR 0953 P1a).** Campaign Studio's social
+  publishing gains its first platform strategy: text and link posts to a client's
+  Facebook Page through that client's own Meta connection, never another client's.
+  The Page token is read and used inside the connection broker and never leaves
+  it. A repeated or concurrent publish posts once, a post whose outcome is
+  unknown is never re-sent, and AI-generated posts carry a "Made with AI" caption
+  label. It stays off (`unsupported`) until an operator verifies it against a
+  test Page with `scripts/social-sandbox-verify.mjs` and lists `facebook-page` in
+  `OPENWOP_SOCIAL_VERIFIED_PLATFORMS`. The `meta-ads` connection pack (1.3.0) gains
+  a separately consented "Post to your Facebook Pages" permission group.
 
 - **A collaborator's proposals write nothing before a member approves them (ADR 1099 P3a, #6273).** A client tool may declare `effect: 'propose'`. In a collaborator turn its `run` returns proposals, and each becomes one approval of the new host kind `collab-proposal` (audience: `workspace:write` in the project's org). Approval ids are derived from grant, tool and idempotency key, so rerunning an interview adds nothing. Limits: 10 proposals per call, 20 propose calls per grant per day (`OPENWOP_COLLAB_PROPOSE_CALLS_PER_GRANT_DAY`), payload ≤ 16 KB with scope keys dropped. Deciding goes through the shared claim and reject routes: the decider needs `workspace:write` and passes the tool's optional `mayDecide` (403 `collab_not_decider`). Approve re-checks the grant (409 `collab_grant_ended` when it has ended) and then calls the tool's `apply`; an `apply` that throws reopens the row. Reject writes nothing and redacts the summary and payload. A collaborator's erasure redacts their proposals and cancels the pending ones.
 - **`onOrgDeleted` hooks (ADR 1161, #6272).** A feature can register a hook that removes its own per-org rows that carry no `orgId` (which `deleteOrg`'s refuse-while-populated guard cannot see). Hooks run after the org is deleted, each in its own try. A failure is logged, audited with ids only (`org.deleted.hook-failed`), and never blocks the delete or the other hooks. Failures are retried by the default-window sweep, which gives up after 10 attempts (`org.deleted.hook-gave-up`), and skips legal holds and an org id that exists again. No feature registers a hook in this release; this is the seam CasaVoga's per-org rows will use.

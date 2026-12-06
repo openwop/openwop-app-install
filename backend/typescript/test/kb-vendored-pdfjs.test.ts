@@ -88,7 +88,7 @@ describe('H61 — the KB does not parse with the pdf.js unpdf vendors', () => {
   });
 
   it('the KB parses with a fixed pdf.js, not the vendored copy', async () => {
-    const { loadUnpdf } = await import('../src/features/kb/kbService.js');
+    const { loadUnpdf } = await import('../src/host/fileText/parseFileText.js');
     const unpdf = await loadUnpdf();
     const mod = (await unpdf.getResolvedPDFJS()) as { version?: string };
     const parts = String(mod.version ?? '').split('.').map(Number);
@@ -110,7 +110,7 @@ describe('H61 — the KB does not parse with the pdf.js unpdf vendors', () => {
       // `typeof import('unpdf')` is a type and loads nothing; every other form does.
       .filter((h) => SPECIFIER.test(h.replace(/typeof import\('unpdf'\)/g, '')));
     expect(hits).toHaveLength(1);
-    expect(hits[0]).toMatch(/^src\/features\/kb\/kbService\.ts:\d+:\s+const unpdf = await import\('unpdf'\);/);
+    expect(hits[0]).toMatch(/^src\/host\/fileText\/parseFileText\.ts:\d+:\s+const unpdf = await import\('unpdf'\);/);
   });
 
   it('while the vendored bundle is vulnerable, its closed exception stays deleted', () => {
@@ -130,18 +130,19 @@ describe('H61 — the KB does not parse with the pdf.js unpdf vendors', () => {
   });
 
   it('keeps `isEvalSupported: false` on the app-controlled getDocumentProxy call', () => {
-    // ADR 0904 P2 — the call moved to the per-page parser; kbService hands it the proxy
+    // ADR 0904 P2 — the call moved to the per-page parser; the extractor hands it the proxy
     // factory from `loadUnpdf()` (asserted below), so the patched pdf.js is still the one.
-    const src = readFileSync(join(BACKEND, 'src', 'features', 'kb', 'parsers', 'pdfPages.ts'), 'utf8');
-    const kb = readFileSync(join(BACKEND, 'src', 'features', 'kb', 'kbService.ts'), 'utf8');
+    // ADR 1197 P1 — both files moved from features/kb to host/fileText.
+    const src = readFileSync(join(BACKEND, 'src', 'host', 'fileText', 'pdfPages.ts'), 'utf8');
+    const kb = readFileSync(join(BACKEND, 'src', 'host', 'fileText', 'parseFileText.ts'), 'utf8');
     expect(kb, 'the PDF lane must take its pdf.js from loadUnpdf()').toContain('extractPdfPages(await loadUnpdf(), buffer)');
     // Deliberately NOT a paren-balanced match: the first draft used a lazy
     // `\(([\s\S]*?)\)` and stopped at the `)` inside `new Uint8Array(buffer)`,
     // so it read the ARGUMENT rather than the call. A fixed window after the
     // call site is cruder and cannot be fooled that way.
     const at = src.indexOf('getDocumentProxy(');
-    expect(at, 'parsers/pdfPages.ts no longer calls getDocumentProxy — re-point this assertion').toBeGreaterThan(-1);
-    // EVERY KB call site (ADR 0904 P6 added a page-count read in kbService before a
+    expect(at, 'fileText/pdfPages.ts no longer calls getDocumentProxy — re-point this assertion').toBeGreaterThan(-1);
+    // EVERY KB call site (ADR 0904 P6 added a page-count read in the extractor before a
     // Document AI call), each in a fixed window after the call.
     for (const file of [src, kb]) {
       for (let i = file.indexOf('getDocumentProxy('); i >= 0; i = file.indexOf('getDocumentProxy(', i + 1)) {

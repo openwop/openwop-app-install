@@ -12,6 +12,7 @@
  */
 import { Ajv, type ValidateFunction } from 'ajv';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 
 // `addUsedSchema: false` (closing grade M4): ajv is one instance for every tenant, and by
@@ -92,6 +93,9 @@ export interface EventSchemaRecord {
 }
 
 const store = new DurableCollection<EventSchemaRecord>('cdp:event-schema', (r) => r.key, undefined, (r) => r.tenantId);
+declareCollection('cdp:event-schema', { // ADR 1169 P2
+  owner: 'cdp', description: 'One version of a tenant JSON schema for a CDP event type', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'versions are append-only and no code deletes them' },
+});
 const keyOf = (tenantId: string, eventType: string, version: number): string => `${tenantId}::${eventType}::${version}`;
 
 const MAX_EVENT_TYPE_LEN = 120;

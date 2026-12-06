@@ -21,6 +21,7 @@ import { pathToFileURL } from 'node:url';
 import { readNodeDataFields, type NodeModule } from '../executor/types.js';
 import { getNodeRegistry } from '../executor/nodeRegistry.js';
 import { SuspendSignal } from '../executor/suspendSignal.js';
+import { LeaseLostError, hasLostDispatchLease } from '../host/runEffectContext.js';
 import { createLogger } from '../observability/logger.js';
 import { isInstalledPack, verifyInstalledPack } from './registryInstaller.js';
 import { classifyPackDir, type PackTrustVerdict } from '../host/packTrust.js';
@@ -151,15 +152,10 @@ export async function loadPackFromManifest(packDir: string): Promise<NodeModule 
   const hostOwnedSkipped: string[] = [];
   for (const [typeId, fn] of Object.entries(loaded.nodes)) {
     if (typeof fn !== 'function') continue;
-    // ADR 1048 D5 — the runtime manifest floor. A node no build classified is
-    // classified from this pack's own manifest entry, failing CLOSED (served on
-    // replay) on a side-effect declaration or a missing/unknown role. A typeId a
-    // build already decided is left exactly as that build decided it.
+    // ADR 1151 — explicit side-effect roles bind this dispatchable module even
+    // when the build held its bare typeId live. Unknown nodes retain ADR1048's
+    // fail-closed floor. No candidate publishes a census row before acceptance.
     const floor = classifyUnbuiltPackNode(typeId, manifest.nodes?.find((n) => n.typeId === typeId));
-    if (floor) {
-      recordRuntimeFloorDecision(typeId, manifest.name, floor);
-      if (floor.served) servedByRuntimeFloor.push(typeId);
-    }
     const module: NodeModule = {
       typeId,
       version: manifest.version,
@@ -200,6 +196,11 @@ export async function loadPackFromManifest(packDir: string): Promise<NodeModule 
           // ctx.suspend/ctx.interrupt threw — let the executor convert it to a
           // suspended outcome (don't downgrade it to pack_node_error here).
           if (err instanceof SuspendSignal) throw err;
+          // ADR 0585 / 0162 correction: only the original host control object
+          // for this already-lost run can leave the pack error boundary. A pack
+          // name/field imitation, another run or an unmarked error is a failure.
+          if (err instanceof LeaseLostError && err.runId === ctx.runId
+              && hasLostDispatchLease(ctx.runId)) throw err;
           const code =
             err && typeof err === 'object' && 'code' in err && typeof (err as { code: unknown }).code === 'string'
               ? ((err as { code: string }).code)
@@ -236,11 +237,15 @@ export async function loadPackFromManifest(packDir: string): Promise<NodeModule 
       hostOwnedSkipped.push(module.typeId);
       continue;
     }
+    if (floor) {
+      recordRuntimeFloorDecision(module, manifest.name, floor);
+      if (floor.served) servedByRuntimeFloor.push(typeId);
+    }
     if (!firstReturned) firstReturned = module;
   }
   logHostOwnedSkipped(manifest, hostOwnedSkipped);
   if (servedByRuntimeFloor.length > 0) {
-    log.warn('pack nodes no build classified are SERVED on replay by the runtime manifest floor (ADR 1048 D5)', {
+    log.warn('accepted pack modules are SERVED on replay by their runtime manifest floor (ADR 1151)', {
       pack: manifest.name,
       version: manifest.version,
       tier: trust.tier,
@@ -279,6 +284,7 @@ function registerRefusalStubs(
     const stub: NodeModule = {
       typeId: declared.typeId,
       version: declared.version ?? manifest.version,
+      executionRefusal: { code, message },
       // eslint-disable-next-line @typescript-eslint/require-await
       async execute() {
         return { status: 'failure', error: { code, message } };

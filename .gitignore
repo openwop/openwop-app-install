@@ -136,3 +136,6 @@ build-meta/deployer.json
 # changes"), so a red multi-PR train could not bisect (slot 74, 2026-10-25).
 __pycache__/
 *.pyc
+
+# ADR 1234 cost sentinel: the real config names other products
+scripts/cost-sentinel/config.json

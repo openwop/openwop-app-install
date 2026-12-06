@@ -5,7 +5,7 @@
  * stays reachable even when a deployment runs a sign-in / password gate.
  */
 import { Button } from '../ui/Button.js';
-import { createContext, useContext, useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { Suspense, createContext, useContext, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { ConfirmRoot } from '../ui/confirm.js';
@@ -25,6 +25,8 @@ import { getDocsNav } from '../features/docs/docsClient.js';
 import { SYSTEM_SITE_ORG } from '../features/cms/siteOrg.js';
 import { config, fetchOpts } from '../client/config.js';
 import { PRIVACY_HREF } from '../brand/privacyHref.js';
+import { BUILTIN_PRIVACY_PATH, CONSENT_FOOTER, PRIVACY_CHOICES_ANCHOR, type ConsentFooterMode } from '../brand/consentOptions.js';
+import type { PublicChrome } from './publicChrome.js';
 import { isInternalHref } from '../lib/internalHref.js';
 
 /**
@@ -396,12 +398,8 @@ function usePublicNav(): { groups: NavGroup[]; flat: NavLink[]; primary: NavLink
  * the VISIBLE "Menu" label (WCAG 2.5.3 label-in-name — SITE-R2-8); open/closed
  * state rides `aria-expanded`, not the name.
  */
-function PublicMenu({ groups, mega, featured, setPageActionsTarget, utilities = true }: {
+function PublicMenu({ groups, mega, featured, setPageActionsTarget }: {
   groups: NavGroup[];
-  /** The panel's closing row (theme, language, sign-in, page actions). Default
-   *  on. `PublicSiteMenu` turns it off: `SiteShell` already renders those in its
-   *  header, and has no page actions. */
-  utilities?: boolean;
   /** ADR 1062 D2 — the grouped panel's featured card (grouped mode only). */
   featured: FeaturedCard | null;
   /** ADR 1049 grouped mode: the panel becomes a multi-column mega menu and each
@@ -465,47 +463,108 @@ function PublicMenu({ groups, mega, featured, setPageActionsTarget, utilities = 
           </Link>
         ) : null}
         {/* ADR 1062 D1 — the utilities close the panel: navigation first, then
-            the theme, language and page actions ("Edit this page") as one row. */}
-        {utilities ? (
-          <div className="public-menu__footer">
-            <div className="public-menu__utilities">
-              <ThemeToggle />
-              <LanguageSwitcher />
-            </div>
-            {/* On a phone the account button moves in here, so the header's
-                wordmark keeps its full width (CSS shows exactly one of the two). */}
-            <div className="public-menu__signin"><SignInButton /></div>
-            <div ref={setPageActionsTarget} className="public-menu__page-actions" />
+            the theme, language and page actions ("Edit this page") as one row.
+            ADR 1213 D1 — on every public page, both shells: theme and language
+            have this one home. */}
+        <div className="public-menu__footer">
+          <div className="public-menu__utilities">
+            <ThemeToggle />
+            <LanguageSwitcher />
           </div>
-        ) : null}
+          {/* On a phone the account button moves in here, so the header's
+              wordmark keeps its full width (CSS shows exactly one of the two). */}
+          <div className="public-menu__signin"><SignInButton /></div>
+          <div ref={setPageActionsTarget} className="public-menu__page-actions" />
+        </div>
       </nav>
     </div>
   );
 }
 
-const noPageActions = (): void => {};
+const noTarget = (): void => {};
 
 /**
- * The public site's grouped menu, for the site-tier product header (`SiteShell`,
- * behind `VITE_BRAND_SITE_PUBLIC_MENU`; ADR 0641 note of 2026-11-24). It is the
- * same `usePublicNav` read the public header makes: published pages, the blog
- * and the docs probe, all public reads that need no session. It renders in
- * grouped mode only (ADR 1049), with Legal kept out as in `PublicShell`, and no
- * utilities row. An ungrouped site renders nothing: the site nav strip already
- * covers it.
+ * ADR 1213 D1 — the ONE site header. `PublicShell` (CMS and public pages) and
+ * `SiteShell` (the `site` tier) both render it, so a visitor moving from the home
+ * page to an app page keeps the same header: brand, primary nav, the grouped
+ * menu with theme and language in its closing row, the site CTA, and sign-in.
+ *
+ * The only thing a shell chooses is the primary-nav slot: omitted, it is the CMS
+ * primary links (`siteNav.primary`, ADR 1049); `SiteShell` passes its `site`-tier
+ * strip. The menu panel reads the same public nav on both shells.
  */
-export function PublicSiteMenu(): JSX.Element | null {
-  const { groups, grouped, featured } = usePublicNav();
-  if (!grouped) return null;
-  return <PublicMenu groups={groups.filter((g) => g.id !== 'legal')} mega featured={featured} setPageActionsTarget={noPageActions} utilities={false} />;
-}
-
-export function PublicShell({ children }: { children: ReactNode }): JSX.Element {
+export function SiteHeader({ nav, setHeaderActionsTarget = noTarget, setMenuActionsTarget = noTarget }: {
+  /** The primary-nav slot. Omitted: the CMS primary links. */
+  nav?: ReactNode;
+  /** The page-actions portal target in the bar (`PublicHeaderActions`). */
+  setHeaderActionsTarget?: (target: HTMLDivElement | null) => void;
+  /** The page-actions portal target in the menu (`PublicMenuActions`). */
+  setMenuActionsTarget?: (target: HTMLDivElement | null) => void;
+}): JSX.Element {
   const { t } = useTranslation('chrome');
   const brand = useBrand(); // live runtime brand (ADR 0170)
-  const { groups, flat, primary, grouped, cta, utility, featured, hasLink } = usePublicNav();
+  const { groups, primary, grouped, cta, featured } = usePublicNav();
   // ADR 1049 — Legal is footer-only: policies are reachable, not promoted.
   const menuGroups = groups.filter((g) => g.id !== 'legal');
+  // "Read the spec ↗" + "Explore the demo →" are OpenWOP-showcase chrome
+  // (ADR 0196 Gate A / DEMO-7): a white-label install's public page must not
+  // invite visitors to "explore the demo" or point at openwop.dev.
+  const demo = useDemoMode();
+  return (
+    <div className={grouped ? 'public-shell-header__inner public-shell-header__inner--mega' : 'public-shell-header__inner'}>
+      <Link to="/" className="public-shell-brand" aria-label={brand.productName}>
+        <BrandLockup
+          brand={brand}
+          lockupClassName="public-shell-lockup"
+          markClassName="public-shell-logo"
+          productClassName="app-gate-product"
+        />
+      </Link>
+      {nav ?? (primary.length > 0 ? (
+        <nav className="public-primary-nav" aria-label={t('publicPrimaryNavLabel')}>
+          {/* ADR 1062 D1 — NavLink marks the current page (`aria-current="page"`). */}
+          {primary.map((link) => (
+            <NavLink key={link.to} className="public-primary-nav__link" to={link.to} end>{link.label}</NavLink>
+          ))}
+        </nav>
+      ) : null)}
+      {/* One ordered command bar: navigation, primary page action, account.
+          Theme + locale live inside the navigation disclosure at every
+          viewport so utilities never crowd out the primary task. */}
+      <div className="public-shell-actions">
+        <PublicMenu groups={menuGroups} mega={grouped} featured={featured} setPageActionsTarget={setMenuActionsTarget} />
+        {demo && <a className="chip public-shell-demochip" href={brand.homeUrl} rel="noopener noreferrer">{t('readTheSpec')}</a>}
+        {demo && <Link className="chip public-shell-demochip" to="/chat">{t('exploreTheDemo')}</Link>}
+        <div ref={setHeaderActionsTarget} className="public-shell-page-actions" />
+        {/* ADR 1062 D1 — the site's call to action (the same `siteNav.cta`
+            page the footer's button names) is always visible in grouped mode. */}
+        {cta ? <Link className="btn public-shell-cta" to={cta.to}>{cta.label}</Link> : null}
+        <div className="public-shell-signin"><SignInButton /></div>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * ADR 1213 D3 — the ONE site footer, rendered by both shells. SITE-R2-9: a real
+ * footer NAV landmark (list semantics, separators in CSS not content) so SR users
+ * can jump to it and never hear "dot" between links. Same `usePublicNav()` source
+ * as the header menu, so a page can never appear in one place and not the other
+ * (ADR 0486).
+ *
+ * ADR 1049 — in grouped mode the footer is one column per group, Legal included
+ * (the only place Legal appears). ADR 1056 — a brand column leads (mark + name,
+ * the footer text, the site's call to action) and a bottom bar closes it
+ * (copyright + utility links). Issue 6288 — a feature-declared footer replaces
+ * the contents, and the legal row always follows it.
+ */
+export function SiteFooter({ declared: DeclaredFooter }: {
+  /** A feature-declared footer (issue 6288, `PublicChrome.Footer`). */
+  declared?: PublicChrome['Footer'] | undefined;
+}): JSX.Element {
+  const { t } = useTranslation('chrome');
+  const brand = useBrand();
+  const { groups, flat, grouped, cta, utility, hasLink } = usePublicNav();
   // The privacy link is always reachable from the footer. In grouped mode it
   // joins the Legal column, unless a published page already links there.
   const privacyLink: NavLink = { to: PRIVACY_HREF, label: t('common:privacy') };
@@ -516,10 +575,101 @@ export function PublicShell({ children }: { children: ReactNode }): JSX.Element 
   // With no Legal column, the privacy link closes the bottom bar instead.
   const privacyTrailing = grouped && !privacyListed && !groups.some((g) => g.id === 'legal');
   const bottomLinks = privacyTrailing ? [...utility, privacyLink] : utility;
-  // "Read the spec ↗" + "Explore the demo →" are OpenWOP-showcase chrome
-  // (ADR 0196 Gate A / DEMO-7): a white-label install's public page must not
-  // invite visitors to "explore the demo" or point at openwop.dev.
-  const demo = useDemoMode();
+  if (DeclaredFooter) {
+    return (
+      <footer className="app-footer">
+        <Suspense fallback={null}><DeclaredFooter /></Suspense>
+        <PublicLegalRow />
+      </footer>
+    );
+  }
+  if (grouped) {
+    return (
+      <footer className="app-footer app-footer--grouped">
+        <div className="app-footer__top">
+          <div className="app-footer__brand-col">
+            <Link to="/" className="app-footer__home" aria-label={brand.productName}>
+              <BrandLockup
+                brand={brand}
+                lockupClassName="app-footer__lockup"
+                markClassName="app-footer__mark"
+                productClassName="app-footer__name"
+              />
+            </Link>
+            {brand.footerText ? <p className="app-footer__brand">{brand.footerText}</p> : null}
+            {cta ? <Link className="btn app-footer__cta" to={cta.to}>{cta.label}</Link> : null}
+          </div>
+          <nav className="app-footer__nav" aria-label={t('footerNavLabel')}>
+            <div className="app-footer__groups">
+              {footerGroups.map((g) => (
+                <div key={g.id} className={g.id === 'legal' ? 'app-footer__group app-footer__group--legal' : 'app-footer__group'}>
+                  <h2 className="app-footer__heading">{g.heading}</h2>
+                  <ul className="app-footer__group-links">
+                    {g.links.map((l) => <li key={l.to}><Link to={l.to}>{l.label}</Link></li>)}
+                  </ul>
+                </div>
+              ))}
+            </div>
+          </nav>
+        </div>
+        <div className="app-footer__bottom">
+          {/* ADR 1062 D5 — the brand's `chromePolicy.customCopyright`, when set,
+              replaces the generated line (it is published brand content). */}
+          <p className="app-footer__copyright">{brand.customCopyright || t('footerCopyright', { year: new Date().getFullYear(), name: brand.productName })}</p>
+          {bottomLinks.length > 0 ? (
+            <nav aria-label={t('footerUtilityNavLabel')}>
+              <ul className="app-footer__utility">
+                {bottomLinks.map((l) => <li key={l.to}><Link to={l.to}>{l.label}</Link></li>)}
+              </ul>
+            </nav>
+          ) : null}
+        </div>
+      </footer>
+    );
+  }
+  return (
+    <footer className="app-footer">
+      {brand.footerText ? <span className="app-footer__brand">{brand.footerText}</span> : null}
+      <nav aria-label={t('footerNavLabel')}>
+        <ul className="app-footer__links">
+          {flat.map((l) => <li key={l.to}><Link to={l.to}>{l.label}</Link></li>)}
+          <li><Link to={PRIVACY_HREF}>{t('common:privacy')}</Link></li>
+        </ul>
+      </nav>
+    </footer>
+  );
+}
+
+/**
+ * Issue 6288 — the legal row a feature-declared footer cannot remove: the privacy
+ * link, and "Privacy choices" where the brand links the footer to the built-in
+ * privacy page's choice section (ADR 1153 D7, `VITE_BRAND_CONSENT_FOOTER=link`;
+ * the same rule as the consent banner's footer link, so it never points at a
+ * page that cannot change the choice). Props exist for tests; production reads
+ * the brand constants.
+ */
+export function PublicLegalRow({ privacyHref = PRIVACY_HREF, consentFooter = CONSENT_FOOTER }: { privacyHref?: string; consentFooter?: ConsentFooterMode }): JSX.Element {
+  const { t } = useTranslation('chrome');
+  const choices = consentFooter === 'link' && privacyHref === BUILTIN_PRIVACY_PATH;
+  return (
+    <nav className="app-footer" aria-label={t('footerLegalNavLabel')}>
+      <ul className="app-footer__links">
+        <li><Link to={privacyHref}>{t('common:privacy')}</Link></li>
+        {choices ? <li><Link to={`${privacyHref}#${PRIVACY_CHOICES_ANCHOR}`}>{t('footerPrivacyChoices')}</Link></li> : null}
+      </ul>
+    </nav>
+  );
+}
+
+export function PublicShell({ children, chrome = null }: {
+  children: ReactNode;
+  /** Issue 6288 — the feature-declared chrome for this path (`App.tsx` resolves it
+   *  from the registry), or `null` for the stock header and footer. */
+  chrome?: PublicChrome | null;
+}): JSX.Element {
+  const { t } = useTranslation('chrome');
+  const DeclaredHeader = chrome?.Header;
+  const DeclaredFooter = chrome?.Footer;
   const [headerActionsTarget, setHeaderActionsTarget] = useState<HTMLDivElement | null>(null);
   const [menuActionsTarget, setMenuActionsTarget] = useState<HTMLDivElement | null>(null);
   return (
@@ -528,37 +678,18 @@ export function PublicShell({ children }: { children: ReactNode }): JSX.Element 
         <div className="public-shell">
           <a className="skip-link" href="#public-main">{t('common:skipToContent')}</a>
           <header className="public-shell-header">
-            <div className={grouped ? 'public-shell-header__inner public-shell-header__inner--mega' : 'public-shell-header__inner'}>
-              <Link to="/" className="public-shell-brand" aria-label={brand.productName}>
-                <BrandLockup
-                  brand={brand}
-                  lockupClassName="public-shell-lockup"
-                  markClassName="public-shell-logo"
-                  productClassName="app-gate-product"
-                />
-              </Link>
-              {primary.length > 0 ? (
-                <nav className="public-primary-nav" aria-label={t('publicPrimaryNavLabel')}>
-                  {/* ADR 1062 D1 — NavLink marks the current page (`aria-current="page"`). */}
-                  {primary.map((link) => (
-                    <NavLink key={link.to} className="public-primary-nav__link" to={link.to} end>{link.label}</NavLink>
-                  ))}
-                </nav>
-              ) : null}
-              {/* One ordered command bar: navigation, primary page action, account.
-                  Theme + locale live inside the navigation disclosure at every
-                  viewport so utilities never crowd out the primary task. */}
-              <div className="public-shell-actions">
-                <PublicMenu groups={menuGroups} mega={grouped} featured={featured} setPageActionsTarget={setMenuActionsTarget} />
-                {demo && <a className="chip public-shell-demochip" href={brand.homeUrl} rel="noopener noreferrer">{t('readTheSpec')}</a>}
-                {demo && <Link className="chip public-shell-demochip" to="/chat">{t('exploreTheDemo')}</Link>}
-                <div ref={setHeaderActionsTarget} className="public-shell-page-actions" />
-                {/* ADR 1062 D1 — the site's call to action (the same `siteNav.cta`
-                    page the footer's button names) is always visible in grouped mode. */}
-                {cta ? <Link className="btn public-shell-cta" to={cta.to}>{cta.label}</Link> : null}
-                <div className="public-shell-signin"><SignInButton /></div>
+            {DeclaredHeader ? (
+              <div className="public-shell-header__inner">
+                <Suspense fallback={null}><DeclaredHeader /></Suspense>
+                {/* The page still owns its actions; both slots stay mounted. */}
+                <div className="public-shell-actions">
+                  <div ref={setHeaderActionsTarget} className="public-shell-page-actions" />
+                  <div ref={setMenuActionsTarget} className="public-shell-page-actions" />
+                </div>
               </div>
-            </div>
+            ) : (
+              <SiteHeader setHeaderActionsTarget={setHeaderActionsTarget} setMenuActionsTarget={setMenuActionsTarget} />
+            )}
           </header>
           <main id="public-main" className="public-shell-main">
             {/* A render throw in ANY public page (e.g. a wire shape the client didn't
@@ -586,66 +717,7 @@ export function PublicShell({ children }: { children: ReactNode }): JSX.Element 
               nothing. `ui/Notice.tsx`'s premise ("mounted once at App.tsx, so it exists
               long before any message") was false here. */}
           <GlobalLiveRegion />
-          {/* SITE-R2-9 — a real footer NAV landmark (list semantics, separators in
-              CSS not content) so SR users can jump to it and never hear "dot"
-              between links. Same `usePublicNav()` source as the header menu, so a
-              page can never appear in one place and not the other (ADR 0486). */}
-          {/* ADR 1049 — in grouped mode the footer is one column per group,
-              Legal included (the only place Legal appears). ADR 1056 — a brand
-              column leads (mark + name, the footer text, the site's call to
-              action) and a bottom bar closes it (copyright + utility links). */}
-          {grouped ? (
-            <footer className="app-footer app-footer--grouped">
-              <div className="app-footer__top">
-                <div className="app-footer__brand-col">
-                  <Link to="/" className="app-footer__home" aria-label={brand.productName}>
-                    <BrandLockup
-                      brand={brand}
-                      lockupClassName="app-footer__lockup"
-                      markClassName="app-footer__mark"
-                      productClassName="app-footer__name"
-                    />
-                  </Link>
-                  {brand.footerText ? <p className="app-footer__brand">{brand.footerText}</p> : null}
-                  {cta ? <Link className="btn app-footer__cta" to={cta.to}>{cta.label}</Link> : null}
-                </div>
-                <nav className="app-footer__nav" aria-label={t('footerNavLabel')}>
-                  <div className="app-footer__groups">
-                    {footerGroups.map((g) => (
-                      <div key={g.id} className={g.id === 'legal' ? 'app-footer__group app-footer__group--legal' : 'app-footer__group'}>
-                        <h2 className="app-footer__heading">{g.heading}</h2>
-                        <ul className="app-footer__group-links">
-                          {g.links.map((l) => <li key={l.to}><Link to={l.to}>{l.label}</Link></li>)}
-                        </ul>
-                      </div>
-                    ))}
-                  </div>
-                </nav>
-              </div>
-              <div className="app-footer__bottom">
-                {/* ADR 1062 D5 — the brand's `chromePolicy.customCopyright`, when set,
-                    replaces the generated line (it is published brand content). */}
-                <p className="app-footer__copyright">{brand.customCopyright || t('footerCopyright', { year: new Date().getFullYear(), name: brand.productName })}</p>
-                {bottomLinks.length > 0 ? (
-                  <nav aria-label={t('footerUtilityNavLabel')}>
-                    <ul className="app-footer__utility">
-                      {bottomLinks.map((l) => <li key={l.to}><Link to={l.to}>{l.label}</Link></li>)}
-                    </ul>
-                  </nav>
-                ) : null}
-              </div>
-            </footer>
-          ) : (
-            <footer className="app-footer">
-              {brand.footerText ? <span className="app-footer__brand">{brand.footerText}</span> : null}
-              <nav aria-label={t('footerNavLabel')}>
-                <ul className="app-footer__links">
-                  {flat.map((l) => <li key={l.to}><Link to={l.to}>{l.label}</Link></li>)}
-                  <li><Link to={PRIVACY_HREF}>{t('common:privacy')}</Link></li>
-                </ul>
-              </nav>
-            </footer>
-          )}
+          <SiteFooter declared={DeclaredFooter} />
         </div>
       </PublicMenuActionsTarget.Provider>
     </PublicHeaderActionsTarget.Provider>

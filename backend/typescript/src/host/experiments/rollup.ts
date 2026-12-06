@@ -14,6 +14,7 @@
  * needs may have been purged. A partial source withholds the verdict.
  */
 import { DurableCollection } from '../hostExtPersistence.js';
+import { declareCollection } from '../dataCatalog.js';
 
 export interface ExperimentDailyCell {
   cellId: string;
@@ -54,7 +55,13 @@ export interface UnitObservation {
 const prefix = (tenantId: string, orgId: string, experimentId: string): string => `${tenantId}::${orgId}::${experimentId}::`;
 
 const cells = new DurableCollection<ExperimentDailyCell>('experiments:daily', (c) => c.cellId, undefined, (c) => c.tenantId);
+declareCollection('experiments:daily', { // ADR 1169 P2
+  owner: 'host', description: 'One daily rollup cell of an experiment: arm, cohort day, metric and the unit count, sum and sum of squares (derived from the source events)', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'a derived cache rebuilt from source events; deleted with its experiment' }, references: [{ field: 'experimentId', target: 'experiments:experiment', onDelete: 'cascade' }],
+});
 const headers = new DurableCollection<ExperimentRollupHeader>('experiments:rollup', (h) => h.key, undefined, (h) => h.tenantId);
+declareCollection('experiments:rollup', { // ADR 1169 P2
+  owner: 'host', description: 'The rollup header of an experiment: whether the source events it was rebuilt from are complete, the source retention watermark and the rebuild time', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per experiment, rewritten on rebuild; deleted with its experiment' }, references: [{ field: 'experimentId', target: 'experiments:experiment', onDelete: 'cascade' }],
+});
 
 /** Fold per-unit observations into cells (pure). */
 export function foldDailyCells(tenantId: string, orgId: string, experimentId: string, units: Iterable<UnitObservation>): ExperimentDailyCell[] {

@@ -155,10 +155,10 @@ describe('G8 — artifact.created emission from a real run', () => {
     // first real run. A test that mirrors the implementation cannot detect the
     // implementation being wrong about the contract.
     const { default: Ajv2020 } = await import('ajv/dist/2020.js');
-    const { corpusSchema } = await import('./support/corpusSchema.js');
-    // From the PACKAGE, not the vendored copy (RFC 0145 G2).
-    const defs = corpusSchema('run-event-payloads.schema.json');
-    const validate = new Ajv2020({ strict: false, allErrors: true }).compile((defs.$defs ?? {})['artifactCreated'] as object);
+    const { corpusSchemaId, registerCorpusSchemas } = await import('./support/corpusSchema.js');
+    // From the PACKAGE's v2 tree, not the vendored copy (RFC 0145 G2, RFC 0266 §D).
+    const ajv = registerCorpusSchemas(new Ajv2020({ strict: false, allErrors: true }));
+    const validate = ajv.getSchema(corpusSchemaId('run-event-payloads.schema.json', '/$defs/artifactCreated'))!;
     expect(validate(p), `payload violates §artifactCreated: ${JSON.stringify(validate.errors ?? [])}`).toBe(true);
     expect(p.artifactType, 'the REQUIRED canonical field').toBe('doc.one-pager');
     // ADR 0812 P2b — the major-2 wire RENAMES the alias to `artifactType`

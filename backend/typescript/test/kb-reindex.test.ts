@@ -182,7 +182,7 @@ describe('reindex machinery (ADR 0398 P3)', () => {
     const stagingCount = async (cid: string, sig: string): Promise<number> => {
       const col = (await getCollection(tenantId, orgId, cid))!;
       const ns = collectionNamespace(col, sig);
-      const res = await buildHostSurfaceBundle({ tenantId }).db.vector.query({ namespace: ns, vector: probe(), topK: 500 });
+      const res = await buildHostSurfaceBundle({ tenantId }).db.vector.query({ namespace: ns, vector: probe(), topK: 500, embedderId: 'openai:text-embedding-3-small@256' });
       return (res.matches as unknown[]).length;
     };
     /** Rewrite the persisted job's `updatedAt` to `ms` in the past. Reaches the durable
@@ -1026,7 +1026,7 @@ describe('ADR 0643 R3 review — Should 5 (CAS exhaustion is LOUD) and Should 7 
       expect(col.activeSignature, 'the flip did not land').not.toBe(started.toSig);
       // The staging namespace was reclaimed (the failed job is not coming back).
       const ns = collectionNamespace(col, started.toSig);
-      const res = await buildHostSurfaceBundle({ tenantId }).db.vector.query({ namespace: ns, vector: new Array(256).fill(0.01), topK: 500 });
+      const res = await buildHostSurfaceBundle({ tenantId }).db.vector.query({ namespace: ns, vector: new Array(256).fill(0.01), topK: 500, embedderId: 'openai:text-embedding-3-small@256' });
       expect((res.matches as unknown[]).length).toBe(0);
       // …and a NEW reindex is startable: the failed row is terminal, not a `done` lie.
       const again = await startReindex(tenantId, orgId, cid, { provider: 'openai' });

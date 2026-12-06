@@ -3,11 +3,15 @@
  * Run this entry in its own fresh native process: it never uninstalls or resets
  * the production invocation backend to manufacture an absence.
  */
-import { expect, it } from 'vitest';
+import { afterAll, expect, it, vi } from 'vitest';
 import {
-  assertAnswer, assertMissing, capture, createHarness, getInvocationLog, PATHS,
+  assertAnswer, assertMissing, createHarness, getInvocationLog, PATHS,
+  captureReplayDiagnostics, assertReplayDiagnostic,
   type Captured, type Lane, type PublicPath,
 } from './support/aiReplaySafety.js';
+
+const priorLogLevel = vi.hoisted(() => { const prior = process.env.OPENWOP_LOG_LEVEL; process.env.OPENWOP_LOG_LEVEL = 'warn'; return prior; });
+afterAll(() => { if (priorLogLevel === undefined) delete process.env.OPENWOP_LOG_LEVEL; else process.env.OPENWOP_LOG_LEVEL = priorLogLevel; });
 
 it('refuses all four replay entry points before backend admission, then permits genuine live and recorded-hit calls', async () => {
   const h = await createHarness({ installInvocationLog: false });
@@ -30,7 +34,9 @@ it('refuses all four replay entry points before backend admission, then permits 
       const replay = await h.lane(path, { source });
       const before = h.requests.length;
       const trap = h.plan(path, input, 'UNSAFE_WITHOUT_LOG_' + path);
-      const outcome = await capture(() => h.invoke(replay, input));
+      const observed = await captureReplayDiagnostics(() => h.invoke(replay, input));
+      const outcome = observed.outcome;
+      assertReplayDiagnostic(observed, 'ai_replay_backend_unconfigured', replay, [input.text]);
       const after = h.requests.length, consumed = trap.consumed, usage = await h.usage(replay);
       h.retire(trap);
       negatives.push({ path, outcome, before, after, consumed, usage });

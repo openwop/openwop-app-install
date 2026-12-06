@@ -69,3 +69,29 @@ non-buffering-edge requirement every pack documents.
   (`https://login.microsoftonline.com/<tenant>/v2.0`) or any issuer.
 - The Postgres firewall rule opens `0.0.0.0` (Azure-services) for simplicity;
   use VNet integration + a private endpoint for production.
+
+## Backup and restore
+
+Pick a recovery tier with `recoveryTier` (ADR 1201, [`../RESTORE.md`](../RESTORE.md)).
+It sets the database's recovery settings and tells the app its tier
+(`OPENWOP_RECOVERY_TIER`), so the two agree.
+
+| | `small-team` (default) | `production` |
+|---|---|---|
+| Extra spend | None (Burstable `Standard_B1ms`) | General Purpose `Standard_D2ds_v4` with zone-redundant HA, about 2x |
+| Backups | 7 days, with point-in-time restore | 30 days, with point-in-time restore |
+| Zone outage | Down until the zone returns or you restore | Fails over in minutes |
+| Deletion protection | `CanNotDelete` lock | `CanNotDelete` lock |
+| Targets | Lose at most 5 minutes (Flexible Server always keeps point-in-time restore); serve again within 4 hours | Lose at most 5 minutes; serve again within 60 minutes |
+
+```bash
+az deployment group create … --parameters recoveryTier=production
+```
+
+`dbBackupRetentionDays` and `dbHighAvailabilityMode` default to the tier's
+values. On `production` an override can raise retention but never lower it below
+30 days, and HA is always zone-redundant. Choose `dbGeoRedundantBackup` when the
+server is created; it cannot be changed later. To delete the server, remove the
+lock first (`dbDeleteLock=false`, or delete the lock in the portal).
+
+Rehearse a restore: `scripts/restore-drill.sh --tier <your tier> --pitr on`.

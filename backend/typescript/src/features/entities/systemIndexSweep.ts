@@ -8,6 +8,7 @@
  * core, so this runs on every deployment.
  */
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { createLogger } from '../../observability/logger.js';
 import { builtTenants, checkSystemIndex, drainSystemIndexBuilds, registeredIndexTypes, repairSystemIndex } from './systemIndex.js';
 
@@ -22,6 +23,9 @@ const POLL_MS = (() => {
 const BUILDS_PER_TICK = 2;
 
 const upkeepHour = new DurableCollection<{ k: string; hour: number }>('entity:sysidx-hour', (r) => r.k);
+declareCollection('entity:sysidx-hour', { // ADR 1169 P2
+  owner: 'entities', description: 'A single host-wide marker holding the last hour the system index upkeep sweep ran', tenantKey: 'host-global', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row, overwritten each hour' },
+});
 
 export async function runSystemIndexUpkeep(now = Date.now()): Promise<{ repaired: number; built: number; drifted: number }> {
   const { repaired } = await repairSystemIndex({ limit: 100, now });

@@ -18,6 +18,7 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { OpenwopError } from '../../../types.js';
 import { cleanString, optionalCleanContent, optionalCleanString } from '../../../host/boundedStrings.js';
 import { createLogger } from '../../../observability/logger.js';
@@ -107,6 +108,9 @@ export interface CreativeRender {
 }
 
 const renders = new DurableCollection<CreativeRender>('creative-briefs:render', (r) => `${r.tenantId}:${r.orgId}:${r.briefId}:${r.renderId}`);
+declareCollection('creative-briefs:render', { // ADR 1169 P2
+  owner: 'creative-briefs', description: 'The provenance of one composed creative or generated reel for a brief: template, copy, layer assets, the brand tokens as applied, the composite hash and the stored media asset', tenantKey: 'id-prefix', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'capped per brief; deleted with the render, the brief or its composed media asset' }, references: [{ field: 'briefId', target: 'creative-briefs:brief', onDelete: 'cascade' }, { field: 'mediaAssetId', target: 'media:asset', onDelete: 'cascade' }],
+});
 
 const nowIso = (): string => new Date().toISOString();
 
@@ -522,7 +526,7 @@ export async function renderForBrief(tenantId: string, orgId: string, actor: str
     mediaAssetId = merged.assetId;
   } else {
     await assertOrgCapacity(tenantId, orgId, bytes.length);
-    const stored = await mediaStorage.put(tenantId, { contentBase64: b64, contentType });
+    const stored = await mediaStorage.put(tenantId, { contentBase64: b64, contentType, owner: { orgId } }); // ADR 1211 D4 — the library row's org
     const asset = await createAsset({
       tenantId, orgId,
       name: cleanString(`${brief.title} — ${template.templateId}${animate ? ' (animated)' : ''}`, 200),
@@ -766,4 +770,10 @@ export async function storeReelRender(args: {
   };
   await persistUnderCap(record);
   return record;
+}
+
+/** ADR 1170 P2 — the read twin of `tombstoneRenderActors`: the tenant's renders,
+ *  over the same prefix and tenant check. Read only. */
+export async function listRendersForSubjectExport(tenantId: string): Promise<CreativeRender[]> {
+  return (await renders.listByPrefix(`${tenantId}:`)).filter((r) => r.tenantId === tenantId);
 }

@@ -2,6 +2,7 @@
  * Account management routes (P3.6.5).
  *
  *   DELETE /v1/host/openwop-app/account   — hard delete the caller's data
+ *   GET    /host/openwop-app/account/data-export — a copy of the caller's own data (ADR 1170)
  *
  * Hard delete wipes:
  *   - every row owned by the caller's user:* tenant (runs, events,
@@ -51,12 +52,18 @@ import { purgeTenantKanban } from '../host/kanbanService.js';
 import { purgeTenantDurableSurfaces } from '../host/durable/durableQueue.js';
 import { purgeTenantVectors } from '../host/vector/vectorTenantPurge.js';
 import { purgeTenantOverrides } from '../host/featureToggles/service.js';
-import { purgeTenantOwnedWorkflowDefs } from '../host/workflowOwnership.js';
+import { deletableOwnedWorkflowIds, purgeTenantOwnedWorkflowDefs } from '../host/workflowOwnership.js';
 import { deleteRegisteredWorkflow } from '../host/workflowsRegistry.js';
 import { purgeApprovalIndexForTenant } from '../host/approvalService.js';
+import { runTeardownCompare, startTeardownProgress, type TeardownProgressRecorder } from '../host/tenantTeardownWalk.js';
 import { clearActiveWorkspace } from '../host/activeWorkspacePref.js';
 import { callerSubject, personalTenantOf } from '../host/requestSubject.js';
 import { getRetentionHold } from '../host/retentionHold.js';
+import { exportSubject, type SubjectExportResult } from '../host/subjectExport.js';
+import { takeShared } from '../host/sharedRateLimit.js';
+import { completeDsarRequest } from '../host/dsarRequestLog.js';
+import { recordGovernanceDecision } from '../host/governanceDecisionLog.js';
+import { hashSubjectKey } from '../features/consent/consentService.js';
 import {
   sharedWorkspaceMembershipsForSubject,
   countOwners,
@@ -66,11 +73,66 @@ import {
 
 const log = createLogger('routes.account');
 
+/** ADR 1170 — one self-serve export per subject per minute, across every
+ *  instance (the shared counter, ADR 0934; `open` failure posture falls back to a
+ *  per-process window). A brake on an expensive read, not a security boundary:
+ *  the export only ever returns the caller's own data. */
+const SELF_EXPORT_WINDOW_S = 60;
+/** The whole request's budget. Workspaces still unread when it runs out are
+ *  listed as `skipped` so the person can export again for the rest (review). */
+const SELF_EXPORT_DEADLINE_MS = 60_000;
+/** At most this many workspaces per export, personal first (review). */
+const SELF_EXPORT_MAX_WORKSPACES = 25;
+
 export function registerAccountRoutes(app: Express, deps: { storage: Storage }): void {
+  // ADR 1170 — self-serve right of access. The caller's own data in their
+  // personal workspace and in every shared workspace they belong to, one JSON
+  // download. Unlike the admin export, it may read several tenants: the key is
+  // the AUTHENTICATED caller, never a caller-supplied one, and each tenant's
+  // exporters return only rows that are the caller's own. Read-only.
+  app.get('/host/openwop-app/account/data-export', async (req, res, next) => {
+    try {
+      const personal = personalTenantOf(req);
+      const subject = callerSubject(req);
+      if (!personal || !personal.startsWith('user:') || !subject) {
+        throw new OpenwopError('unauthenticated', 'A data export needs a signed-in user.', 401);
+      }
+      const now = Date.now();
+      const take = await takeShared({ scope: 'account.data-export', key: subject, limit: 1, windowS: SELF_EXPORT_WINDOW_S, failure: 'open' });
+      if (!take.allowed) {
+        res.setHeader('Retry-After', String(take.retryAfterS));
+        throw new OpenwopError('rate_limited', 'You exported your data a moment ago. Try again shortly.', 429, { retryAfterS: take.retryAfterS });
+      }
+      const shared = await sharedWorkspaceMembershipsForSubject(subject, personal);
+      const allTenants = [personal, ...new Set(shared.map((m) => m.tenantId).filter((t) => t !== personal))];
+      const tenants = allTenants.slice(0, SELF_EXPORT_MAX_WORKSPACES);
+      const skipped: string[] = allTenants.slice(SELF_EXPORT_MAX_WORKSPACES);
+      const deadline = now + SELF_EXPORT_DEADLINE_MS;
+      const workspaces: Array<{ tenantId: string; name: string | null; personal: boolean; export: SubjectExportResult }> = [];
+      for (const tenantId of tenants) {
+        if (Date.now() >= deadline) { skipped.push(tenantId); continue; }
+        const result = await exportSubject(tenantId, subject);
+        workspaces.push({ tenantId, name: tenantId === personal ? null : ((await getWorkspace(tenantId))?.name ?? null), personal: tenantId === personal, export: result });
+        await completeDsarRequest({ tenantId, kind: 'access', subjectKey: subject, channel: 'self', ok: result.failed === 0, rows: result.rowCount, failed: result.failed });
+        void recordGovernanceDecision({
+          tenantId, kind: 'access', outcome: 'allow', reason: 'subject_export_self', subject: hashSubjectKey(tenantId, subject),
+          detail: { rowCount: result.rowCount, failed: result.failed, failedExporters: result.failedExporters },
+        });
+      }
+      const failed = workspaces.reduce((n, w) => n + w.export.failed, 0) + skipped.length;
+      res.setHeader('Content-Disposition', `attachment; filename="openwop-data-export-${new Date(now).toISOString().slice(0, 10)}.json"`);
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(200).json({ version: 1, generatedAt: new Date(now).toISOString(), ok: failed === 0, failed, workspaces, ...(skipped.length ? { skippedWorkspaces: skipped } : {}) });
+    } catch (err) { next(err); }
+  });
+
   app.delete('/host/openwop-app/account', async (req, res, next) => {
     // Set once step (2) below has disabled the caller's row; the catch at the
     // end re-enables it on ANY later failure (revocation or wipe).
     let disabled: { userId: string; prevStatus: UserStatus; epoch: number } | null = null;
+    // ADR 1191 — the teardown's progress record (the step reached, with times),
+    // so a delete that crashes mid-way can be seen. Never fails the delete.
+    let progress: TeardownProgressRecorder | null = null;
     try {
       // ADR 0015: "delete my account" wipes the caller's PERSONAL tenant — NOT
       // `req.tenantId`, which is the ACTIVE workspace and may be a shared `ws:`
@@ -203,11 +265,15 @@ export function registerAccountRoutes(app: Express, deps: { storage: Storage }):
       // ADR 0697 follow-up — see `eraseTenantOwnedUsage`: the introspection
       // inside `deleteAllTenantData` matches `tenant_id` EXACTLY, so this
       // tenant's participants' hashed usage buckets are invisible to it.
+      progress = await startTeardownProgress(deps.storage, tenantId, 'account');
       await eraseTenantOwnedUsage(deps.storage, tenantId);
+      await progress.step('usage-buckets');
       const counts = await deps.storage.deleteAllTenantData(tenantId);
+      await progress.step('sql-tables');
       // Drop in-process plaintext cache entries — the rows are already
       // gone via the cascade above; we only need to invalidate caches.
       clearTenantSecretCache(tenantId);
+      await progress.step('secret-cache');
 
       // ADR 0284 — the host-extension half. `deleteAllTenantData` covers the SQL
       // engine tables; the tenant's BUSINESS data (CRM, commerce, boards, agents,
@@ -217,6 +283,7 @@ export function registerAccountRoutes(app: Express, deps: { storage: Storage }):
       // derivable only via their board), so they must cascade board→card
       // BEFORE the generic walk deletes the board rows and strands them.
       const kanban = await purgeTenantKanban(tenantId);
+      await progress.step('kanban');
 
       // ADR 0473 (grade-data D1) — the tenant's authored workflow DEFINITIONS
       // live under `wfreg:` (no JSON tenantId), outside every generic walk;
@@ -224,13 +291,22 @@ export function registerAccountRoutes(app: Express, deps: { storage: Storage }):
       // MUST run before the hostext purge below deletes the ownership rows
       // this reads. Defs shared with another tenant (dual-ownership edge) are
       // kept; this tenant's ownership rows are removed either way.
+      // ADR 1191 grade fix W3WF-3 — the ids this purge will delete, read first,
+      // so the compare can probe their `wfreg:` rows afterwards. Best-effort.
+      const ownedWorkflowIds = await deletableOwnedWorkflowIds(tenantId).catch(() => undefined);
       const ownedDefs = await purgeTenantOwnedWorkflowDefs(tenantId, deleteRegisteredWorkflow);
+      await progress.step('owned-workflow-defs');
 
       // ADR 0473 (grade-data D2) — the approvals (tenant, status) index rows
       // carry no JSON tenantId either; the tenant is their key prefix.
       const approvalIx = await purgeApprovalIndexForTenant(tenantId);
+      await progress.step('approval-index');
 
-      const hostExt = await purgeTenantHostExt(tenantId);
+      const purgedNamespaces: string[] = [];
+      // ADR 1191 review M3 — each purged namespace is also a heartbeat, so a long
+      // hostext walk does not read as stalled (throttled to one write per 30 s).
+      const hostExt = await purgeTenantHostExt(tenantId, { onPurged: (ns) => { purgedNamespaces.push(ns); progress?.heartbeat(); } });
+      await progress.step('hostext');
 
       // GRADE-DATA 2026-07-17 (ADR 0395 batch) — the DURABLE bus/queue keyspace
       // (`hostsurf:*`) embeds the tenant but sits OUTSIDE the `hostext:` walk;
@@ -238,6 +314,7 @@ export function registerAccountRoutes(app: Express, deps: { storage: Storage }):
       // Best-effort: a host without the durable backend bound has nothing here.
       let durableSurfaceRows = 0;
       try { durableSurfaceRows = await purgeTenantDurableSurfaces(tenantId); } catch { /* durable backend unbound */ }
+      await progress.step('durable-surfaces');
 
       // KB-2 — the VECTOR MIRROR. `deleteAllTenantData` enumerates tables whose column
       // is literally `tenant_id`; `host_vectors` names it `tenant`, so the pgvector
@@ -251,6 +328,7 @@ export function registerAccountRoutes(app: Express, deps: { storage: Storage }):
       if (vectors.failed.length > 0) {
         log.error('account-delete: vector mirror not fully reclaimed', { tenantId, backends: vectors.failed });
       }
+      await progress.step('vectors');
 
       // GRADE-DATA 2026-07-19 (ADR 0434 P4) — the active-workspace preference is
       // keyed by SUBJECT, not tenant, so every tenant-scoped purge above walks
@@ -259,12 +337,14 @@ export function registerAccountRoutes(app: Express, deps: { storage: Storage }):
       // fail-closes on the membership re-check), but it is still the deleted
       // user's data and must not persist.
       if (subject) await clearActiveWorkspace(subject);
+      await progress.step('active-workspace');
 
       // ADR 0292 — strip this tenant's per-tenant feature-toggle overrides. Those
       // live INSIDE the shared, toggle-id-keyed config rows (not tenant-owned
       // rows), so `purgeTenantHostExt`'s tenant walk can't reach them; without
       // this they linger forever (e.g. everything `provision-demo` enabled).
       const toggleOverrides = await purgeTenantOverrides(tenantId);
+      await progress.step('toggle-overrides');
 
       // Cascade-remove the caller from every shared workspace they belong to.
       // `deleteMember` enforces the ≥1-owner invariant atomically; the pre-check
@@ -287,6 +367,7 @@ export function registerAccountRoutes(app: Express, deps: { storage: Storage }):
           throw e;
         }
       }
+      await progress.step('memberships');
 
       await deps.storage.appendAudit({
         timestamp: new Date().toISOString(),
@@ -301,6 +382,17 @@ export function registerAccountRoutes(app: Express, deps: { storage: Storage }):
         // told `{deleted:true}` either way.
         payload: { ...counts, hostExtRows: hostExt.deleted, hostExtGhostRows: hostExt.ghostRows, hostExtCollections: hostExt.collections, membershipsRemoved, vectorRows: vectors.purged, vectorBackends: vectors.backends, vectorBackendsFailed: vectors.failed, stripeSubscriptionsCanceled: billing.canceled.length, stripeSubscriptionsAlreadyEnded: billing.alreadyEnded.length, stripeSubscriptionsUnknown: billing.unknownToStripe.length },
       });
+
+      // ADR 1191 — the teardown finished: drop its progress record, then compare
+      // what is left against the catalog's generated plan, in the background.
+      // Compare mode only: it reads, never deletes, and never fails this delete.
+      // Review H1: `done()` closes the recorder and `progress` is cleared, so a
+      // throw from anything below (the erased event, the reply) can never
+      // re-mark a finished teardown as `failed`.
+      const ran = [...progress.ran];
+      await progress.done();
+      progress = null;
+      runTeardownCompare(deps.storage, tenantId, { lane: 'account', steps: ran, hostextNamespaces: purgedNamespaces, ghostRows: hostExt.ghostRows, ...(ownedWorkflowIds ? { ownedWorkflowIds } : {}) });
 
       // ADR 0617 D1 — only when the wipe actually removed the row: an `erased`
       // event for a row that still exists would be a false claim. Delivery is
@@ -333,6 +425,8 @@ export function registerAccountRoutes(app: Express, deps: { storage: Storage }):
       // one step (2) wrote; an admin's later change is left alone. A row the
       // wipe already removed has nothing to restore: the next sign-in
       // provisions a new one, and the delete can be retried.
+      // ADR 1191 — a teardown that started and threw keeps its record, `failed`.
+      if (progress) await progress.failed();
       if (disabled) {
         const d = disabled;
         await bumpSessionEpoch(d.userId, (row) => (row.status === 'disabled' && sessionEpochOf(row) === d.epoch ? { ...row, status: d.prevStatus } : row))

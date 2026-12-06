@@ -24,6 +24,7 @@
  * leaked orphan is recoverable, a dangling public logo is not).
  */
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { storeMediaAsset, deleteMediaAsset } from './inMemorySurfaces.js';
 import { MIME_SIGNATURES } from './allowedUploadMime.js';
 
@@ -39,6 +40,9 @@ const DURABLE_TTL_SECONDS = 100 * 365 * 24 * 60 * 60;
 /** slot → the live copy's storage token, so replacement can free the old copy. */
 interface BrandAssetSlotRow { slot: BrandAssetSlot; token: string }
 const slots = new DurableCollection<BrandAssetSlotRow>('brand:asset-slot', (r) => r.slot);
+declareCollection('brand:asset-slot', { // ADR 1169 P2
+  owner: 'host', description: 'The storage token of the live copy of one app-brand asset slot (mark, lockup, favicon) in the reserved host:brand media scope, so a replacement can free the old copy', tenantKey: 'host-global', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per slot, replaced when the slot is republished' },
+});
 
 /** Declared type → its magic-byte signature check: the shared map's raster
  *  entries (PDF is not a brand asset). SVG is deliberately absent. */
@@ -84,6 +88,7 @@ export async function publishBrandAsset(
   }
 
   const stored = await storeMediaAsset(HOST_BRAND_TENANT, {
+    owner: { orgId: null, why: 'system:brand' }, // ADR 1211 D4 — host bytes no org owns
     contentBase64: bytes.toString('base64'), // re-encoded: normalized, whitespace-free
     contentType,
     ttlSeconds: DURABLE_TTL_SECONDS,

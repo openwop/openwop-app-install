@@ -138,6 +138,7 @@ describe('ADR 0324 §2 — the realtime bridge threads the acting user + convers
   });
 
   it('the OpenAI sideband threads the session OPENER as the acting user — also while a tool call runs delegated', async () => {
+    await bindable('conv-sb-1'); // ADR 1169 RI-12 — the bound conversation is re-checked
     const s: SidebandSession = { callId: 'rtc_parity', tenantId: 'default', authority: ALLOW_AUTHORITY, agentId: PARITY_AGENT, conversationId: 'conv-sb-1', userId: 'user-sideband-1' };
     const out = await handleSidebandEvent(s, { type: 'response.function_call_arguments.done', name: CAPTURE_TOOL, call_id: 'fc_p1', arguments: '{}' });
     expect(JSON.stringify(out[0])).toContain('captured-ok');
@@ -145,14 +146,23 @@ describe('ADR 0324 §2 — the realtime bridge threads the acting user + convers
   });
 });
 
+/** A conversation a realtime session may bind: it exists (an unowned meta is visible). */
+async function bindable(conversationId: string): Promise<void> {
+  if (await hostExtStorage().getChatSession('default', conversationId)) return;
+  const now = new Date().toISOString();
+  await hostExtStorage().createChatSession({ sessionId: conversationId, tenantId: 'default', title: 'Parity', createdAt: now, updatedAt: now, messageCount: 0 });
+}
+
 describe('ADR 0324 §3 — the identity is HOST-bound, never the client body', () => {
   it('the session registry round-trips the mint-time binding (and still rejects cross-tenant)', async () => {
+    await bindable('conv-bound-1'); // ADR 1169 RI-12 — the bound conversation is re-checked
     const id = issueRealtimeSession('default', PARITY_AGENT, { userId: 'user-bound-1', conversationId: 'conv-bound-1', personalTenant: 'user:pt-bound-1' });
     await expect(resolveRealtimeSession(id, 'default')).resolves.toEqual({ agentId: PARITY_AGENT, userId: 'user-bound-1', conversationId: 'conv-bound-1', personalTenant: 'user:pt-bound-1' });
     await expect(resolveRealtimeSession(id, 'other-tenant')).resolves.toBeNull();
   });
 
   it('CS-VX-1 — a resolve on a NON-minting instance recovers the binding from the durable row', async () => {
+    await bindable('conv-xinst-2');
     const id = issueRealtimeSession('default', PARITY_AGENT, { userId: 'user-xinst-2', conversationId: 'conv-xinst-2' });
     // The persist is fire-and-forget: wait for the durable row itself, not a fixed 25 ms.
     // (Resolve-then-evict on each poll keeps every attempt on the durable path.)

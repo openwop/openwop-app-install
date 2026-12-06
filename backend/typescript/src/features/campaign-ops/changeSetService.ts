@@ -7,6 +7,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { contentHashOf } from './contentHash.js';
 import { adapterFor } from './adapters/registry.js';
@@ -21,9 +22,15 @@ const changeSets = new DurableCollection<ChangeSet>(
   undefined,
   (c) => c.tenantId,
 );
+declareCollection('campaign-ops:changeset', { // ADR 1169 P2
+  owner: 'campaign-ops', description: 'A proposed change set for a change request: per asset constrained edits with source and target hashes, status, model, idempotency key and the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'never deleted outside the demo seed; a losing duplicate deletes its own row' },
+});
 /** One change set per idempotency key: a fork or a retried node returns the first. */
 interface KeyClaim { tenantId: string; key: string; changeSetId: string }
 const keyClaims = new DurableCollection<KeyClaim>('campaign-ops:changeset-key', (k) => `${k.tenantId}::${k.key}`, undefined, (k) => k.tenantId);
+declareCollection('campaign-ops:changeset-key', { // ADR 1169 P2
+  owner: 'campaign-ops', description: 'The claim of one idempotency key by the change set it created', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'never deleted outside the demo seed' },
+});
 
 const nowIso = (): string => new Date().toISOString();
 
@@ -146,7 +153,7 @@ export async function proposeChangeSet(input: {
 /** Status moves by CAS. Returns null when the change set is not in `from`. */
 export async function transitionChangeSet(
   tenantId: string, orgId: string, changeSetId: string, from: readonly ChangeSetStatus[], to: ChangeSetStatus,
-  extra: Partial<Pick<ChangeSet, 'staleReason'>> = {},
+  extra: Partial<Pick<ChangeSet, 'staleReason' | 'rejectedAs'>> = {},
 ): Promise<ChangeSet | null> {
   const cur = await getChangeSet(tenantId, orgId, changeSetId);
   if (!cur || !from.includes(cur.status)) return null;
@@ -184,6 +191,22 @@ export async function purgeChangeSetsForOrg(tenantId: string, orgId: string): Pr
   for (const c of await listChangeSets(tenantId, orgId)) {
     await keyClaims.delete(`${tenantId}::${c.idempotencyKey}`);
     if (await changeSets.delete(`${tenantId}::${orgId}::${c.changeSetId}`)) n++;
+  }
+  return n;
+}
+
+/** ADR 1170 P2 — read half of `eraseChangeSetCreators`. Never the idempotency key. Read only. */
+export async function changeSetsCreatedBy(tenantId: string, forms: ReadonlySet<string>): Promise<Array<{ orgId: string; changeSetId: string; requestId: string; status: string; createdAt: string }>> {
+  return (await changeSets.listForTenantIndexed(tenantId))
+    .filter((c) => c.tenantId === tenantId && forms.has(c.createdBy))
+    .map((c) => ({ orgId: c.orgId, changeSetId: c.changeSetId, requestId: c.requestId, status: c.status, createdAt: c.createdAt }));
+}
+
+/** Data A+ assessment (catalog batch 5 gaps) — redact an erased member's id; rows stay. */
+export async function eraseChangeSetCreators(tenantId: string, forms: ReadonlySet<string>, tombstone: string): Promise<number> {
+  let n = 0;
+  for (const c of await changeSets.listForTenantIndexed(tenantId)) {
+    if (c.tenantId === tenantId && forms.has(c.createdBy)) { await changeSets.put({ ...c, createdBy: tombstone }); n += 1; }
   }
   return n;
 }

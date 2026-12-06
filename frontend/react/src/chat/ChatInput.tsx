@@ -38,6 +38,7 @@ import { MicIcon, ActivityIcon, SendIcon, StopIcon, PaperclipIcon, PlusIcon, XIc
 import { Menu } from '../ui/Menu.js';
 import { announce } from '../ui/announce.js';
 import {
+  type UploadOwner,
   fileToContentPart,
   attachmentRejectionReason,
   isImageMime,
@@ -89,6 +90,22 @@ interface PendingFile {
   isImage: boolean;
   /** Object URL for an image thumbnail; revoked on remove/submit. */
   previewUrl?: string;
+}
+
+/**
+ * ADR 1197 P4 — files that go to a LANE's own store instead of the model (the
+ * collaborator portal). The lane owns the limits and their copy: the composer
+ * refuses a file the lane refuses before anything is sent, and hands the picked
+ * `File`s to `onSend` untouched (no inline parts, no member media upload).
+ */
+export interface ComposerFileLane {
+  /** The file picker's `accept`. */
+  accept: string;
+  /** The limits in a sentence: the attach button's title, and shown while files are picked. */
+  hint: string;
+  /** Why `file` cannot be picked, given how many already are; null to accept it. */
+  refuse: (file: File, alreadyPicked: number) => string | null;
+  onSend: (text: string, files: File[]) => void;
 }
 
 interface Props {
@@ -157,8 +174,14 @@ interface Props {
   draftKey?: string;
   /** ADR 1099 P4 — plain text only (the collaborator portal): no `/` and `@`
    *  pickers, no sigil chips, no attachments, no hand-off hint. Those reach the
-   *  viewer's OWN workspace, which an outsider lane must never offer. */
+   *  viewer's OWN workspace, which an outsider lane must never offer. The one
+   *  exception is `fileLane` (ADR 1197 P4): files that go to the lane's store. */
   plainText?: boolean;
+  /** ADR 1211 D5.2 — the conversation's org/project, sent with an uploaded
+   *  attachment so its bytes are read by the conversation's people. */
+  uploadOwner?: UploadOwner | undefined;
+  /** ADR 1197 P4 — with `plainText`, the one attach control, for the lane's files. */
+  fileLane?: ComposerFileLane;
 }
 
 export function ChatInput({
@@ -179,6 +202,8 @@ export function ChatInput({
   draftKey,
   seed,
   plainText = false,
+  uploadOwner,
+  fileLane,
 }: Props): JSX.Element {
   const { t } = useTranslation('chat');
   // CHAT-7/A11Y-8 — surface the live-voice PHASE. The visible word rides the
@@ -347,7 +372,7 @@ export function ChatInput({
     const accepted: PendingFile[] = [];
     let firstReason: string | null = null;
     for (const file of Array.from(files)) {
-      const reason = attachmentRejectionReason(file);
+      const reason = fileLane ? fileLane.refuse(file, pendingFiles.length + accepted.length) : attachmentRejectionReason(file);
       if (reason) { firstReason ??= reason; continue; }
       const isImage = isImageMime(mimeOf(file));
       accepted.push({
@@ -377,6 +402,16 @@ export function ChatInput({
   async function submit(): Promise<void> {
     if (disabled) return;
     if (!text.trim() && !pendingAudio && pendingFiles.length === 0) return;
+    if (fileLane) {
+      // The lane stores the files itself; nothing becomes a model part here.
+      markSubmittingComposer(liveSink);
+      fileLane.onSend(text.trim(), pendingFiles.map((pf) => pf.file));
+      setText('');
+      if (draftKey) writeDraft(draftKey, '');
+      clearPendingFiles(pendingFiles);
+      setAttachError(null);
+      return;
+    }
     const attachments: ContentPart[] = [];
     if (pendingAudio) {
       const dataBase64 = await blobToBase64(pendingAudio.audio.blob);
@@ -391,7 +426,7 @@ export function ChatInput({
     // the send and surface the error rather than silently dropping the file.
     try {
       for (const pf of pendingFiles) {
-        attachments.push(await fileToContentPart(pf.file));
+        attachments.push(await fileToContentPart(pf.file, uploadOwner));
       }
     } catch (err) {
       setAttachError(err instanceof Error ? err.message : t('attachmentFailed'));
@@ -573,7 +608,8 @@ export function ChatInput({
         </div>
       )}
       {/* ADR 0768 D2 — say it in text, not only in a hover title on a warning icon. */}
-      {pendingFiles.some((pf) => (pf.isImage && supportsImageInput === false) || (pf.file.type === 'application/pdf' && supportsPdfInput === false)) ? (
+      {fileLane && pendingFiles.length > 0 ? <p className="chatinput-attach-note">{fileLane.hint}</p> : null}
+      {!fileLane && pendingFiles.some((pf) => (pf.isImage && supportsImageInput === false) || (pf.file.type === 'application/pdf' && supportsPdfInput === false)) ? (
         <p className="chatinput-attach-note">
           <AlertIcon size={12} /> {t('attachUnreadableNote')}
         </p>
@@ -582,9 +618,9 @@ export function ChatInput({
         <div className="u-flex u-wrap u-gap-1-5 u-mb-1-5">
           {pendingFiles.map((pf) => {
             const isPdf = pf.file.type === 'application/pdf';
-            const cantSend =
+            const cantSend = !fileLane && (
               (pf.isImage && supportsImageInput === false) ||
-              (isPdf && supportsPdfInput === false);
+              (isPdf && supportsPdfInput === false));
             return (
               <div
                 key={pf.id}
@@ -634,7 +670,7 @@ export function ChatInput({
         ref={fileInputRef}
         type="file"
         multiple
-        accept={ATTACHMENT_ACCEPT}
+        accept={fileLane ? fileLane.accept : ATTACHMENT_ACCEPT}
         onChange={(e) => { addFiles(e.target.files); e.target.value = ''; }}
         className="u-hidden"
         aria-hidden="true"
@@ -670,7 +706,18 @@ export function ChatInput({
           spellCheck={false}
           className="chatinput-textarea"
         />
-        {plainText ? null : narrowComposer ? (
+        {plainText ? (fileLane ? (
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={disabled}
+            title={fileLane.hint}
+            aria-label={t('attachFile')}
+            className="chatinput-attach-btn"
+          >
+            <PaperclipIcon size={18} />
+          </button>
+        ) : null) : narrowComposer ? (
           // ADR 0768 P6 — on a narrow composer the chips would squeeze the text
           // area to nothing; the same four actions live behind the `+` menu.
           <Menu

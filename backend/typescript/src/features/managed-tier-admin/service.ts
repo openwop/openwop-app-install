@@ -7,6 +7,8 @@
  * within the core memo's window. No redeploy.
  */
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
+import { declarePiiFields } from '../../host/dataClassification.js';
 import { OpenwopError } from '../../types.js';
 import {
   describeManagedTierProviders,
@@ -21,6 +23,11 @@ import {
 import type { ManagedTierConfig, ManagedTierView } from './types.js';
 
 const store = new DurableCollection<ManagedTierConfig>('managed-tier', (c) => c.id);
+declareCollection('managed-tier', { // ADR 1169 P2
+  owner: 'managed-tier-admin', description: 'The singleton free-tier setting: managed provider, model, daily token cap and the super admin who last saved it', tenantKey: 'host-global', pii: ['updatedBy'], erasure: 'tenant-only', retention: { kind: 'permanent', reason: 'host configuration singleton, overwritten in place' },
+});
+// Census wave G — declared so the census sees it. Host-global operator config: a tenant-scoped DSAR must not rewrite it (subjectErasure.ts, WF-TWIN-3), so no eraser reaches it; REVIEWED_EXEMPT in the census (user decision 2026-11-30).
+declarePiiFields('managed-tier', ['updatedBy'], { maskGloballyByFieldName: false });
 const SINGLETON_ID = 'default' as const;
 
 /** The model-id shape the chat binding accepts: no spaces or control characters. */

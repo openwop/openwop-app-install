@@ -17,6 +17,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { OpenwopError } from '../../../types.js';
 import { cleanString, cleanOpaqueToken } from '../../../host/boundedStrings.js';
 import { getCompany } from '../../crm/crmEntitiesService.js';
@@ -55,7 +56,13 @@ export interface Outlet {
 const MAX = { name: 160, tier: 60, address: 240, perOrgDealers: 2000, perDealerOutlets: 500 } as const;
 
 const dealers = new DurableCollection<Dealer>('dealers:dealer', (d) => d.dealerId, validateDealer, (d) => d.tenantId);
+declareCollection('dealers:dealer', { // ADR 1169 P2
+  owner: 'dealers', description: 'One dealer in an org dealer network: the CRM company it references, name, tier, status and an optional territory', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'business record, kept until the dealer is deleted' }, references: [{ field: 'companyId', target: 'crm:company', onDelete: 'keep' }, { field: 'territoryId', target: 'crm:territory', onDelete: 'unlink' }],
+});
 const outlets = new DurableCollection<Outlet>('dealers:outlet', (o) => o.outletId, validateOutlet, (o) => o.tenantId);
+declareCollection('dealers:outlet', { // ADR 1169 P2
+  owner: 'dealers', description: 'One retail outlet owned by a dealer: name, business address, coordinates and status', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'business record, kept until the outlet or its dealer is deleted' }, references: [{ field: 'dealerId', target: 'dealers:dealer', onDelete: 'cascade' }],
+});
 
 const nowIso = (): string => new Date().toISOString();
 const scoped = <T extends { tenantId: string; orgId: string }>(rows: T[], tenantId: string, orgId: string): T[] =>
@@ -209,6 +216,19 @@ export async function updateOutlet(tenantId: string, orgId: string, outletId: st
 export async function deleteOutlet(tenantId: string, orgId: string, outletId: string): Promise<void> {
   await getOutlet(tenantId, orgId, outletId); // 404 + IDOR
   await outlets.delete(outletId);
+}
+
+/** ADR 1169 — clear `territoryId` on this org's dealers that point at a deleted
+ *  territory (it is optional; clearing is what an update to empty does). */
+export async function unlinkDealersFromTerritories(tenantId: string, orgId: string, territoryIds: readonly string[]): Promise<number> {
+  const gone = new Set(territoryIds);
+  let n = 0;
+  for (const d of scoped(await dealers.listForTenantIndexed(tenantId), tenantId, orgId).filter((d) => d.territoryId !== undefined && gone.has(d.territoryId))) {
+    const { territoryId: _dropped, ...rest } = d;
+    await dealers.put({ ...rest, updatedAt: nowIso() });
+    n += 1;
+  }
+  return n;
 }
 
 /** Suspend every active dealer that references a now-deleted CRM company

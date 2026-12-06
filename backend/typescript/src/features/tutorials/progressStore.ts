@@ -28,7 +28,10 @@
  * asserts the registration exists and actually deletes.
  */
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 
 export interface TutorialProgressRecord {
   key: string;
@@ -55,6 +58,9 @@ const progress = new DurableCollection<TutorialProgressRecord>(
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('tutorial-progress', { // ADR 1169 P2
+  owner: 'tutorials', description: 'The completed step ids of one user on one tutorial', tenantKey: 'indexed', pii: ['userId', 'key'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the learner is erased' },
+});
 
 /** Deterministic key ⇒ the upsert is idempotent and a retry cannot duplicate. */
 const keyOf = (tenantId: string, userId: string, tutorialId: string): string =>
@@ -186,12 +192,34 @@ export async function putTutorialProgress(input: {
  * discipline in the module docblock.
  */
 export async function eraseTutorialProgressForSubject(tenantId: string, subjectKey: string): Promise<void> {
-  const rows = (await progress.listByPrefix(prefixOf(tenantId, subjectKey)))
-    .filter((r) => r.tenantId === tenantId && r.userId === subjectKey);
-  for (const row of rows) await progress.delete(row.key);
+  if (!tenantId || !subjectKey) return;
+  // CAT-11 — every spelling of the key: a row written under `user:<id>` is the
+  // same person's, and lives under that spelling's key prefix.
+  for (const form of subjectKeyForms(subjectKey).forms) {
+    const rows = (await progress.listByPrefix(prefixOf(tenantId, form)))
+      .filter((r) => r.tenantId === tenantId && r.userId === form);
+    for (const row of rows) await progress.delete(row.key);
+  }
 }
 
 registerSubjectEraser(eraseTutorialProgressForSubject);
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseTutorialProgressForSubject`,
+ * matched the SAME way (each key form's prefix, then the `userId` field).
+ *  - `tutorialProgress`: tutorial id, completed step ids, last update. Read only.
+ */
+export async function exportTutorialProgressForSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const rows: TutorialProgressRecord[] = [];
+  for (const form of subjectKeyForms(subjectKey).forms) {
+    rows.push(...(await progress.listByPrefix(prefixOf(tenantId, form))).filter((r) => r.tenantId === tenantId && r.userId === form));
+  }
+  const out = rows
+    .map((r) => ({ tutorialId: r.tutorialId, userId: r.userId, completedStepIds: r.completedStepIds, updatedAt: r.updatedAt }));
+  return out.length ? { tutorialProgress: out } : {};
+}
+registerSubjectExporter(exportTutorialProgressForSubject, { mirrors: ['eraseTutorialProgressForSubject'] });
 
 /** Test-only. */
 export async function __clearTutorialProgressForTests(): Promise<void> {

@@ -221,6 +221,12 @@ describe('ADR 1099 D10 — portal sections', () => {
     const f = await firm();
     const c = await collaborator(f);
     const other = await collaborator(f);
+    // The budget is a FIXED window aligned to the wall-clock minute
+    // (`takeShared`, windowS 60). 121 reads that straddle a minute boundary start
+    // a fresh window and the 121st is a 200: that reddened the smash-merge gate
+    // on main 9e6174c54 under load. Start the burst early in a window instead.
+    const intoWindow = Date.now() % 60_000;
+    if (intoWindow > 45_000) await new Promise((r) => setTimeout(r, 60_000 - intoWindow + 50));
     for (let i = 0; i < 120; i += 1) expect((await c.person.get(READ(c.grantId, 'test-adopter.dates'))).status).toBe(200);
     expect((await c.person.get(READ(c.grantId, 'test-adopter.dates'))).status).toBe(429);
     expect((await c.person.get(LIST(c.grantId))).status).toBe(429);

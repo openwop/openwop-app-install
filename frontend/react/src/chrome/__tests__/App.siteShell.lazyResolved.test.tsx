@@ -18,6 +18,12 @@ const h = vi.hoisted(() => {
   };
   const unexpected: string[] = [];
   const fetch = vi.fn(async (input: RequestInfo | URL): Promise<Response> => {
+    // ADR 1213 D1 — the shared site header reads the PUBLIC site nav (published
+    // pages, blog, docs) and the capabilities document (the demo-chrome probe):
+    // session-free reads, admitted here as an empty, non-demo site.
+    if (/\/host\/openwop-app\/public\/host-site\/|\/\.well-known\/openwop/.test(String(input))) {
+      return new Response(JSON.stringify({ error: 'not_found' }), { status: 404, headers: { 'content-type': 'application/json' } });
+    }
     unexpected.push(String(input));
     throw new Error('Unadmitted site-shell fixture transport');
   });

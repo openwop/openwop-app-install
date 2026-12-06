@@ -13,6 +13,7 @@
 
 import { randomBytes } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
 import { getRosterEntry } from '../../host/rosterService.js';
@@ -31,6 +32,10 @@ import type { AccessLevel } from '../../host/subjectAccess.js';
 import type { Subject } from '../../host/subject.js';
 import type { BoardContextValue } from '../../host/boardContextResolver.js';
 import { createLogger } from '../../observability/logger.js';
+import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
+import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
+import { reattributeSubjectActors, exportRowsNamingSubject } from '../../host/subjectActorReattribution.js';
 
 const log = createLogger('features.advisory-board');
 
@@ -60,6 +65,10 @@ const LIMITS = {
 } as const;
 
 const boards = new DurableCollection<AdvisoryBoard>('advisory:board', (b) => `${b.tenantId}:${b.boardId}`);
+declareCollection('advisory:board', { // ADR 1169 P2
+  owner: 'advisory-board', description: 'An advisory board: name, handle, ordered advisor roster ids, moderator, context refs, shared-knowledge kinds, visibility, persona kind with its living-persona acknowledgement, turn policy and the creating user', tenantKey: 'id-prefix', pii: ['createdBy', 'livingPersonaAckBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the owner deletes the board' },
+  references: [{ field: 'advisors', target: 'roster', onDelete: 'unlink' }, { field: 'moderatorRosterId', target: 'roster', onDelete: 'unlink' }, { field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }, { field: 'contextRefs', target: 'strategy:record', onDelete: 'keep' }, { field: 'contextRefs', target: 'projects:project', onDelete: 'keep' }],
+});
 
 const now = (): string => new Date().toISOString();
 const shortId = (): string => randomBytes(5).toString('hex');
@@ -863,3 +872,38 @@ export async function getBoardByHandle(
   if (!b) throw new OpenwopError('not_found', 'Board not found.', 404, { handle });
   return projectBoard(b);
 }
+
+// ── CAT-11 (ADR 1169/1170) — subject erasure and access export ──────────────
+// A board is the workspace's simulation configuration, so erasure RE-ATTRIBUTES
+// rather than deletes: `createdBy` and `livingPersonaAckBy` that hold a spelling
+// of the subject's key become `ERASED_USER_REF`. The living-persona
+// acknowledgement itself (`livingPersonaAck`, `livingPersonaAckAt`) is kept: it
+// is the compliance record that someone acknowledged the board, now without
+// naming who. A private board whose owner is erased can no longer be edited by
+// anyone (the owner check never matches the tombstone); a workspace admin can
+// still delete it, and tenant teardown reclaims it.
+const BOARD_ACTOR_FIELDS = ['createdBy', 'livingPersonaAckBy'] as const;
+const boardIdOf = (b: AdvisoryBoard): string => `${b.tenantId}:${b.boardId}`;
+
+export async function eraseAdvisoryBoardSubject(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
+  if (!tenantId || !subjectKey) return { rowsTouched: 0 };
+  const rows = (await boards.listByPrefix(`${tenantId}:`)).filter((b) => b.tenantId === tenantId);
+  return { rowsTouched: await reattributeSubjectActors(boards, boardIdOf, rows, BOARD_ACTOR_FIELDS, subjectKeyForms(subjectKey).forms, 'advisory:board') };
+}
+registerSubjectEraser(eraseAdvisoryBoardSubject);
+
+/** ADR 1170 — the mirror of `eraseAdvisoryBoardSubject`: boards the person
+ *  created or acknowledged (name, handle, visibility, persona kind, when). The
+ *  roster, context refs and turn policy are workspace configuration and are
+ *  left out. Read only. */
+export async function exportAdvisoryBoardSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const rows = (await boards.listByPrefix(`${tenantId}:`)).filter((b) => b.tenantId === tenantId);
+  const out = exportRowsNamingSubject(rows, BOARD_ACTOR_FIELDS, subjectKeyForms(subjectKey).forms, (b) => ({
+    boardId: b.boardId, name: b.name, handle: b.handle, visibility: b.visibility, personaKind: b.personaKind,
+    createdBy: b.createdBy, ...(b.livingPersonaAckBy !== undefined ? { livingPersonaAckBy: b.livingPersonaAckBy, livingPersonaAckAt: b.livingPersonaAckAt } : {}),
+    createdAt: b.createdAt, updatedAt: b.updatedAt,
+  }));
+  return out.length ? { advisoryBoards: out } : {};
+}
+registerSubjectExporter(exportAdvisoryBoardSubject, { mirrors: ['eraseAdvisoryBoardSubject'] });

@@ -210,8 +210,10 @@ export interface ReallocationPlanDto {
   expiresAt: string;
 }
 export type ApplyReallocationOutcome = 'applied' | 'partial' | 'rejected' | 'withdrawn' | 'expired' | 'requires_approval' | 'in_progress';
-export async function listReallocations(orgId: string): Promise<ReallocationPlanDto[]> {
-  const r = await asJson<{ plans: ReallocationPlanDto[] }>(await fetch(`${base}/reallocations?orgId=${encodeURIComponent(orgId)}`, fetchOpts({ headers: authedHeaders() })), 'reallocations');
+/** `campaignId` (ADR 1154 D7) keeps only the plans made for that one campaign. */
+export async function listReallocations(orgId: string, campaignId?: string): Promise<ReallocationPlanDto[]> {
+  const q = `orgId=${encodeURIComponent(orgId)}${campaignId ? `&campaignId=${encodeURIComponent(campaignId)}` : ''}`;
+  const r = await asJson<{ plans: ReallocationPlanDto[] }>(await fetch(`${base}/reallocations?${q}`, fetchOpts({ headers: authedHeaders() })), 'reallocations');
   return r.plans;
 }
 export async function applyReallocationPlan(orgId: string, planId: string): Promise<{ outcome: ApplyReallocationOutcome; plan: ReallocationPlanDto }> {

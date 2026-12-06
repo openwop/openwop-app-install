@@ -32,7 +32,7 @@ import { renderForBrief } from '../src/features/creative-briefs/render/renderSer
 import { recordVerdict, FIDELITY_RULESET_VERSION } from '../src/host/creativeFidelity/index.js';
 import { createTemplate } from '../src/features/email/emailService.js';
 import { createPage, listVersions, offerSeedVersion } from '../src/features/cms/cmsService.js';
-import { deleteCampaign, eraseCampaignAuthor, getCampaign, mutateCampaign } from '../src/features/campaign-orchestration/campaignService.js';
+import { deleteCampaign, eraseCampaignAuthor, getCampaign, listCampaignVersions, mutateCampaign } from '../src/features/campaign-orchestration/campaignService.js';
 import { hostExtStorage } from '../src/host/hostExtPersistence.js';
 import {
   createVariantSet, deleteVariantSetsForCampaign, eraseVariantSetAuthor, reviseVariantSet, variantSetHash, listVariantSets, listVariantSetVersions,
@@ -113,7 +113,7 @@ describe('ADR 0946 P0 — VariantSet routes', () => {
   it('commits legacy media bytes rather than an opaque storage address', async () => {
     const { owner, tenantId, orgId, campaign } = await setup();
     const contentBase64 = Buffer.from('legacy image bytes').toString('base64');
-    const stored = await mediaStorage.put(tenantId, { contentBase64, contentType: 'image/png' });
+    const stored = await mediaStorage.put(tenantId, { owner: { orgId: tenantId }, contentBase64, contentType: 'image/png' });
     const asset = await createAsset({ tenantId, orgId, name: 'legacy.png', contentType: 'image/png', ...stored, uploadedBy: 'u' });
     const r = await owner.call<SetRes>('POST', path(campaign.id), {
       concepts: CONCEPTS, members: [{ conceptId: 'c1', channel: 'meta.feed', kind: 'image', ref: { mediaAssetId: asset.assetId } }],
@@ -429,7 +429,9 @@ describe('ADR 0946 P0 — subject erasure', () => {
       return captured;
     });
     try {
-      expect(await eraseCampaignAuthor(tenantId, new Set([userId]), ERASED_USER_REF)).toBe(0);
+      // Census wave F (2026-11-27, user decision): the campaign's version snapshot (one, from
+      // setup) is kept and its `actor` tombstoned too, so it counts as a row touched.
+      expect(await eraseCampaignAuthor(tenantId, new Set([userId]), ERASED_USER_REF), 'the version snapshot only; the retired campaign is not restored').toBe(1);
       expect(raced).toBe(true);
       expect(await getCampaign(tenantId, campaign.id)).toBeNull();
       const raw = await storage.kvGet(`hostext:campaign-orchestration:campaign:${tenantId}::${campaign.id}`);
@@ -451,7 +453,9 @@ describe('ADR 0946 P0 — subject erasure', () => {
       return captured;
     });
     try {
-      expect(await eraseCampaignAuthor(tenantId, new Set([userId]), ERASED_USER_REF)).toBe(1);
+      // Census wave F (2026-11-27, user decision): the campaign's version snapshot (one, from
+      // setup) is kept and its `actor` tombstoned too, so it counts as a row touched.
+      expect(await eraseCampaignAuthor(tenantId, new Set([userId]), ERASED_USER_REF), 'the campaign and its version snapshot').toBe(2);
       expect(raced).toBe(true);
       expect(await getCampaign(tenantId, campaign.id)).toMatchObject({ name: 'Concurrent edit', version: 7, createdBy: ERASED_USER_REF });
     } finally { fault.mockRestore(); }
@@ -510,8 +514,11 @@ describe('ADR 0946 P0 — subject erasure', () => {
     expect(versions.map((v) => v.createdBy)).toEqual([ERASED_USER_REF, ERASED_USER_REF]);
     expect(versions[1].hash).toBe(v1.hash);
     expect((await eraseCampaignVariantSetSubject('other-tenant', 'user:erase-me')).rowsTouched).toBe(0);
-    // The campaign's author.
-    expect((await eraseCampaignVariantSetSubject(tenantId, userId)).rowsTouched).toBe(1);
+    // The campaign's author, plus (census wave F) the actor on the campaign's v1
+    // snapshot (the create writes one): two rows.
+    expect((await listCampaignVersions(tenantId, campaign.id)).map((v) => v.actor)).toEqual([userId]);
+    expect((await eraseCampaignVariantSetSubject(tenantId, userId)).rowsTouched).toBe(2);
     expect((await getCampaign(tenantId, campaign.id))?.createdBy).toBe(ERASED_USER_REF);
+    expect((await listCampaignVersions(tenantId, campaign.id)).map((v) => v.actor)).toEqual([ERASED_USER_REF]);
   });
 });

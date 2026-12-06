@@ -20,6 +20,7 @@ import { registerKanbanErasure } from './kanbanService.js';
 import { registerCanvasErasure } from './canvasSurface.js';
 import { registerSchedulingErasure } from './schedulingService.js';
 import { registerTwinErasure } from './twinService.js';
+import { registerDsarRequestLogErasure } from './dsarRequestLog.js';
 import { registerAccessControlErasure } from './accessControlService.js';
 import { registerOperatorAccessErasure } from './operatorAccess.js';
 import { registerWorkspaceJoinErasure } from './workspaceJoinLedger.js';
@@ -55,6 +56,7 @@ import { registerApplyGrantErasure } from './applyGrant.js';
 import { registerSubjectLinkErasure } from './auth/subjectLinkService.js';
 import { registerAutonomyPolicyErasure } from './autonomyPolicy/erasure.js';
 import { registerSiteBrandErasure } from './siteBrand.js';
+import { registerOperatorAttributionErasure } from './operatorAttributionErasure.js';
 
 /** Register every host-owned store's DSAR subject-eraser (idempotent). */
 export function registerHostSubjectErasers(): void {
@@ -69,6 +71,7 @@ export function registerHostSubjectErasers(): void {
   registerCanvasErasure();
   registerSchedulingErasure();
   registerTwinErasure();
+  registerDsarRequestLogErasure();
   registerAccessControlErasure();
   registerOperatorAccessErasure(); // ADR 0910 — operator activation ledger
   // ADR 0684 §7 — the auto-join ledger is subject-keyed (ADR 0464 §2.1).
@@ -106,4 +109,5 @@ export function registerHostSubjectErasers(): void {
   registerRelayDeliveryLogLifecycle(); // ADR 1043 RELAY-LOG-RETENTION-1 — delivery-log rows for a contact id (DELETED) + its 7-day age-out
   registerRelayOutboundRetention(); // ADR 1043 CHAN-F12 — undelivered relay egress ages out at the device token's lifetime
   registerFeatureToggleErasure(); // ADR 0464 §9 CHAN-F19 #12 — the subject leaves every beta cohort (host-global); `updatedBy` redacted
+  registerOperatorAttributionErasure(); // ADR 1169/1170 CAT-10 — ten host config stores' actor fields re-attributed; the active-workspace pref deleted
 }

@@ -17,7 +17,10 @@ import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
 import i18n from '../i18n/index.js';
 import { getFormatLocale } from '../i18n/format.js';
-import { BuildingIcon, EyeIcon, GlobeIcon, LogOutIcon, TrashIcon, UserIcon } from '../ui/icons/index.js';
+import { BuildingIcon, DownloadIcon, EyeIcon, GlobeIcon, LogOutIcon, TrashIcon, UserIcon } from '../ui/icons/index.js';
+import { toast } from '../ui/toast.js';
+import { announce } from '../ui/announce.js';
+import { downloadMyData } from './downloadMyData.js';
 import { localeOptionCount } from '../i18n/LanguageSwitcher.js';
 import { publishAccountPresence } from './accountPresence.js';
 import { refreshBackendSession, setBackendSessionUser, useBackendSession } from './backendSession.js';
@@ -28,6 +31,7 @@ import {
   useHardSignOutReason,
 } from './hardSignOut.js';
 import { useAuth } from './useAuth.js';
+import { sweepPersonalStorage } from '../platform/storage.js';
 import { finalizeFirebaseSession } from './finalizeSession.js';
 import { reloadIntoSession } from './reloadIntoSession.js';
 import { beginInPageSignIn, isShellIdentity } from './shellIdentity.js';
@@ -147,6 +151,7 @@ export function SignInButton() {
   const [error, setError] = useState<string | null>(null);
   const [pendingLink, setPendingLink] = useState<PendingLink | null>(null);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [exporting, setExporting] = useState(false);
   // Accessibility preferences live in the account menu (moved from the Sidebar
   // footer); the modal reuses the shared A11yPrefsFields (one store, one UI).
   const [a11yOpen, setA11yOpen] = useState(false);
@@ -401,6 +406,42 @@ export function SignInButton() {
                   {t('common:language')}
                 </button>
               )}
+              <button
+                className="account-menu-item"
+                role="menuitem"
+                type="button"
+                // aria-disabled, not disabled: a natively disabled button drops
+                // focus to <body>, so the "Preparing…" label would never be read
+                // and arrow keys would restart the menu (UX review).
+                aria-disabled={exporting}
+                onClick={async () => {
+                  if (exporting) return;
+                  setExporting(true);
+                  // The label swap on the focused item is not reliably spoken,
+                  // so say it once through the shared polite region (DMD-2).
+                  announce(t('downloadMyDataPreparing'));
+                  try {
+                    const r = await downloadMyData();
+                    if (r.ok) {
+                      if (r.complete) toast.success(t('downloadMyDataDone'));
+                      else toast.error(t('downloadMyDataPartial')); // carries an instruction, so it persists
+                      setMenuOpen(false);
+                      restoreFocusToTrigger();
+                    } else if (r.reason === 'throttled') {
+                      toast.info(t('downloadMyDataThrottled', { count: r.retryAfterS }));
+                    } else {
+                      toast.error(t('downloadMyDataFailed'));
+                    }
+                  } catch {
+                    toast.error(t('downloadMyDataFailed'));
+                  } finally {
+                    setExporting(false);
+                  }
+                }}
+              >
+                <span className="account-menu-item-icon" aria-hidden><DownloadIcon size={16} /></span>
+                {exporting ? t('downloadMyDataPreparing') : t('downloadMyData')}
+              </button>
             </>
           ) : null}
           <button
@@ -412,6 +453,9 @@ export function SignInButton() {
               await signOut().catch(() => {});
               await logout();
               setBackendSessionUser(null);
+              // ADR 1171 — sign-out removes server-backed caches; browser-only data
+              // (prompts, drafts, open tabs) stays, scoped to its owner.
+              sweepPersonalStorage();
               setMenuOpen(false);
             }}
             type="button"

@@ -1,6 +1,6 @@
 # ADR 0924 — Campaign ops: version-bound approval and the client approver portal
 
-Status: Accepted — P0 implemented (change-set PR); P1 client portal implemented (client-portal PR); P2a quorum groundwork implemented (#6177); P2c verified emailed links implemented (`feat/adr0924-p2c-verified-links`); P2b (`client_and_agency`) pending
+Status: implemented — P0 implemented (change-set PR); P1 client portal implemented (client-portal PR); P2a quorum groundwork implemented (#6177); P2c verified emailed links implemented (#6286); P2b (`client_and_agency`) implemented (`feat/adr0924-p2b-client-and-agency`)
 
 Program: agency campaign operations (ADRs 0921–0928). PRD features **F6**
 (version-bound approval) and **F2** (client approver role and portal). Depends on
@@ -426,7 +426,8 @@ expressible scope today; that is a follow-up `comments:write` scope in
 | P1 | campaign-ops client-portal PR (follows #5022 and #5026) | `test/campaign-ops-client-portal.test.ts` (10, sabotage ×9); frontend `operationsPage.test.tsx`, `publicApprovalView.test.tsx` |
 | P1 on ADR 0958 | `feat/0958-p1` (ADR 0958 P1) | the approver and link moved onto ADR 0958 grants; `test/adr0958-p1-link-only.test.ts` (8) |
 | P2a (= ADR 0942 P3b core) | #6177 (`9f55407501`) | `test/adr0924-p2a-compile-per-party.test.ts`, `test/adr0924-p2a-vote-ledger.test.ts`, `test/adr0924-p2a-change-set-votes.test.ts`; regression: `campaign-ops-approval-execution`, `campaign-ops-client-portal`, `adr0958-p1-link-only`, `approval-quorum`, `quorum-review`, `approval-sla-hitl`, `adr0942-p4-sla-notify`, `adr0942-p2-autonomy-gate` |
-| P2c | #6286 (`feat/adr0924-p2c-verified-links`) | `test/adr0924-p2c-verified-links.test.ts` (10); regression: `campaign-ops-client-portal`, `adr0958-p1-link-only`, `adr1141-share-link-recipient-verification`, `adr0957-p2-report-links`; frontend `publicApprovalView.test.tsx` |
+| P2c | #6286 (`5ea847222b`) | `test/adr0924-p2c-verified-links.test.ts` (10); regression: `campaign-ops-client-portal`, `adr0958-p1-link-only`, `adr1141-share-link-recipient-verification`, `adr0957-p2-report-links`; frontend `publicApprovalView.test.tsx` |
+| P2b | `feat/adr0924-p2b-client-and-agency` | `test/adr0924-p2b-client-and-agency.test.ts` (15); P2a C1 moved there (correction note); regression: the P2a three, P2c, `campaign-ops-client-portal`, `adr0958-p1-link-only`, `approval-quorum`, `quorum-review`, subject erasure; frontend `publicApprovalView.test.tsx` (corrected: "Request changes" needs a comment; `pending`) |
 
 ### As built — P2a (2026-11-20, pending gate)
 
@@ -548,4 +549,71 @@ Not in this step, and why:
 - **Residual closed by the user's decision:** binding used to depend on the
   agency keeping a code lane, so removing it would quietly bring back unbound
   links. `verifiedLinksSince` makes that a refusal instead (see above).
+
+### As built — P2b (2026-11-26)
+
+Review § 8 row 4. What landed:
+- **The mode.** `ApprovalPolicyMode` gains `client_and_agency`. Switching a client
+  to it needs the portal on, at least one active client approver, and a working
+  one-time-code lane (`shareCodeMailReady`), else 409 `verification_unavailable`:
+  its links are always recipient-bound (C3.1), with no copy fallback.
+- **One compiler (Q5).** `changeSetApproverSpec` maps the mode to an ADR 0942
+  `ApproverSpec`, and `compileApproverSpec` turns it into the row's policy: agency
+  roles `owner`/`admin`/`editor` (min 1), the client approver (min 1),
+  `requiredApprovals: 2`, `rejectionPolicy: 'any'`, delegation off, and the 14-day
+  expiry (Q1), tracked by the SLA sweep. `agency` and `client` keep their
+  single-decision rows and map to no spec. A custom role holding
+  `approvals:respond` does not vote for the agency on a two-party row: the
+  compiler needs named roles (ADR 0942 D10.1).
+- **The policy is frozen into the row.** A policy change closes every open review
+  of that client (`policy_changed`: the row is rejected, the change set goes
+  `stale` with that reason, its links and grants go, its votes are cleared). A
+  vote or a link send on a row whose shape no longer matches the client (two-party
+  exactly when the client is `client_and_agency`) closes that review the same way
+  and answers 409 `policy_changed`, so a path that changes the policy without the
+  route cannot leave a review counting votes under rules nobody chose.
+- **Who writes the change.** The agency voter, whichever party votes last. Their
+  approve needs `workspace:write` on the client org as well as
+  `approvals:respond` (403 `cannot_write`); the re-check at completion drops an
+  agency vote that lost either, and the finalize checks the writer once more (409
+  `writer_unavailable`). The link sender is only a courier on a two-party row, so
+  the `agencyStandInRefusal` check is not applied to the client's vote there, and
+  any agency approver may send the links, the proposer included.
+- **Sole agency approver (Q4, user decision).** A requester who is the only agency
+  approver may cast the agency vote, in their own session (H5 already refuses an
+  API or delegated key), never for a change whose request came from an outside
+  agent (`via.protocol: 'mcp'`), and every such vote is audited
+  `approval.sole-admin`.
+- **Request changes (Q2).** The portal's reject is "Request changes" and needs a
+  comment (400 `comment_required`, checked after the link resolves, so a dead
+  link still answers the uniform 404). The change set records
+  `rejectedAs: 'changes_requested'`.
+- **C3.3.** On a `client_and_agency` client, adding, removing, suspending or
+  reactivating a client approver is audited (`approvers.changed`) and notified to
+  the client org's other admins (`host:members:manage`), not to the person who
+  made the change. The notice names the client, not the approver.
+- **M3.** A client approver's erasure (ADR 0958 collaborator hook) runs the host's
+  universal decider walk for `client-approver:<id>` on this kind, which redacts the
+  row's `decidedBy` and `note`, and the ledger eraser, which redacts the vote's
+  `reviewerRef` and `reason`. The decider is the match key the P2c note asked for:
+  erasing the proposer never wipes the client's comment. The kind's redactor keeps
+  `textFields: []`.
+- **L2.** A per-party gate's progress names each party's approvals (`parties`) on
+  the review projection and on a vote's `pending` result. The review card shows
+  "Agency approved" or "Waiting for the client"; the change card says "Approved for
+  the agency. The client still needs to approve."; the portal says nothing is
+  changed until the agency approves.
+
+Corrections found while building:
+- **P2a's C1 case moved.** It seeded a two-party row on a `client`-policy client.
+  Under the frozen policy that is, correctly, a closed review, so the claim moved
+  unchanged to the P2b file, on a real `client_and_agency` client.
+- **The portal could not show `pending`.** P2a let the server answer it, and the
+  page rendered it as the rejected state. It now has its own message.
+
+Residuals, stated:
+- The agency still controls who the approver record names (C3 residual). The
+  defences are the audit, the C3.3 notice to the other admins and the visible
+  approver email, until ADR 0958 signed-in stakeholders. In a one-admin agency
+  nobody else is told.
 

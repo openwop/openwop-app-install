@@ -11,12 +11,14 @@
  */
 
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { createLogger } from '../../observability/logger.js';
 import { registerJob, deleteJob, getJob, listJobs, validateCadence, type ScheduledJob } from '../../host/schedulingService.js';
 import { deleteSubscription, listSubscriptions, setSubscriptionState } from '../../host/triggerBridgeService.js';
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 import type { SubjectEraseReport } from '../../host/subjectErasure.js';
+import type { SubjectExportSections } from '../../host/subjectExport.js';
 import { legacyPrincipalOf } from '../users/usersService.js';
 import { WEEKLY_VARIANCE_ID } from './metaWorkflows.js';
 import { OpenwopError } from '../../types.js';
@@ -68,6 +70,9 @@ export interface InsightsSuiteConfig {
 }
 
 const configs = new DurableCollection<InsightsSuiteConfig>('insights:config', (c) => c.tenantId);
+declareCollection('insights:config', { // ADR 1169 P2
+  owner: 'insights-suite', description: 'The one insights suite setting of a tenant: the principal the weekly run acts as, business unit, weekly schedule, BigQuery project and the anniversary trigger switch', tenantKey: 'id-prefix', pii: ['principalUserId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per tenant, overwritten in place; deleted by subject erasure of its principal' },
+});
 
 /** A stored row in today's shape: the legacy `businessUnits[0]` becomes
  *  `businessUnit`, which is what the schedule always actually ran. */
@@ -316,14 +321,21 @@ async function restoreJob(jobId: string, prior: ScheduledJob | null, tenantId: s
  * someone else (reachable only if a rollback above failed) is not reached here.
  * The host scheduler eraser reaches it, by its owner and `actingUserId`.
  */
-export async function eraseInsightsSuiteSubject(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
-  if (!tenantId || !subjectKey) return { rowsTouched: 0 };
+/** The suite config when it runs as this subject (the forms the scheduler eraser
+ *  matches, plus the home-tenant legacy principal alias), else null. Shared by the
+ *  eraser and its export mirror so the two cannot drift. */
+async function suiteConfigOfSubject(tenantId: string, subjectKey: string): Promise<InsightsSuiteConfig | null> {
   const c = await configs.get(tenantId);
-  if (!c) return { rowsTouched: 0 };
+  if (!c) return null;
   const forms = new Set(subjectKeyForms(subjectKey).forms);
   const legacy = await legacyPrincipalOf(tenantId, subjectKey);
   if (legacy && !('ambiguous' in legacy)) forms.add(legacy.principalId);
-  if (!forms.has(c.principalUserId)) return { rowsTouched: 0 };
+  return forms.has(c.principalUserId) ? c : null;
+}
+
+export async function eraseInsightsSuiteSubject(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
+  if (!tenantId || !subjectKey) return { rowsTouched: 0 };
+  if (!(await suiteConfigOfSubject(tenantId, subjectKey))) return { rowsTouched: 0 };
   let rowsTouched = 0;
   for (const job of await listJobs(tenantId)) {
     if (job.jobId.startsWith(weeklyPrefixFor(tenantId)) && await deleteJob(job.jobId)) rowsTouched++;
@@ -334,6 +346,25 @@ export async function eraseInsightsSuiteSubject(tenantId: string, subjectKey: st
   await configs.delete(tenantId);
   rowsTouched++;
   return { rowsTouched };
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseInsightsSuiteSubject`, matched
+ * the SAME way (`suiteConfigOfSubject`):
+ *  - `insightsSuite`: the suite settings that run as the person (business unit,
+ *    weekly schedule, BigQuery project, anniversary switch).
+ *  - `insightsSuiteSchedules`: the ids of the weekly jobs and anniversary
+ *    subscriptions the eraser deletes with it.
+ * Read only.
+ */
+export async function exportInsightsSuiteSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const c = await suiteConfigOfSubject(tenantId, subjectKey);
+  if (!c) return {};
+  const schedules: { kind: 'weekly-job' | 'anniversary-subscription'; id: string }[] = [];
+  for (const job of await listJobs(tenantId)) if (job.jobId.startsWith(weeklyPrefixFor(tenantId))) schedules.push({ kind: 'weekly-job', id: job.jobId });
+  for (const sub of await listSubscriptions(tenantId)) if (sub.subscriptionId.startsWith(anniversaryPrefixFor(tenantId))) schedules.push({ kind: 'anniversary-subscription', id: sub.subscriptionId });
+  return { insightsSuite: [normalizeStored(c)], ...(schedules.length ? { insightsSuiteSchedules: schedules } : {}) };
 }
 
 /**

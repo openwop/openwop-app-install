@@ -43,6 +43,7 @@
 import { createHash } from 'node:crypto';
 import { OpenwopError } from '../../../types.js';
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { resolveToggle } from '../../../host/featureToggles/service.js';
 import { takeShared } from '../../../host/sharedRateLimit.js';
 import { assertOrgScope } from '../../../host/accessControlService.js';
@@ -82,6 +83,9 @@ const reportLinks = new DurableCollection<ReportLinkRecord>(
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('campaign-ops:report-link', { // ADR 1169 P2
+  owner: 'campaign-ops', description: 'The record of a client report link sent to one collaborator: grant, sending member and send time', tenantKey: 'indexed', pii: ['collaboratorId', 'createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'deleted when the link is dropped or its collaborator is erased' },
+});
 
 // Byte-identical to the sharing lane's own 404.
 const notFound = (): OpenwopError => new OpenwopError('not_found', 'Shared link not found.', 404, {});
@@ -288,6 +292,14 @@ export async function dropReportLinksOfCollaborator(c: Pick<ExternalCollaborator
   const rows = await linksOf(c.tenantId, c.orgId, (r) => r.collaboratorId === c.collaboratorId);
   for (const r of rows) await dropLink(r);
   return rows.length;
+}
+
+/** ADR 1170 P2 — read half of `eraseReportLinkSenders` (the recipient masked as
+ *  `other-participant`). Never the grant. Read only. */
+export async function reportLinksSentBy(tenantId: string, forms: ReadonlySet<string>): Promise<Array<{ orgId: string; reportId: string; collaboratorId: string; sentAt: string }>> {
+  return (await reportLinks.listForTenantIndexed(tenantId))
+    .filter((r) => r.tenantId === tenantId && forms.has(r.createdBy))
+    .map((r) => ({ orgId: r.orgId, reportId: r.reportId, collaboratorId: forms.has(r.collaboratorId) ? r.collaboratorId : 'other-participant', sentAt: r.sentAt }));
 }
 
 /** ADR 0464 — the member who sent a link is tombstoned on their erasure. A

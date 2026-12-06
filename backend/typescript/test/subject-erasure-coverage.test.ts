@@ -58,10 +58,29 @@ const ERASED = new Map<string, string>([
   ['job-search:apply-grant', 'eraseSubjectApplyGrants — the grant is DELETED, not redacted (ADR 0541): it is standing authority to act on a named person\'s behalf, and a tombstone that still authorises anything is worse than useless. Matches on subjectId AND grantedBy, since the authoriser is also a person who must not be left named on a live authority record.'],
   ['job-search:submission-claim', 'eraseSubjectApplyGrants — DELETED. A claim exists only to stop a duplicate application for a subject; once that subject is erased here it has nothing left to protect.'],
   ['approval', 'store-level eraser walks pending+resolved rows applying the ADR 0464 §2.3 per-kind redactor registry (approvalService.eraseApprovalSubject); feature kinds register their redactors on it'],
-  ['compensation:obligation', 'eraseCompensationSubject — the free-text `reason` is REDACTED, the row is KEPT (compensationLedger). Deleting it would erase the audit fact RFC 0151 §E requires, and worse: removing an UNRESOLVED obligation makes compensationStatusForRun report `completed` for a run whose unwind never finished. `reason` is the only subject-bearing field — the rest are ids, one-way digests, ordinals and enums. Tenant-scoped, since an obligation belongs to a run and a run belongs to a tenant, not to a user.'],
+  ['compensation:obligation', 'eraseCompensationSubject — the free-text `reason` is REDACTED, the row is KEPT (compensationLedger). Deleting it would erase the audit fact RFC 0151 §E requires, and worse: removing an UNRESOLVED obligation makes compensationStatusForRun report `completed` for a run whose unwind never finished. CORRECTED (ADR 1169/1170 CAT-10): this said `reason` was the only subject-bearing field; `startedBy` (the starter principal) and `compensationInput` (the recorded inverse input) can name the person too. `startedBy` naming the subject is re-attributed to `user:[erased]`, and a SETTLED obligation\'s input strings that mention them become `[erased]`; an open one keeps its input, which the owed inverse still needs.'],
   ['approval:delegation', 'eraseDelegationsForSubject — fromSubject/toSubject/createdBy/reason redacted (approvalDelegations)'],
   ['approval:teams-delivery', 'eraseTeamsDeliveryForSubject — userId/chatId delivery rows deleted (teamsApprovalDelivery)'],
-  ['review:decision', 'eraseReviewDecisionsForSubject — reviewerRef/actedBy/reason redacted; tenantId added to rows (frozen keyRef documented) so the eraser can reach them (reviewDecisionLedger)'],
+  ['review:decision', 'eraseReviewDecisionsForSubject — reviewerRef/actedBy/reason redacted; tenantId added to rows so the eraser can reach them (reviewDecisionLedger). CORRECTED (ADR 1169/1170 CAT-10): the "frozen keyRef" kept the raw id in the keyRef field and the storage key; it is now an `erased:<sha256(gate, ref)>` digest and the row is re-keyed (one distinct vote per voter, tally unchanged)'],
+  // ADR 1169/1170 CAT-10 — moved from REVIEWED_EXEMPT. "Operator audit attribution,
+  // purged on tenant teardown" held only for a DELETED workspace; a person erased
+  // from a live one stayed named. One eraser (host/operatorAttributionErasure.ts),
+  // each leg at its owning module. `host:headlessAiDefault` was listed as
+  // "no-subject" although its row carries `updatedBy`.
+  ['agent-toolallowlist-override', 'eraseOperatorAttributionSubject — `updatedBy` naming the subject → `[erased]`; the free-text `note` redacted when they wrote it or it mentions them; the override is KEPT'],
+  ['governance:policy', 'eraseOperatorAttributionSubject — `updatedByUserId` → `[erased]`; the policy is KEPT'],
+  ['custom-domains:domain', 'eraseOperatorAttributionSubject — `createdBy` → `[erased]` by CAS; the domain (live routing) is KEPT'],
+  ['hostevent:binding', 'eraseOperatorAttributionSubject — `createdBy` → `[erased]`; the binding is KEPT and its fires get the narrowest org scope (fail closed)'],
+  ['host:headlessAiDefault', 'eraseOperatorAttributionSubject — `updatedBy` → `[erased]`; the default is KEPT'],
+  ['a2a:task', 'eraseOperatorAttributionSubject — `principalId` naming the subject → `[erased]` by CAS; the task (run state) is KEPT'],
+  ['pack-revocation', 'eraseOperatorAttributionSubject — `revokedBy` → `[erased]`, host-global; the revocation itself must SURVIVE erasure (ADR 0555: deleting it would re-enable code believed compromised), so only the attribution goes'],
+  ['pack-tombstone', 'eraseOperatorAttributionSubject — `tombstonedBy` → `[erased]`, host-global; the tombstone is KEPT'],
+  ['site-config', 'eraseOperatorAttributionSubject — `updatedBy` → `[erased]` on the host-global singleton'],
+  ['workspaces:active-pref', 'eraseOperatorAttributionSubject — the row IS the subject\'s preference (keyed by their id) and is DELETED for every key form; the next session mints into the personal tenant'],
+  // ADR 1169/1170 CAT-9 — the 14-day sweep does NOT suffice here: the
+  // `ct:from-artifact:` reopen-dedup rows are exempt from it and live as long as
+  // their canvas, and `idemCreate` serves the cached view back.
+  ['canvas:idem', 'eraseSubjectCanvas — every cached canvas view of the tenant gets the same redaction as the canvas row (`ownerSubject` user id and `metadata.producedBy` → `[erased]`)'],
   // ADR 0666 D2 — this value said only "subject-authored notes DELETED for the subject", which
   // became incomplete the moment erasure started purging the recall NAMESPACE: dispatch
   // turn-summaries live in the same namespace and are NOT subject-authored notes, and they were
@@ -98,6 +117,7 @@ const ERASED = new Map<string, string>([
   // The map's values are never asserted against source (`:283` checks only key
   // presence), so the string was unpoliced prose in the file an auditor reads to
   // decide whether a store is covered — and it described the wrong disposal.
+  ['dsar:request', 'ADR 1178 — the data-subject request log: the subject key is DROPPED (row kept as proof the request was answered, tenant-salted hash only) by eraseSubjectDsarRequests'],
   ['twin-grant', 'grant rows DELETED outright — a twin grant is the subject\'s OWN consent record and carries no one else\'s personal data (twinService eraser); agent-profile twin.userId/linkedBy covered by agentProfileService eraser'],
   ['subject-knowledge', 'subject-scoped binding rows deleted (subjectKnowledge eraser)'],
   ['workflow-proposal-autoapprove', 'createdBy-owned auto-approve policies DELETED on erasure (the pair reverts to manual — fail-safe; workflowProposalPolicy eraser, ADR 0473 store)'],
@@ -150,6 +170,7 @@ const REVIEWED_EXEMPT = new Map<string, Exemption>([
   // ADR 1122 P1 — what each public grantor last made public: `{ grantor, surface, id,
   // tenantId, tokens[] }`; the id is a page or SEO row id, never a person.
   ['asset:grantor', { reason: 'ADR 1122 P1 public-asset grantor record — a surface name, a page/SEO row id, the tenantId and the asset tokens it shows; no subject, actor or content', tenantTeardownClaim: true }],
+  ['asset:scope-backfill', { reason: 'ADR 1211 D6 owner-backfill progress — one host-global row: a cursor over media byte keys and pass counts; no subject, actor or content' }],
   ['asset:grant', { reason: 'ADR 1122 D2.2 public-asset grant index — an asset token, its tenantId and the ids of the public surfaces that reference it; no subject, actor or content', tenantTeardownClaim: true }],
   // ADR 0993 D5 — the ONE tenant layer of the RFC 0028 prompt store (moved here
   // from features/proposals, namespace name kept). A row is `{ tenant, template,
@@ -196,6 +217,7 @@ const REVIEWED_EXEMPT = new Map<string, Exemption>([
   // ADR 0821 D6 — the per-(tenant, UTC month) plan run counter.
   ['runs:plan-month-count', { reason: 'ADR 0821 D6 per-(tenant, month) workflow-run counter for the plan limit — a single integer per tenant-month, no subject identifier; purged on ADR 0284 tenant teardown (tenantOf)', tenantTeardownClaim: true }],
   // Strategy §8 — paywall funnel counters, the ADR 0512 nav-counts posture.
+  ['user-agent-deleted-retry', { reason: 'no-subject: RI-13 retry ledger for a failed user-agent deleted cascade (ADR 1161/1169) — tenant id, agent id, attempt count and failure times; no user, actor or free text. Deleted when the cascade succeeds or the agent id is re-created; purged on tenant teardown via the tenant index', tenantTeardownClaim: true }],
   ['paywall:funnel-counts', { reason: 'no-subject: strategy §8 paywall funnel counters — (UTC day, tenant, metric, featureId, bundleId, surface) → count; no user/session/URL identifier, nothing finer than a day; reclaimed by the 90-day kvAgeOut TTL, the internal retention purger, and ADR 0284 tenant teardown via the tenantId field', tenantTeardownClaim: true }],
   // ADR 1099 D5 (P2) — the collaborator-turn day caps: `{ cKey, turns, tenantId,
   // updatedAt }`, keyed `grant:<grantId>:<day>` or `tenant:<tenantId>:<day>`. A count,
@@ -208,6 +230,10 @@ const REVIEWED_EXEMPT = new Map<string, Exemption>([
   // teardown), plus a 30-day kvAgeOut and the collaborator's own clear. Tenant-indexed.
   ['collab:turn:memory', { reason: 'ADR 1099 P3d collaborator conversation — subject is an outside collaborator, erased via the collaborator erase and purge hooks (eraseExternalCollaboratorSubject), not a member SubjectEraser; also aged out after 30 days and clearable by the collaborator', tenantTeardownClaim: true }],
   ['collab:turn:day', { reason: 'ADR 1099 P2 collaborator-turn day counter — a grant or tenant id, a day and a turn count; no subject, message or actor; kvAgeOut deletes it after 2 days' }],
+  ['collab:attachment', { reason: 'ADR 1197 P2 collaborator chat attachment — the subject is an outside collaborator (file name, collaboratorId), erased via the collaborator erase and purge hooks (registerCollabAttachments), not a member SubjectEraser; also aged out 30 days after upload, deleted when the collaborator clears the conversation, and deletable by the collaborator', tenantTeardownClaim: true }],
+  ['collab:attachment-bytes', { reason: 'ADR 1197 P2 attachment bytes — keyed by the attachment row and deleted with it by the same collaborator erase and purge hooks; also aged out 30 days after upload', tenantTeardownClaim: true }],
+  ['collab:attachment-text', { reason: 'ADR 1197 P3 text read from a collaborator attachment — keyed by the attachment row and deleted with it by the same collaborator erase and purge hooks, the conversation clear and the collaborator delete; also aged out 30 days after upload', tenantTeardownClaim: true }],
+  ['collab:attach:day', { reason: 'ADR 1197 P2 attachment day counter — a grant id, a day and a count; no subject, file or actor; kvAgeOut deletes it after 2 days' }],
   ['workflow:spend-day', { reason: 'ADR 0482 per-(tenant, workflow, day) spend counter — counts + alert flags only, no subject content; purged on ADR 0284 tenant teardown', tenantTeardownClaim: true }],
   // ADR 0738 P2 — core Kanban's executable projection stores only tenant-scoped
   // work identity, opaque source/workflow references, state and delivery facts.
@@ -237,12 +263,11 @@ const REVIEWED_EXEMPT = new Map<string, Exemption>([
   ['marketing-content-pages-seed', { reason: 'ADR 0486 follow-up host-global seed-version marker — { id: page slug, version } rows recording which built-in About/Roadmap copy has been ensured at boot; no subject data of any kind (the pages themselves are cms rows, covered by the cms eraser)' }],
   ['cdp:audit-chain', { reason: 'lawful tamper-evident retention — the audit trail must survive the erasure (SEC-4); ADR 0464 §4' }],
   ['runartifact', { reason: 'run-retention lifecycle (ADR 0371 / size ADR 0380) + deleteRun cascade; erased at run granularity, not field redaction' }],
-  ['media:bytes', { reason: 'ephemeral TTL media bytes (expiresAtMs); no durable subject identifier' }],
+  // ADR 1211 D8 — the row now also holds an org id and a project id (`ownerSubject`
+  // is `kind: 'project'` ONLY, never a user or agent); neither names a person.
+  ['media:bytes', { reason: 'TTL media bytes (expiresAtMs) stamped with an owning org id and an optional project id (ADR 1211: project-only owner, never a person); no durable subject identifier' }],
   ['media:asset', { reason: 'ephemeral TTL media bytes (legacy alias); no durable subject identifier' }],
   ['chat:ui-state', { reason: 'id-only (subjectRef) UI state; PII forbidden in value by policy; ADR 0284 tenant-teardown covered', tenantTeardownClaim: true }],
-  ['agent-toolallowlist-override', { reason: 'operator audit attribution (updatedBy); purged on ADR 0284 tenant teardown', tenantTeardownClaim: true }],
-  ['governance:policy', { reason: 'operator audit attribution (updatedByUserId); purged on ADR 0284 tenant teardown', tenantTeardownClaim: true }],
-  ['workspaces:active-pref', { reason: 'membership-lifecycle covered — the active-workspace pref is cleaned when membership ends; no durable PII beyond the subject key' }],
   // ADR 0464 Phase 2 reconciliation — reviewed with the eraser work, not gaps:
   ['access-groups', { reason: 'Group.memberIds are OPAQUE subject keys, not PII; the member rows they point at are redacted in place by the access-members eraser, so group refs stay valid and PII-free' }],
   // ADR 0684 phase 5. The heuristic reports "no obvious subject field" because the
@@ -251,10 +276,7 @@ const REVIEWED_EXEMPT = new Map<string, Exemption>([
   ['access-member-index', { reason: 'ADR 0684 §6a point-read mirror of access-members. It holds the OPAQUE subject key the members eraser deliberately RETAINS ("subject + roles kept, ACL structure must not change"), and nothing else — no name, no email, no free text. Erasing it while the membership survives would make isWorkspaceMember stop answering for a member who still exists: an availability break, not a privacy gain. It is deleted with the membership by deleteMember/rekey, so it never outlives what it mirrors.' }],
   ['collab:snapshot', { reason: 'base64 CRDT state bytes; row carries NO subject-identifier field (canvasId/state/updatedAt only) — subject attribution lives in canvas/canvas:version, which the canvasSurface eraser redacts; rows are canvas-lifecycle-scoped' }],
   ['collab:update', { reason: 'base64 CRDT edit bytes; row carries NO subject-identifier field (updateId/canvasId/update/createdAt) — same ruling as collab:snapshot' }],
-  ['canvas:idem', { reason: 'ephemeral idempotency retry cache (IdemRow); result mirrors canvas rows whose subject fields the canvasSurface eraser redacts at source; purged on ADR 0284 tenant teardown', tenantTeardownClaim: true }],
   // Operator-attribution config artifacts (same shape as governance:policy — AUDIT extension of the lead's ruling).
-  ['custom-domains:domain', { reason: 'operator audit attribution (createdBy) on a tenant domain config; purged on ADR 0284 tenant teardown — AUDIT extension', tenantTeardownClaim: true }],
-  ['hostevent:binding', { reason: 'operator audit attribution (createdBy) on a tenant automation binding; purged on ADR 0284 tenant teardown — AUDIT extension', tenantTeardownClaim: true }],
   ['approval:sla-policy', { reason: 'operator audit attribution (updatedBy) on a tenant SLA config (ADR 0478); purged on ADR 0284 tenant teardown', tenantTeardownClaim: true }],
   ['approval:sla-ladder', { reason: 'no-subject: per-approval rung-fire bookkeeping (approvalId + firedRungs); no subject identifier (ADR 0478)' }],
   // NO-SUBJECT-DATA — config / agent-identity / pointer-index / hash-only / audit-head / seed rows.
@@ -263,7 +285,6 @@ const REVIEWED_EXEMPT = new Map<string, Exemption>([
   // describes it. `principalId` is a REMOTE PEER principal — a cross-host agent
   // identity, not a data subject of this host — and the row is now
   // tenant-bound, which is what makes the teardown claim true.
-  ['a2a:task', { reason: 'no-subject: agent-to-agent task state (taskId/runId/state + the remote PEER principal and protocol version, ADR 0552 P2); the peer principal is a cross-host machine identity, not a data subject; tenant-bound and purged on ADR 0284 tenant teardown', tenantTeardownClaim: true }],
   ['a2a:msgclaim', { reason: 'no-subject: RFC 0150 §A idempotency claim binding (tenant, remote peer principal, A2A messageId) to the task it opened — no content, no human subject; the peer principal is a cross-host machine identity. `tenantId` is denormalized onto the row precisely so ADR 0284 tenant teardown reaches it (ADR 0552 P2)', tenantTeardownClaim: true }],
   ['access-teams', { reason: 'no-subject: org-structure config (team name/description); no subject identifier' }],
   ['access-org-deleted-retry', { reason: 'no-subject: (tenant, deleted orgId, hook id) + attempt counts and timestamps for an org-deleted hook that failed (ADR 1161 D4); no person, no error text; tenant-indexed, so ADR 0284 tenant teardown reaches it', tenantTeardownClaim: true }],
@@ -311,22 +332,11 @@ const REVIEWED_EXEMPT = new Map<string, Exemption>([
   ['example:widget', { reason: 'no-subject: host/examples reference surface; demo widget rows' }],
   ['features-page-seed', { reason: 'no-subject: seed version marker' }],
   ['host:chatByokConfig', { reason: 'no-subject: per-tenant active chat binding (provider/model/credentialRef); deliberately carries NO actor field, unlike its headlessAiDefault sibling — the row is workspace config, so there is no subject to erase' }],
-  ['host:headlessAiDefault', { reason: 'no-subject: per-tenant AI default config (provider/model/credentialRef)' }],
   ['migration', { reason: 'no-subject: migration journey config (workforceId/target/manifest)' }],
   ['orgchart', { reason: 'no-subject: grouping of RFC 0086 ROSTER (agent) members into departments; agent identity, not human subject' }],
-  ['pack-tombstone', { reason: 'no-subject: pack lifecycle tombstone; tombstonedBy operator attribution' }],
-  // ADR 0555 P0. Shape matches pack-tombstone (host-global, no tenant scope,
-  // operator attribution in `revokedBy`), but the retention argument is
-  // stronger and closer to cdp:audit-chain: a revocation is a SAFETY CONTROL,
-  // and erasing the row would re-permit execution of code believed
-  // compromised. So this must survive erasure, not merely be exempt from it.
-  // No tenantTeardownClaim — the row is host-global and has no tenantId for a
-  // tenant-keyed purge to match on.
-  ['pack-revocation', { reason: 'lawful/technical retention — an ADR 0555 pack revocation must SURVIVE erasure (deleting it would re-enable code believed compromised); host-global, no tenant scope, no subject content beyond revokedBy operator attribution' }],
   ['roster', { reason: 'no-subject: agent roster identity (rosterId/persona/agentRef) — excluded agent identity' }],
   ['roster-version', { reason: 'no-subject: one host-wide row holding a random change token (EVID-5); no tenant, user or content' }],
   ['retention-hold', { reason: 'no-subject: operational retention-hold metadata (reason = why a run is held)' }],
-  ['site-config', { reason: 'no-subject: global site config singleton; updatedBy operator attribution' }],
   ['system-site-seed', { reason: 'no-subject: seed version marker' }],
   ['systemsite:docs-seed', { reason: 'no-subject: seed version marker' }],
   ['systemsite:blog-seed', { reason: 'no-subject: seed version marker' }],
@@ -381,6 +391,8 @@ function walk(dir: string): string[] {
  *  silently escape enumeration (grade hardening — the tripwire is the ADR's
  *  structural cure, so its denominator must be regex-gap-free). */
 const STORE_RE = /new DurableCollection(?:<([\s\S]*?)>)?\s*\(\s*['"]([^'"]+)['"]/g;
+/** ADR 1169 — a store built with `defineCollection<RowType>({ name: 'namespace', … })`. */
+const DEFINE_RE = /defineCollection(?:<([\s\S]*?)>)?\s*\(\s*\{\s*name:\s*['"]([^'"]+)['"]/g;
 
 type Decl = { file: string; typeName: string };
 
@@ -390,7 +402,7 @@ function enumerateHostStores(): Map<string, Decl> {
     if (isSeeder(file)) continue;
     const src = readFileSync(file, 'utf8');
     const rel = file.slice(HOST_ROOT.length + 1).split('\\').join('/');
-    for (const m of src.matchAll(STORE_RE)) {
+    for (const m of [...src.matchAll(STORE_RE), ...src.matchAll(DEFINE_RE)]) {
       const typeName = (m[1] ?? '').trim();
       const ns = m[2]!;
       if (!found.has(ns)) found.set(ns, { file: rel, typeName });

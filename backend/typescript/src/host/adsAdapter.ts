@@ -46,6 +46,7 @@ import { resolveMediaAsset } from './inMemorySurfaces.js';
 import { getAssetByIdForTenant } from '../features/media/mediaService.js';
 import { assertCreativePublishable } from './creativePublishGate.js';
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { getGovernancePolicy } from './governanceService.js';
 import { compileApproverSpec } from './autonomyPolicy/compile.js';
 import { enforceCampaignAction, noticeAfterEffect, type EnforceVerdict } from './autonomyPolicy/enforce.js';
@@ -275,6 +276,9 @@ interface AdDispatchRecord {
   adRef?: string;
 }
 const dispatched = new DurableCollection<AdDispatchRecord>('ads:dispatch', (r) => r.idemKey);
+declareCollection('ads:dispatch', { // ADR 1169 P2
+  owner: 'host', description: 'One ad dispatched to an ad platform: the fork-stable idempotency key, platform campaign/ad set/ad ids, brief, campaign, org, budget, ad account and landing URL', tenantKey: 'field', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'idempotency guard against a duplicate paid campaign; past 500 per tenant rows are tombstoned, never deleted' }, references: [{ field: 'briefId', target: 'campaign-brief:brief', onDelete: 'keep' }, { field: 'campaignId', target: 'campaign-orchestration:campaign', onDelete: 'keep' }],
+});
 
 /** CS-DATA-11 — the dispatch ledger is capped per tenant like the program's
  *  other trails (brand audit AUDIT_CAP precedent) — but this collection is NOT
@@ -401,6 +405,9 @@ interface SpendApprovalMapRow {
   launchClaim?: { claimId: string; claimedAt: string; state: 'claimed' | 'completed' };
 }
 const spendApprovals = new DurableCollection<SpendApprovalMapRow>('ads:spend-approval', (r) => r.spendKey);
+declareCollection('ads:spend-approval', { // ADR 1169 P2
+  owner: 'host', description: 'The mapping from one fork-stable ad-spend key to its spend approval, with the launch claim that fences a single live launch', tenantKey: 'field', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'idempotency guard so a replay or fork cannot re-ask or re-launch; no age-out exists' }, references: [{ field: 'approvalId', target: 'approval', onDelete: 'keep' }],
+});
 
 type SpendGateVerdict =
   | { verdict: 'allow'; launchApproval?: SpendApprovalMapRow; notice?: EnforceVerdict }

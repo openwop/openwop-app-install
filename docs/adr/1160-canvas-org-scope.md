@@ -1,8 +1,9 @@
 # ADR 1160 — A canvas belongs to one workspace (org), and every lane checks it
 
-Status: Accepted (2026-11-25, the user: "ADR, then build"). P0 (#6260), P1
-(#6262), P2 (#6265) and the P3 primitives (#6266) implemented; the P3 backfill
-route is in progress, and the production backfill has not run.
+Status: Accepted (2026-11-25, the user: "ADR, then build"). Implemented: P0
+(#6260), P1 (#6262), P2 (#6265) and P3 (#6266, #6275). The production backfill
+ran on 2026-11-29. The layout slots (D5) and the run-lane org (D6, OQ-2) are
+separate follow-ups.
 
 A canvas gets an `orgId`, stamped when it is created. The shared read and write
 predicates in `host/canvasSurface.ts` check the caller's access in THAT org, and
@@ -266,7 +267,7 @@ capability or endpoint contract changes.
 | P0 | #6260 (`8961fb54e`) | `src/host/__tests__/canvasOrgStamp.test.ts`, `test/adr1160-canvas-create-org-ratchet.test.ts` |
 | P1 | #6262 (`d77aed292`) | `test/adr1160-p1-canvas-org-enforced.test.ts`; the five render-tool tests assert the `?org=` link |
 | P2 | #6265 | `test/adr1160-p2-lane-fixes.test.ts`, `test/adr1160-canvas-raw-read-ratchet.test.ts` |
-| P3 | #6266 (primitives); this PR (the superadmin route) | `src/host/__tests__/canvasOrgClaim.test.ts`, `test/adr1160-backfill-route.test.ts`. The production dry run and apply have not run (the user's go) |
+| P3 | #6266 (primitives), #6275 (the superadmin route) | `src/host/__tests__/canvasOrgClaim.test.ts`, `test/adr1160-backfill-route.test.ts`. **Production backfill run by the user on 2026-11-29**: dry run 9 tenants, 13 unstamped, 2 to place (one-org tenant), 0 project-owned, 11 left shared; the apply claimed 2, with 0 already, conflict, not_found and wrong_org |
 
 ## Open questions
 

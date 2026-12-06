@@ -1,8 +1,8 @@
 {
   "name": "feature.campaign-channels.nodes",
-  "version": "1.20.0",
+  "version": "1.21.1",
   "kind": "node",
-  "description": "Campaign Studio channel-generation node pack. One parameterized `generate` node turns a brief's messaging kernel into a channel deliverable (landing page / ad variants / email sequence / creative briefs / social posts) \u2014 grounded in the KB (kb.rag citations) + brand voice (ctx.features.brand) via the run-scoped provider \u2014 plus a `content.quality.check` node. Drives the five channel child workflows the orchestration fans out. v1.14.0 (ADR 0945 D8): render-concepts is role:side-effect + side-effectful, so a :fork serves the recorded concepts instead of generating (and paying) again. v1.20.0 (CMS2WF-6): the landing-page and document publish nodes key their writes on node + brief + content instead of the runId, so a replay fork reuses the draft it made; the channel chains now run them after the approval.",
+  "description": "Campaign Studio channel-generation node pack. One parameterized `generate` node turns a brief's messaging kernel into a channel deliverable (landing page / ad variants / email sequence / creative briefs / social posts) \u2014 grounded in the KB (kb.rag citations) + brand voice (ctx.features.brand) via the run-scoped provider \u2014 plus a `content.quality.check` node. Drives the five channel child workflows the orchestration fans out. v1.14.0 (ADR 0945 D8): render-concepts is role:side-effect + side-effectful, so a :fork serves the recorded concepts instead of generating (and paying) again. v1.20.0 (CMS2WF-6): the landing-page and document publish nodes key their writes on node + brief + content instead of the runId, so a replay fork reuses the draft it made; the channel chains now run them after the approval. v1.21.0 (ADR 1154 D4): `record-outcome` notes a channel's state (awaiting review, approved) on the run's campaign, so the campaign's progress can show it; each channel chain calls it.",
   "author": "OpenWOP App",
   "license": "Apache-2.0",
   "keywords": [
@@ -51,8 +51,8 @@
       "label": "Channel: Publish Landing Page",
       "description": "Publishes a landing_page draft as a real DRAFT CMS page (ADR 0162) via ctx.features.cms.createDraftPage \u2014 first section \u2192 hero, rest \u2192 richText/cta. Never auto-publishes; idempotent on a fork-stable pageId (node + brief + content, no runId \u2014 CMS2WF-6, v1.1.0), so a replay fork reuses the page. Inputs: { draft, briefId? | orgId? }. Output: { page }.",
       "category": "integration",
-      "role": "action",
-      "capabilities": []
+      "role": "side-effect",
+      "capabilities": ["side-effectful"]
     },
     {
       "typeId": "feature.campaign-channels.nodes.publish-email-sequence",
@@ -104,6 +104,15 @@
       "capabilities": [
         "side-effectful"
       ]
+    },
+    {
+      "typeId": "feature.campaign-channels.nodes.record-outcome",
+      "version": "1.0.0",
+      "label": "Campaign Channel: Record Outcome",
+      "description": "Notes a channel's state on the campaign this run belongs to (ADR 1154 D4), over ctx.features['campaign-orchestration'].recordChannelOutcome. The campaign and the run id come from the run's host-written tag, never from an input. Config: { channel, state } \u2014 state \u2208 drafting | awaiting-review | approved | rejected | published. Output: { recorded, changed?, reason?, channel, state }. A run with no campaign tag, or a workspace with Campaign orchestration off, records nothing and succeeds (recorded: false, reason: not_a_campaign_run | orchestration_off); an unknown channel or state, or a campaign that no longer exists, fails typed. role:\"side-effect\": a replay fork serves the recorded outcome instead of writing under the fork's run id.",
+      "category": "integration",
+      "role": "side-effect",
+      "capabilities": []
     }
   ],
   "runtime": {

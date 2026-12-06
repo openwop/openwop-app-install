@@ -14,6 +14,7 @@
  *   the entry chain a layer may rebind.
  */
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { validateChainDocuments, type WorkflowChain } from '../../host/workflowChainPackLoader.js';
 import { normalizeChainPins, EXACT_SEMVER_RE } from '../../host/chainPinRule.js';
 import { semverCompare } from '../../util/semver.js';
@@ -26,6 +27,12 @@ import { getPlaybookContentAdapter } from '../../host/playbookContentAdapters.js
 import { firstUnresolvedRef, playbookResolution, subChainRefsOf } from './playbookResolver.js';
 
 const drafts = new DurableCollection<PlaybookDraft>('campaign-playbooks:draft', (d) => d.key, undefined, (d) => d.tenantId);
+declareCollection('campaign-playbooks:version', { // ADR 1169 P2
+  owner: 'campaign-playbooks', description: 'One published playbook version: body, content hash, superseded version and the publishing user', tenantKey: 'indexed', pii: ['publishedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no delete path in code; published versions are immutable' },
+});
+declareCollection('campaign-playbooks:draft', { // ADR 1169 P2
+  owner: 'campaign-playbooks', description: 'The working draft of an agency playbook: body, slots, content items, changelog and the last editor', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no delete path in code' },
+});
 const versions = new DurableCollection<PlaybookVersion>('campaign-playbooks:version', (v) => v.key, undefined, (v) => v.tenantId);
 
 /** sha256 over RFC 8785 canonical JSON — the same content always hashes the same. */
@@ -193,6 +200,24 @@ export async function publishVersion(tenantId: string, playbookId: string, versi
 }
 
 /** ADR 0464 — a person's erasure tombstones who drafted and published; the method stays. */
+/** ADR 1170 P2 — the read half of `erasePlaybookAuthors`: the drafts a form last
+ *  saved and the versions a form published (ids and when; the body is the
+ *  agency's method and stays out). */
+export async function playbookAuthorRows(tenantId: string, forms: ReadonlySet<string>): Promise<{
+  drafts: Array<{ playbookId: string; updatedBy: string; updatedAt: string }>;
+  versions: Array<{ playbookId: string; version: string; publishedBy: string; publishedAt: string }>;
+}> {
+  const d = (await drafts.listForTenant(tenantId))
+    .filter((r) => r.tenantId === tenantId && forms.has(r.updatedBy))
+    .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt) || a.playbookId.localeCompare(b.playbookId))
+    .map((r) => ({ playbookId: r.playbookId, updatedBy: r.updatedBy, updatedAt: r.updatedAt }));
+  const v = (await versions.listForTenant(tenantId))
+    .filter((r) => r.tenantId === tenantId && forms.has(r.publishedBy))
+    .sort((a, b) => a.publishedAt.localeCompare(b.publishedAt) || a.key.localeCompare(b.key))
+    .map((r) => ({ playbookId: r.playbookId, version: r.version, publishedBy: r.publishedBy, publishedAt: r.publishedAt }));
+  return { drafts: d, versions: v };
+}
+
 export async function erasePlaybookAuthors(tenantId: string, forms: ReadonlySet<string>, tombstone: string): Promise<number> {
   return (await redactRows(drafts, tenantId, (d) => forms.has(d.updatedBy) ? { ...d, updatedBy: tombstone } : null))
     + (await redactRows(versions, tenantId, (v) => forms.has(v.publishedBy) ? { ...v, publishedBy: tombstone } : null));

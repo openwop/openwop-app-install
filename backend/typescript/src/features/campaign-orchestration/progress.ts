@@ -15,7 +15,8 @@
  *   one approvals query), so a campaign's step on the home and in its workspace
  *   can never disagree.
  * - `readCampaignProgress` adds DETAIL to the same fold for one campaign: the
- *   preflight, plan links, open review windows and the run count. Detail never
+ *   preflight, plan links, open review windows, the run count and which channel
+ *   runs ended before approval. Detail never
  *   changes a step's state or the current step.
  *
  * A section that could not be read is `unknown`; one whose feature is off is
@@ -26,6 +27,7 @@
  */
 
 import { createLogger } from '../../observability/logger.js';
+import { hostExtStorage } from '../../host/hostExtPersistence.js';
 import { listOpenVetoes } from '../../host/autonomyPolicy/index.js';
 import { validateBrief } from '../campaign-brief/briefService.js';
 import type { CampaignBrief, CampaignChannel } from '../campaign-brief/types.js';
@@ -124,7 +126,16 @@ function planStep(campaign: MarketingCampaign): { step: StepProgress; next: Next
   };
 }
 
-function createStep(campaign: MarketingCampaign): { step: StepProgress; next: NextAction } {
+/** ADR 1154 D4 — channel outcomes are recorded on every campaign finalized
+ *  from this instant on. D4 reached main 2026-11-30T18:51Z (#6308) and the
+ *  nightly deploy after it shipped by 2026-12-01 ~11:00Z; the cutoff sits
+ *  after that, so the one ambiguous window reads `unknown`, never a false
+ *  "not started". A constant, not the clock: the fold stays pure. */
+export const CHANNEL_OUTCOMES_RECORDED_SINCE = '2026-12-01T12:00:00.000Z';
+const finalizedBeforeOutcomesRecorded = (finalizedAt: string | undefined | null): boolean =>
+  Boolean(finalizedAt) && Date.parse(finalizedAt as string) < Date.parse(CHANNEL_OUTCOMES_RECORDED_SINCE);
+
+function createStep(campaign: MarketingCampaign, waiting: ProgressInputs['waiting']): { step: StepProgress; next: NextAction } {
   const channels = campaign.channels.map((channel) => {
     const o = campaign.channelState?.[channel];
     return o ? { channel, state: o.state as ChannelProgressState, runId: o.runId, at: o.at } : { channel, state: 'not-started' as const };
@@ -134,11 +145,19 @@ function createStep(campaign: MarketingCampaign): { step: StepProgress; next: Ne
   let state: StepState;
   if (channels.length === 0) state = 'not-started';
   else if (states.every(settled)) state = 'done';
-  else if (states.some((s) => s === 'awaiting-review')) state = 'needs-you';
+  // A draft the chain left awaiting review needs a person only while a review
+  // is in fact waiting. With none waiting, its run was rejected, failed or
+  // stopped, or is past its gate, so the step is in progress, never a
+  // decision that cannot be found (ADR 1154 D4 correction).
+  else if (states.some((s) => s === 'awaiting-review')) state = waiting === 0 ? 'in-progress' : 'needs-you';
   else if (states.every((s) => s === 'not-started')) {
     // A campaign finalized before channel outcomes were recorded (ADR 1154 D4)
     // has drafts this read cannot see. Say so; never call it not started.
-    state = campaign.finalizedAt ? 'unknown' : 'not-started';
+    // Only one finalized BEFORE recording existed, though: finalizing is how
+    // every campaign is made, so a new campaign read as unknown until its
+    // first channel ran (MEASURED in production 2026-12-04, ADR 1154
+    // correction under D4).
+    state = finalizedBeforeOutcomesRecorded(campaign.finalizedAt) ? 'unknown' : 'not-started';
   } else state = 'in-progress';
   return { step: { step: 'create', state, channels }, next: states.some((s) => s === 'rejected') ? 'redo-rejected' : 'draft-channels' };
 }
@@ -152,7 +171,7 @@ export function foldProgress(inputs: ProgressInputs): CampaignProgress {
   const brief = inputs.brief && inputs.brief !== 'unknown' && inputs.brief.orgId !== campaign.orgId ? null : inputs.brief;
   const b = briefStep(brief);
   const p = planStep(campaign);
-  const c = createStep(campaign);
+  const c = createStep(campaign, waiting);
 
   const live = LIVE.has(campaign.status);
   const review: StepProgress = waiting === 'unknown'
@@ -193,6 +212,29 @@ export interface CampaignProgressDetail {
   reviewWindows: Detail<{ count: number }>;
   /** Every tagged run of this campaign, counted from the run index. */
   runs: Detail<{ count: number }>;
+  /** Create: channels whose recorded run ended before its draft was approved.
+   *  `rejected` when the reviewer rejected the draft, `stopped` for any other
+   *  end (a failure, a cancel, or a run that no longer exists). */
+  channelRuns: Detail<{ ended: Array<{ channel: CampaignChannel; how: 'rejected' | 'stopped' }> }>;
+}
+
+/**
+ * A chain notes `awaiting-review` and `approved` (ADR 1154 D4). It cannot note
+ * a rejection: a rejected approval gate fails the run and a chain has no step
+ * that runs after a failure. So an unsettled note is checked against its own
+ * run, one point read per such channel (five at most), for this campaign only.
+ */
+async function endedChannelRuns(campaign: MarketingCampaign): Promise<Array<{ channel: CampaignChannel; how: 'rejected' | 'stopped' }>> {
+  const ended: Array<{ channel: CampaignChannel; how: 'rejected' | 'stopped' }> = [];
+  for (const channel of campaign.channels) {
+    const o = campaign.channelState?.[channel];
+    if (!o || (o.state !== 'awaiting-review' && o.state !== 'drafting')) continue;
+    const run = await hostExtStorage().getRun(o.runId);
+    if (!run || run.tenantId !== campaign.tenantId) { ended.push({ channel, how: 'stopped' }); continue; }
+    if (run.status !== 'failed' && run.status !== 'cancelled') continue;
+    ended.push({ channel, how: run.error?.code === 'approval_rejected' ? 'rejected' : 'stopped' });
+  }
+  return ended;
 }
 
 async function detail<T>(name: string, campaignId: string, enabled: boolean, read: () => Promise<T>): Promise<Detail<T>> {
@@ -218,11 +260,12 @@ export async function readCampaignProgress(
   const { campaign } = inputs;
   const { tenantId, orgId, id } = campaign;
   const plansOn = await isEnabled('campaign-studio');
-  const [preflight, plans, reviewWindows, runs] = await Promise.all([
-    detail('preflight', id, true, () => runPreflight(tenantId, campaign)),
+  const [preflight, plans, reviewWindows, runs, channelRuns] = await Promise.all([
+    detail('preflight', id, true, () => runPreflight(tenantId, campaign, isEnabled)),
     detail('plans', id, plansOn, async () => ({ count: (await listPlansForCampaign(tenantId, id)).filter((l) => l.orgId === orgId).length })),
     detail('reviewWindows', id, true, async () => ({ count: (await listOpenVetoes(tenantId, id)).length })),
     detail('runs', id, true, async () => ({ count: (await listCampaignRuns(tenantId, id)).length })),
+    detail('channelRuns', id, true, async () => ({ ended: await endedChannelRuns(campaign) })),
   ]);
-  return { ...foldProgress(inputs), detail: { preflight, plans, reviewWindows, runs } };
+  return { ...foldProgress(inputs), detail: { preflight, plans, reviewWindows, runs, channelRuns } };
 }

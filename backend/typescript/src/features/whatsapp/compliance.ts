@@ -18,11 +18,16 @@
  * Meta requires to be immediate and fail-closed.
  */
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { createLogger } from '../../observability/logger.js';
 import { emitHostEvent } from '../../host/hostEventDispatcher.js';
 import { applyKeywordConsent, classifyKeyword } from '../consent/keywordLadder.js';
 import { normalizeWaNumber } from './whatsappService.js';
 import { tenantMayUseFeature } from '../../host/tenantFeatureGate.js';
+import { declarePiiFields } from '../../host/dataClassification.js';
+import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
+import { tombstoneSubjectFields } from '../../host/subjectFieldTombstone.js';
+import type { SubjectExportSections } from '../../host/subjectExport.js';
 
 /** ADR 0820 §7 / G10 — the toggle inbound workflow dispatch belongs to. */
 export const WHATSAPP_FEATURE_ID = 'whatsapp';
@@ -41,6 +46,9 @@ const attestations = new DurableCollection<WaAttestation>(
   undefined,
   (a) => a.tenantId,
 );
+declareCollection('whatsapp:attestation', { // ADR 1169 P2
+  owner: 'whatsapp', description: 'The no-training attestation of a tenant for WhatsApp AI dispatch, and the admin who recorded it', tenantKey: 'indexed', pii: ['attestedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until an admin revokes it' },
+});
 
 export async function getAttestation(tenantId: string): Promise<WaAttestation | null> {
   return attestations.get(tenantId);
@@ -55,6 +63,31 @@ export async function recordNoTrainAttestation(tenantId: string, attestedBy: str
 
 export async function revokeAttestation(tenantId: string): Promise<boolean> {
   return attestations.delete(tenantId);
+}
+
+/**
+ * ADR 0464 §9 (census wave E, user decision 2026-11-26) — the admin who signed the
+ * attestation is erased: their id becomes `ERASED_USER_REF` and the attestation is
+ * kept, because it is the tenant's compliance record and still gates inbound AI
+ * dispatch. The brand-font attestation (`brandFonts.ts`) does the same.
+ * `eraseWhatsAppSubject` handles phone-number subjects only, hence a second eraser.
+ */
+export async function eraseWhatsAppAttestationSubject(tenantId: string, subjectKey: string): Promise<void> {
+  if (!tenantId || !subjectKey) return;
+  await tombstoneSubjectFields(attestations, (a) => a.tenantId, tenantId, subjectKeyForms(subjectKey).forms, ['attestedBy']);
+}
+declarePiiFields('whatsapp:attestation', ['attestedBy'], { maskGloballyByFieldName: false });
+
+/**
+ * ADR 1170 — the access export that mirrors `eraseWhatsAppAttestationSubject`: the
+ * tenant's no-training attestation when this subject is the admin who signed it
+ * (same subject-key forms, same tenant scope). Read only.
+ */
+export async function exportWhatsAppAttestationSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const row = await attestations.get(tenantId);
+  if (!row || row.tenantId !== tenantId || !subjectKeyForms(subjectKey).forms.has(row.attestedBy)) return {};
+  return { whatsappNoTrainAttestation: [{ attestedBy: row.attestedBy, attestedAt: row.attestedAt }] };
 }
 
 /**

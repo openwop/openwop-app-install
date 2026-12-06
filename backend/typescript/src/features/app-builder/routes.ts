@@ -8,6 +8,7 @@
  * export (ADR 0173) and GitHub publish (ADR 0306), each behind its own toggle —
  * register as `extraRoutes`.
  */
+import { mediaOwnerOf } from '../../host/inMemorySurfaces.js';
 import type { Request } from 'express';
 import { OpenwopError } from '../../types.js';
 import type { Scope } from '../../host/accessControlService.js';
@@ -133,7 +134,7 @@ export function registerAppBuilderRoutes(deps: RouteDeps): void {
             throw new OpenwopError('validation_error', `\`target\` must be one of: ${EXPORT_TARGETS.join(', ')}.`, 400, { field: 'target' });
           }
           const canvas = await loadCanvas(tenantId, orgId, req.params.canvasId, user.userId, 'write');
-          const result = await exportCanvas(tenantId, canvas.state, body.target, { strict: body.strict === true });
+          const result = await exportCanvas(tenantId, canvas.state, body.target, mediaOwnerOf(tenantId, canvas), { strict: body.strict === true }); // ADR 1211 D4
           // ADR 0348 6c — durable export lineage (side collection; never bumps
           // the canvas version under a live editor session). Best-effort: the
           // ZIP asset already exists by now, so a lineage-write failure must

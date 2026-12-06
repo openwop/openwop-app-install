@@ -13,6 +13,7 @@
  * (bucketing.ts), so a run can stamp its variant and replay it verbatim.
  */
 
+import { declareCollection } from '../dataCatalog.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { DurableCollection } from '../hostExtPersistence.js';
 import { canonicalize } from '../auditChainService.js';
@@ -29,6 +30,16 @@ const log = createLogger('host.featureToggles');
 
 /** Durable store of admin-saved toggle configs, keyed by toggle id. */
 const store = new DurableCollection<ToggleConfig>('feature-toggle', (c) => c.id);
+// ADR 1169 — declared beside the existing handle (the handle's shape is relied on
+// by tenant-override teardown, so it is not rebuilt through defineCollection).
+declareCollection('feature-toggle', {
+  owner: 'host',
+  description: 'A feature toggle: its global default, variants, and per-tenant overrides',
+  tenantKey: 'host-global',
+  pii: [],
+  erasure: 'not-subject-keyed',
+  retention: { kind: 'permanent', reason: 'configuration; a retired toggle is pruned by RETIRED_TOGGLE_IDS' },
+});
 
 /*
  * INS-3's toggle-status lifecycle seam (`ToggleStatusListener` +
@@ -553,6 +564,22 @@ export async function eraseToggleSubject(ids: ReadonlySet<string>, erasedRef: st
     if (stored) throw new Error(`eraseToggleSubject: CAS contention on toggle '${first.id}'`);
   }
   return changed;
+}
+
+/** ADR 1170 P2 — the read half of {@link eraseToggleSubject}: every stored toggle row
+ *  that {@link stripToggleSubject} would change for these ids, as what it holds about
+ *  them: whether they are in its beta cohort, and whether they saved it last. Never the
+ *  rest of the cohort. HOST-GLOBAL, like the eraser. Read only. */
+export async function toggleSubjectRows(ids: ReadonlySet<string>): Promise<{ featureId: string; status: string; inBetaCohort: boolean; lastUpdatedByThem: boolean; updatedAt?: string }[]> {
+  if (ids.size === 0) return [];
+  return (await store.list())
+    .map((cfg) => ({ cfg, inBetaCohort: !!cfg.betaCohort?.some((m) => ids.has(m)), byThem: cfg.updatedBy !== undefined && ids.has(cfg.updatedBy) }))
+    .filter((x) => x.inBetaCohort || x.byThem)
+    .sort((a, b) => a.cfg.id.localeCompare(b.cfg.id))
+    .map(({ cfg, inBetaCohort, byThem }) => ({
+      featureId: cfg.id, status: cfg.status, inBetaCohort, lastUpdatedByThem: byThem,
+      ...(byThem && cfg.updatedAt !== undefined ? { updatedAt: cfg.updatedAt } : {}),
+    }));
 }
 
 // ── Feature dependency lifecycle (ADR 0194) ───────────────────────────────────

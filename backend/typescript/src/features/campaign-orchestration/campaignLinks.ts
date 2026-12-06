@@ -24,6 +24,7 @@
  */
 
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { createLogger } from '../../observability/logger.js';
 import { onProductDeleted } from '../commerce/productLifecycleSeam.js';
 import { getProduct } from '../commerce/commerceService.js';
@@ -53,6 +54,9 @@ const productRefIndex = new DurableCollection<ProductRefRow>(
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('campaign-orchestration:product-ref', { // ADR 1169 P2
+  owner: 'campaign-orchestration', description: 'The reverse index from a catalog product to a campaign that references it', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'never deleted; a product delete detaches the ref on the campaign but leaves this row' },
+});
 
 export interface CampaignLinksPatch {
   productRefs?: CampaignProductRef[];

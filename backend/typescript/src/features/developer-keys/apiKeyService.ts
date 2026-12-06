@@ -10,12 +10,16 @@
  */
 import { randomBytes } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { hashToken } from '../../host/capabilityToken.js';
 import { OpenwopError } from '../../types.js';
 import { getNotificationEmitter } from '../../notifications/emitter.js';
 import { appendAudit } from '../../host/auditChainService.js';
 import { erasedSubjectIssued, registerDelegationLookup, registerIssuerRemovedHandler, registerSubjectErasedHandler, registerSubjectRekeyedHandler, type ErasedSubject } from '../../host/delegatedSubject.js';
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
+import type { SubjectExportSections } from '../../host/subjectExport.js';
+import { tombstoneSubjectFields } from '../../host/subjectFieldTombstone.js';
+import { declarePiiFields } from '../../host/dataClassification.js';
 
 export interface ApiKeyRecord {
   keyId: string;
@@ -119,6 +123,9 @@ export function isExpired(expiresAt: string | undefined, now: number): boolean {
 export type ApiKeyPublic = Omit<ApiKeyRecord, 'tokenHash'>;
 
 const keys = new DurableCollection<ApiKeyRecord>('devkey:record', (k) => k.keyId, undefined, (k) => k.tenantId);
+declareCollection('devkey:record', { // ADR 1169 P2
+  owner: 'developer-keys', description: 'A developer API key: name, scopes, the issuing user, times, revocation, rotation links, a short hint and where it was last used from; the key itself is held only as a hash', tenantKey: 'indexed', pii: ['createdBy', 'name', 'lastUsedIp', 'lastUsedAgent'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept while active; a revoked or expired key is deleted after 90 days (OPENWOP_API_KEY_RETENTION_DAYS)' },
+});
 // grade-data (ADR 0448 OQ3): tenantId in content + a tenantOf secondary index
 // so a tenant purge reclaims these pointers (parity with orgs:invite-hashidx;
 // closes the orphan-on-tenant-delete property this index had pre-OQ3). Legacy
@@ -126,6 +133,9 @@ const keys = new DurableCollection<ApiKeyRecord>('devkey:record', (k) => k.keyId
 // (verify resolves it to a purged record → null); a backfill is tracked as a
 // follow-up rather than run here (disproportionate for fail-closed pointers).
 const hashIndex = new DurableCollection<{ key: string; keyId: string; tenantId?: string }>('devkey:hashidx', (r) => r.key, undefined, (r) => r.tenantId ?? '');
+declareCollection('devkey:hashidx', { // ADR 1169 P2
+  owner: 'developer-keys', description: 'The lookup from a key hash to its developer key record', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'deleted with its key' }, references: [{ field: 'keyId', target: 'devkey:record', onDelete: 'cascade' }],
+});
 const MAX = { name: 120, scopes: 40, perTenant: 100 } as const;
 const LAST_USED_RESOLUTION_MS = 5 * 60_000;
 const EXPIRY_NOTICE_WINDOW_MS = 14 * 86_400_000;
@@ -482,6 +492,32 @@ export async function eraseDeveloperKeysForSubject(tenantId: string, subjectKey:
     await hashIndex.delete(rec.tokenHash).catch(() => false);
     await keys.delete(rec.keyId);
   }
+  // Census wave F (user decision 2026-11-27): the workspace key policy is kept (it
+  // is the kill switch and the lifetime cap), and the member who saved it is
+  // tombstoned (a CAS retried on a fresh read; a row that keeps losing throws).
+  await tombstoneSubjectFields(tenantPolicies, (p) => p.tenantId, tenantId, forms, ['updatedBy']);
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseDeveloperKeysForSubject`,
+ * matched the SAME way (this tenant's keys, `subjectKeyForms` on `createdBy`):
+ *  - `developerKeys`: each API key the person issued, as METADATA only: name,
+ *    scopes, when it was created, expires, was last used (and from where), was
+ *    revoked or rotated.
+ * Never the key material: no token, no `tokenHash`, no `hint` (a fragment of the
+ * key). Read only. Registered beside the eraser in the developer-keys feature.
+ */
+export async function exportDeveloperKeysForSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const out = (await keys.listForTenantIndexed(tenantId))
+    .filter((rec) => rec.tenantId === tenantId && forms.has(rec.createdBy))
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.keyId.localeCompare(b.keyId))
+    .map((rec) => {
+      const { tokenHash: _hash, hint: _hint, expiryNoticeAt: _notice, ...meta } = rec;
+      return { ...meta, scopes: [...rec.scopes] };
+    });
+  return out.length ? { developerKeys: out } : {};
 }
 
 // ── ADR 0798 — rotation, retention, inventory, workspace policy ──────────────
@@ -617,6 +653,11 @@ export interface TenantKeyPolicy {
   updatedAt?: string;
 }
 const tenantPolicies = new DurableCollection<TenantKeyPolicy>('devkey:policy', (p) => p.tenantId, undefined, (p) => p.tenantId);
+declareCollection('devkey:policy', { // ADR 1169 P2
+  owner: 'developer-keys', description: 'The developer-key policy of a workspace: the kill switch, a lifetime cap and the admin who last changed it', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per workspace, kept until changed' },
+});
+// Census wave F — `updatedBy` is the admin who saved the policy.
+declarePiiFields('devkey:policy', ['updatedBy'], { maskGloballyByFieldName: false });
 
 export async function getTenantKeyPolicy(tenantId: string): Promise<TenantKeyPolicy> {
   return (await tenantPolicies.get(tenantId)) ?? { tenantId };

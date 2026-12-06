@@ -10,6 +10,7 @@
  * the next request, and no decision waits for the sweep (D4).
  */
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { isListedSuperadminTenant } from './superadmin.js';
 import { createLogger } from '../observability/logger.js';
 
@@ -45,6 +46,9 @@ export const operatorActivations = new DurableCollection<OperatorActivation>(
   undefined,
   (a) => a.workspaceId,
 );
+declareCollection('workspace-operator-activation', { // ADR 1169 P2
+  owner: 'host', description: 'The current operator-access activation of one person in one default workspace: the eligibility tenant, justification, expiry and any revocation', tenantKey: 'indexed', pii: ['subject', 'eligibilityTenant', 'justification', 'revokedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per workspace and person; a swept activation stays as a CAS marker until reactivation or erasure' },
+});
 
 /** D4's exact liveness test, shared by the resolver and the self-approval predicate. */
 export function isActivationLive(a: OperatorActivation | null | undefined, nowMs = Date.now()): a is OperatorActivation {

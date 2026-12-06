@@ -16,6 +16,7 @@
  * comment said it reaped them).
  */
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import type { MetricDef } from './metricTypes.js';
 
 /** A pre-1052 row carries no `orgId` and keeps its original key `tenant:metricId`, so
@@ -30,6 +31,10 @@ export const metrics = new DurableCollection<MetricDef>(
   undefined,
   (m) => m.tenantId,
 );
+declareCollection('bi:metric', { // ADR 1169 P2
+  owner: 'bi', description: 'A stored BI metric definition of one org: entity type, aggregate, field, filters, group-by and time field, and the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'org configuration, kept until a manager deletes the metric; erasure re-attributes the creator' },
+  references: [{ field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }],
+});
 
 export async function listStoredMetrics(tenantId: string, orgId: string): Promise<MetricDef[]> {
   return (await metrics.listForTenantIndexed(tenantId)).filter((m) => m.tenantId === tenantId && m.orgId === orgId);

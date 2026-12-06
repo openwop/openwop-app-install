@@ -430,6 +430,17 @@ export function CanvasEditorPage<
     };
   }, [framesDef, def.summarizeVersions, readFrames, t]);
   const frame = frames[frameIdx] ?? null;
+  // ADR 1196 D2 — the slot API for "open this frame": the same move a tab click
+  // makes. Read through a ref so the callback stays stable for the slots.
+  const framesRef = useRef(frames);
+  framesRef.current = frames;
+  const selectFrame = useCallback((frameId: string): boolean => {
+    const idx = framesRef.current.findIndex((f) => f.id === frameId);
+    if (idx < 0) return false;
+    setFrameIdx(idx);
+    setSelPath(null);
+    return true;
+  }, []);
   // A live room derives host.canvas continuously, so there every frame counts as saved.
   const savedFrameIds = useMemo(() => new Set(savedDoc ? readFrames(savedDoc).map((f) => f.id) : []), [savedDoc, readFrames]);
   // ADR 0328 P3 — tree editing can be gated per-FRAME (`treeEnabledFor`):
@@ -1866,6 +1877,7 @@ export function CanvasEditorPage<
   const selIdx = selPath?.[selPath.length - 1] ?? -1;
   const selSiblings = selPath ? siblingCount(selPath) : 0;
   const ToolbarExtras = def.ToolbarExtras;
+  const RailSection = def.RailSection;
   const PreviewPanel = def.PreviewPanel;
   const InteractivePreview = def.InteractivePreview;
   const EditorSurface = def.EditorSurface;
@@ -2074,7 +2086,7 @@ export function CanvasEditorPage<
         </Button>
         ) : null}
         {ToolbarExtras && orgId && canvasId ? (
-          <ToolbarExtras orgId={orgId} canvasId={canvasId} docName={docName} dirty={dirty} activeFrame={frame ? { id: frame.id, name: frame.name, saved: collab.enabled || savedFrameIds.has(frame.id) } : null} />
+          <ToolbarExtras orgId={orgId} canvasId={canvasId} docName={docName} dirty={dirty} activeFrame={frame ? { id: frame.id, name: frame.name, saved: collab.enabled || savedFrameIds.has(frame.id) } : null} selectFrame={selectFrame} />
         ) : null}
         {/* Grade pass UX-CV-7: the destructive Delete lives at the FAR END,
             separated (`cv-editor__delete-sep` pushes it clear of the neutral
@@ -2249,6 +2261,12 @@ export function CanvasEditorPage<
           collapseLabel={t('collapsePalette')}
           onToggle={() => toggleRail('l')}
         >
+          {/* ADR 1196 D1 — the type's own section, first in the rail, every mode. */}
+          {RailSection && orgId && canvasId ? (
+            <div className="cv-editor__rail-section">
+              <RailSection orgId={orgId} canvasId={canvasId} docName={docName} dirty={dirty} activeFrame={frame ? { id: frame.id, name: frame.name, saved: collab.enabled || savedFrameIds.has(frame.id) } : null} selectFrame={selectFrame} />
+            </div>
+          ) : null}
           {/* ADR 0337 — the Screens rail: in the graph-first board view the left
               rail lists SCREENS (not components), the MyndHyve model. Reuses the
               frames trait wholesale — select scrolls/highlights the board node,

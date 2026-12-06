@@ -17,24 +17,32 @@
  * eraser needs no change for this feature.
  */
 import type { SubjectEraseReport } from '../../host/subjectErasure.js';
-import { ERASED, ERASED_USER_REF, subjectKeyForms } from '../../host/subjectErasureRedaction.js';
+import { ERASED, ERASED_USER_REF, subjectKeyForms, mentionsSubject, freeTextMentionForms } from '../../host/subjectErasureRedaction.js';
 import { listJobsForTenant, getJobByHash, casJob, type VideoJob } from './entities/videoJob.js';
-import { eraseLikenessConsents } from './likenessConsent.js';
+import { eraseLikenessConsents, listLikenessConsentsForSubjectExport } from './likenessConsent.js';
+import type { SubjectExportSections } from '../../host/subjectExport.js';
 
 /** The row with every field naming the subject tombstoned, or null when none does. */
 function scrub(job: VideoJob, forms: ReadonlySet<string>): VideoJob | null {
   const createdBy = forms.has(job.createdBy);
   const submitter = !!job.submitterUserId && forms.has(job.submitterUserId);
   const attester = !!job.likenessConsent && forms.has(job.likenessConsent.attestedBy);
-  if (!createdBy && !submitter && !attester) return null;
+  // CAT-11 (ADR 1169/1170) — someone else's snippet that MENTIONS the subject
+  // (an email or a tagged id, case-insensitive) is redacted too.
+  const mentioned = snippetMentions(job, forms);
+  if (!createdBy && !submitter && !attester && !mentioned) return null;
   return {
     ...job,
     ...(createdBy ? { createdBy: ERASED_USER_REF } : {}),
     ...(submitter ? { submitterUserId: ERASED_USER_REF } : {}),
     ...(attester && job.likenessConsent ? { likenessConsent: { ...job.likenessConsent, attestedBy: ERASED_USER_REF } } : {}),
     // The snippet is the requester's own words; redact it on THEIR erasure only.
-    ...(createdBy && job.promptSnippet ? { promptSnippet: ERASED } : {}),
+    ...((createdBy || mentioned) && job.promptSnippet ? { promptSnippet: ERASED } : {}),
   };
+}
+
+function snippetMentions(job: VideoJob, forms: ReadonlySet<string>): boolean {
+  return !!job.promptSnippet && job.promptSnippet !== ERASED && mentionsSubject(job.promptSnippet, freeTextMentionForms(forms));
 }
 
 export async function eraseCreativeVideoSubject(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
@@ -54,4 +62,47 @@ export async function eraseCreativeVideoSubject(tenantId: string, subjectKey: st
   }
   rowsTouched += await eraseLikenessConsents(tenantId, subjectKey);
   return { rowsTouched };
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseCreativeVideoSubject`, matched
+ * the SAME way (`subjectKeyForms` against `createdBy`, `submitterUserId` and
+ * `likenessConsent.attestedBy`, this tenant's jobs; the consent records' `userId`):
+ *  - `creativeVideoJobs`: jobs the person requested, submitted or attested for:
+ *    id, org, kind, model, status, the requested shape and times, which of the
+ *    three roles are theirs (the others masked as `other-participant`), the
+ *    attestation snapshot, and the prompt snippet only on a job they requested
+ *    or whose snippet mentions them (the two cases the eraser redacts it);
+ *  - `creativeVideoLikenessConsents`: their own attestation records.
+ * Left out: provider job ids, the connection id, the request and prompt hashes,
+ * the units reservation, source asset ids and hashes, the result asset id and
+ * provider error text. Read only.
+ */
+export async function exportCreativeVideoSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const mask = (v: string): string => (forms.has(v) ? v : 'other-participant');
+  const jobs: unknown[] = [];
+  for (const j of await listJobsForTenant(tenantId)) {
+    if (j.tenantId !== tenantId) continue;
+    const createdBy = forms.has(j.createdBy);
+    const submitter = !!j.submitterUserId && forms.has(j.submitterUserId);
+    const attester = !!j.likenessConsent && forms.has(j.likenessConsent.attestedBy);
+    const mentioned = snippetMentions(j, forms);
+    if (!createdBy && !submitter && !attester && !mentioned) continue;
+    jobs.push({
+      jobId: j.jobId, orgId: j.orgId, kind: j.kind, ...(j.model ? { model: j.model } : {}), status: j.status,
+      ...(j.requested ? { requested: j.requested } : {}),
+      createdBy: mask(j.createdBy),
+      ...(j.submitterUserId ? { submitterUserId: mask(j.submitterUserId) } : {}),
+      ...(j.likenessConsent ? { likenessConsent: { ...j.likenessConsent, attestedBy: mask(j.likenessConsent.attestedBy) } } : {}),
+      ...((createdBy || mentioned) && j.promptSnippet ? { promptSnippet: j.promptSnippet } : {}),
+      createdAt: j.createdAt, updatedAt: j.updatedAt,
+    });
+  }
+  const consents = await listLikenessConsentsForSubjectExport(tenantId, subjectKey);
+  return {
+    ...(jobs.length ? { creativeVideoJobs: jobs } : {}),
+    ...(consents.length ? { creativeVideoLikenessConsents: consents } : {}),
+  };
 }

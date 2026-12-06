@@ -227,7 +227,7 @@ describe('SCC-1 — eraseScheduledChatsSubject', () => {
     const aliceRow = (await getScheduledChat(TE, S, alice.chatId))!;
     expect(aliceRow.enabled).toBe(false);
     expect(aliceRow.createdBy).toBe('erased:subject');
-    expect(aliceRow.prompt).toBe('a'); // authored content preserved
+    expect(aliceRow.prompt).toBe('[erased]'); // CAT-11 — the authored prompt is the subject's own words
     expect((await getJob(`schedchat-${alice.chatId}`))!.enabled).toBe(false);
 
     // Bob: completely untouched (the erase is per-actor, not per-tenant).

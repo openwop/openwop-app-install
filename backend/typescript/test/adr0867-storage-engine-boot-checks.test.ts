@@ -50,14 +50,14 @@ vi.mock('pg', async (importOriginal) => {
   return { ...original, default: { ...original.default, Pool }, Pool };
 });
 
-import { registerPgVectorAdapter, verifyPgVectorBackend, CREATE_EXTENSION_SQL } from '../src/host/vector/pgVectorVector.js';
+import { registerPgVectorAdapter, verifyPgVectorBackend, CREATE_EXTENSION_SQL, HNSW_BACKOFF_TABLE_SQL } from '../src/host/vector/pgVectorVector.js';
 import { lexicalIndex, lexicalMaintenanceIndex } from '../src/host/vector/pgLexical.js';
 import { registerPgSqlAdapter, verifyPgSqlBackend } from '../src/host/sql/pgSql.js';
 import { verifyS3BlobBackend, type S3Config } from '../src/host/blob/s3Blob.js';
 
 const ENV_KEYS = [
   'OPENWOP_SURFACE_BACKEND', 'OPENWOP_SURFACE_VECTOR', 'OPENWOP_SURFACE_SQL', 'OPENWOP_SURFACE_BLOB',
-  'OPENWOP_VECTOR_PG_DSN', 'OPENWOP_VECTOR_PG_DIM', 'OPENWOP_VECTOR_PG_POOL_MAX',
+  'OPENWOP_VECTOR_PG_DSN', 'OPENWOP_VECTOR_PG_DIM', 'OPENWOP_VECTOR_PG_POOL_MAX', 'OPENWOP_VECTOR_PG_EMBEDDER_INDEX',
   'OPENWOP_SQL_PG_DSN', 'OPENWOP_SQL_PG_POOL_MAX', 'OPENWOP_SQL_PG_ROLE_PASSWORD_KEY',
 ] as const;
 const saved = new Map<string, string | undefined>(ENV_KEYS.map((k) => [k, process.env[k]]));
@@ -73,19 +73,31 @@ const PG = 'postgresql://u:p@/db?host=/cloudsql/x';
 
 describe('ADR 0867 — pgvector boot check', () => {
   it('creates the extension BEFORE the table, then round-trips, on a pool sized by OPENWOP_VECTOR_PG_POOL_MAX', async () => {
-    Object.assign(process.env, { OPENWOP_SURFACE_VECTOR: 'pgvector', OPENWOP_VECTOR_PG_DSN: PG, OPENWOP_VECTOR_PG_DIM: '256', OPENWOP_VECTOR_PG_POOL_MAX: '2' });
+    // The background embedder-index build (ADR 1184) has its own live test; off here.
+    Object.assign(process.env, { OPENWOP_SURFACE_VECTOR: 'pgvector', OPENWOP_VECTOR_PG_DSN: PG, OPENWOP_VECTOR_PG_DIM: '256', OPENWOP_VECTOR_PG_POOL_MAX: '2', OPENWOP_VECTOR_PG_EMBEDDER_INDEX: 'off' });
     registerPgVectorAdapter();
     await verifyPgVectorBackend();
     expect(pg.queries[0]).toBe(CREATE_EXTENSION_SQL);
     expect(pg.queries[1]).toMatch(/^CREATE TABLE IF NOT EXISTS host_vectors .*vector\(256\)/);
     expect(pg.queries[2]).toMatch(/format_type/);
+    // ADR 1184 — catalog check, then the column under a bounded lock_timeout on one client.
+    expect(pg.queries[3]).toMatch(/attname = 'embedder_id'/);
+    expect(pg.queries[4]).toBe('SET lock_timeout = 3000');
+    expect(pg.queries[5]).toBe('ALTER TABLE host_vectors ADD COLUMN IF NOT EXISTS embedder_id text');
+    expect(pg.queries[6]).toBe('RESET lock_timeout');
+    // ADR 1184 HNSW-5 (grade fix, c6febb344) — the HNSW build's backoff table is boot DDL
+    // now, created deliberately before the lexical tables (HNSW mode is on by default;
+    // only the B-tree embedder index is switched off above).
+    expect(pg.queries[7]).toBe(HNSW_BACKOFF_TABLE_SQL);
     // ADR 0904 P3 — the KB's persisted lexical side table, on the SAME pool (one pool).
-    expect(pg.queries[3]).toMatch(/^CREATE TABLE IF NOT EXISTS kb_lexical /);
-    expect(pg.queries[4]).toMatch(/^CREATE TABLE IF NOT EXISTS kb_lexical_state /);
-    expect(pg.queries[5]).toMatch(/^ALTER TABLE kb_lexical /);
-    expect(pg.queries[6]).toMatch(/^ALTER TABLE kb_lexical_state /);
-    expect(pg.queries[7]).toMatch(/^CREATE INDEX IF NOT EXISTS kb_lexical_tsv_gin /);
-    expect(pg.queries[8]).toBe('SELECT 1');
+    expect(pg.queries[8]).toMatch(/^CREATE TABLE IF NOT EXISTS kb_lexical /);
+    expect(pg.queries[9]).toMatch(/^CREATE TABLE IF NOT EXISTS kb_lexical_state /);
+    expect(pg.queries[10]).toMatch(/^ALTER TABLE kb_lexical /);
+    expect(pg.queries[11]).toMatch(/^ALTER TABLE kb_lexical_state /);
+    expect(pg.queries[12]).toMatch(/^CREATE INDEX IF NOT EXISTS kb_lexical_tsv_gin /);
+    expect(pg.queries[13]).toBe('SELECT 1');
+    // No plain (blocking) CREATE INDEX on host_vectors is ever on the boot path.
+    expect(pg.queries.some((q) => /CREATE INDEX(?! CONCURRENTLY).* ON host_vectors/.test(q))).toBe(false);
     expect(pg.poolOpts).toHaveLength(1);
     expect(pg.poolOpts[0]?.['max']).toBe(2);
   });

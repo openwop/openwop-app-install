@@ -30,6 +30,7 @@
  * the `tenantId` FIELD (`purgeTenantRows`' JSON probe), as for nav-counts.
  */
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { registerRetentionPurger, purgeRowsByAge } from './retentionPurger.js';
 import { registerKvAgeOut } from './kvAgeOut.js';
 import { bundleOfFeature } from './featureBundles.js';
@@ -95,6 +96,9 @@ const rowId = (r: Pick<PaywallCountRow, 'day' | 'tenantId' | 'metric' | 'feature
   `${r.day}::${r.tenantId}::${r.metric}::${r.product ?? r.featureId}::${r.surface}`;
 
 const counts = new DurableCollection<PaywallCountRow>('paywall:funnel-counts', rowId);
+declareCollection('paywall:funnel-counts', { // ADR 1169 P2
+  owner: 'host', description: 'One UTC day, tenant, metric, feature or product and surface: the paywall funnel or sales ledger count', tenantKey: 'field', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 92 },
+});
 
 registerKvAgeOut({ id: 'paywall:funnel-counts', prefix: 'hostext:paywall:funnel-counts:', ttlDays: TTL_DAYS, timestampField: 'updatedAt' });
 // Counts-only operational data → `internal`. Keyed day-first (the operator read

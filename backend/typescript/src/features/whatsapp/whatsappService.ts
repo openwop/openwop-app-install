@@ -27,9 +27,11 @@
  */
 import { createHash } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { brokeredPost, type BrokeredEgressDeps } from '../../host/brokeredEgress.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
 import { createLogger } from '../../observability/logger.js';
+import type { SubjectExportSections } from '../../host/subjectExport.js';
 import { getPairing, unpair } from '../connections/messagingOutbound.js';
 import { getConnection } from '../connections/connectionsService.js';
 import { getInboundConfig } from '../connections/inboundWebhooks.js';
@@ -117,6 +119,9 @@ const conversations = new DurableCollection<WaConversation>(
   undefined,
   (c) => c.tenantId,
 );
+declareCollection('whatsapp:conversation', { // ADR 1169 P2
+  owner: 'whatsapp', description: 'The 24-hour reply window of one WhatsApp recipient on one connection: the number and the time of the last inbound message', tenantKey: 'indexed', pii: ['id', 'recipient'], erasure: 'eraser', retention: { kind: 'operational', days: 30 }, references: [{ field: 'connectionId', target: 'connections:connection', onDelete: 'cascade' }],
+});
 const convKey = (tenantId: string, connectionId: string, recipient: string): string => `${tenantId}:${connectionId}:${recipient}`;
 
 /** ADR 1053 D6 — open/renew the window. The write never moves `lastInboundAt`
@@ -208,11 +213,22 @@ const dispatched = new DurableCollection<WaDispatchRecord>(
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('whatsapp:dispatch', { // ADR 1169 P2
+  owner: 'whatsapp', description: 'The idempotent ledger row of one outbound WhatsApp send: connection, recipient number, kind, state, provider message id and delivery status', tenantKey: 'indexed', pii: ['recipient', 'idemKey', 'providerSid'], erasure: 'eraser', retention: { kind: 'operational', days: 400 }, references: [{ field: 'connectionId', target: 'connections:connection', onDelete: 'keep' }],
+});
+// Census wave E (ADR 0464 §9): the conversation row is keyed by and holds the person's
+// number; the dispatch row holds it, its `idemKey` hashes it, and `providerSid` may
+// encode it (Meta's `wamid.…`, see `providerIdKey`). eraseWhatsAppSubject deletes both.
+declarePiiFields('whatsapp:conversation', ['id', 'recipient'], { maskGloballyByFieldName: false });
+declarePiiFields('whatsapp:dispatch', ['recipient', 'idemKey', 'providerSid'], { maskGloballyByFieldName: false });
 
 /** provider message id → dispatch key, inside one tenant. It records the SENDING
  *  connection: a status callback moves the row only when it arrives on that one. */
 interface WaSidIndex { id: string; tenantId: string; connectionId: string; idemKey: string; at: string }
 const sidIndex = new DurableCollection<WaSidIndex>('whatsapp:dispatch-sid', (r) => r.id);
+declareCollection('whatsapp:dispatch-sid', { // ADR 1169 P2
+  owner: 'whatsapp', description: 'The lookup from a hashed provider message id to its dispatch row, with the sending connection', tenantKey: 'field', pii: ['idemKey'], erasure: 'eraser', retention: { kind: 'operational', days: 400 }, references: [{ field: 'idemKey', target: 'whatsapp:dispatch', onDelete: 'cascade' }],
+});
 // `idemKey` is sha256 over the recipient, content and day: a pseudonymous link to a
 // number. Declared, and deleted with its dispatch row by eraseWhatsAppSubject.
 declarePiiFields('whatsapp:dispatch-sid', ['idemKey'], { maskGloballyByFieldName: false });
@@ -234,6 +250,9 @@ const failureKey = (tenantId: string, sid: string): string => `${tenantId}:${sid
  *  Twilio can post `sent` before the send's own write lands). */
 interface WaParkedStatus { id: string; tenantId: string; status: WaDeliveryStatus; errorCode: string | null; at: string }
 const parked = new DurableCollection<WaParkedStatus>('whatsapp:status-parked', (r) => r.id);
+declareCollection('whatsapp:status-parked', { // ADR 1169 P2
+  owner: 'whatsapp', description: 'A delivery status that arrived before its send recorded the provider message id, keyed by a hash of that id', tenantKey: 'field', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'scratch', hours: 24 },
+});
 
 /** ADR 1053 D10 — the admin's recent-failures view. Written with the failed
  *  transition; holds the LAST FOUR digits only, never the number or the text. */
@@ -242,6 +261,9 @@ export interface WaDeliveryFailure {
   status: 'failed' | 'undelivered'; errorCode: string | null; kind: 'session' | 'template'; recipientLast4: string; at: string;
 }
 const failures = new DurableCollection<WaDeliveryFailure>('whatsapp:delivery-failure', (r) => r.id);
+declareCollection('whatsapp:delivery-failure', { // ADR 1169 P2
+  owner: 'whatsapp', description: 'One failed WhatsApp delivery for the admin view: provider message id, status, error code, kind and the last four digits of the number', tenantKey: 'id-prefix', pii: ['providerSid', 'recipientLast4'], erasure: 'eraser', retention: { kind: 'operational', days: 30 }, references: [{ field: 'providerSid', target: 'whatsapp:dispatch', onDelete: 'cascade' }],
+});
 // The failures view keeps the provider id and the LAST FOUR digits of the number:
 // subject data, erased with the dispatch row it came from (eraseWhatsAppSubject).
 declarePiiFields('whatsapp:delivery-failure', ['providerSid', 'recipientLast4'], { maskGloballyByFieldName: false });
@@ -250,6 +272,9 @@ declarePiiFields('whatsapp:delivery-failure', ['providerSid', 'recipientLast4'],
  *  `pending` until both side effects landed, then `done`. */
 interface WaInboundSeen { id: string; tenantId: string; at: string; state?: 'pending' | 'done' }
 const inboundSeen = new DurableCollection<WaInboundSeen>('whatsapp:inbound-seen', (r) => r.id);
+declareCollection('whatsapp:inbound-seen', { // ADR 1169 P2
+  owner: 'whatsapp', description: 'The processing claim of one inbound WhatsApp provider message, keyed by a hash of its id (no number, no text)', tenantKey: 'field', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 400 },
+});
 
 // ADR 1053 D8 — retention. The window matters for 24h; a month covers a support
 // thread's lookback. The dispatch ledger and its index keep a year of delivery
@@ -763,4 +788,37 @@ export async function __resetWhatsAppStores(): Promise<void> {
   await parked.__clear();
   await inboundSeen.__clear();
   await failures.__clear();
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseWhatsAppSubject`, matched the
+ * SAME way (the subject key normalized to E.164; no match for any other key):
+ *  - `whatsappConversations`: the 24-hour window state for the number (when it
+ *    last wrote in);
+ *  - `whatsappMessagesSent`: messages sent to the number: kind (session or
+ *    template), state, when it was sent and what the provider reported.
+ * Left out: the connection id, the provider message id and the idempotency key
+ * (a hash over the content). Message text is never stored. Read only.
+ */
+export async function exportWhatsAppSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const recipient = normalizeWaNumber(subjectKey);
+  if (!recipient) return {};
+  const conv = (await conversations.listForTenant(tenantId))
+    .filter((c) => c.tenantId === tenantId && c.recipient === recipient)
+    .map((c) => ({ recipient: c.recipient, lastInboundAt: c.lastInboundAt }));
+  const sent = (await dispatched.listForTenantIndexed(tenantId))
+    .filter((d) => d.tenantId === tenantId && d.recipient === recipient)
+    .map((d) => ({
+      recipient: d.recipient, kind: d.kind, state: d.state ?? 'accepted',
+      ...(d.claimedAt !== undefined ? { claimedAt: d.claimedAt } : {}),
+      ...(d.sentAt !== undefined ? { sentAt: d.sentAt } : {}),
+      ...(d.deliveryStatus !== undefined ? { deliveryStatus: d.deliveryStatus } : {}),
+      ...(d.deliveryErrorCode !== undefined ? { deliveryErrorCode: d.deliveryErrorCode } : {}),
+      ...(d.deliveryUpdatedAt !== undefined ? { deliveryUpdatedAt: d.deliveryUpdatedAt } : {}),
+    }));
+  return {
+    ...(conv.length ? { whatsappConversations: conv } : {}),
+    ...(sent.length ? { whatsappMessagesSent: sent } : {}),
+  };
 }

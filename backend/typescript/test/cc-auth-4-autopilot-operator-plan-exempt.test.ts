@@ -81,7 +81,7 @@ beforeAll(async () => {
   const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
   storage = app.locals.storage as Storage;
   await new Promise<void>((res) => { server = app.listen(0, '127.0.0.1', () => { BASE = `http://127.0.0.1:${(server.address() as AddressInfo).port}`; res(); }); });
-  for (const id of ['campaign-orchestration', 'campaign-autopilot', 'campaign-brief', 'billing']) {
+  for (const id of ['campaign-orchestration', 'campaign-autopilot', 'campaign-brief', 'billing', 'email']) { // ISS-060: Email on for the email channel
     const d = getToggleDefault(id); if (d) await saveConfig({ ...d, status: 'on' }, 'test');
   }
   TENANT = (await createWorkspace({ name: 'Free Agency', ownerSubject: 'oidc:ccauth4-owner' })).tenantId;

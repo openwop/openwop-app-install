@@ -20,8 +20,10 @@
  * recall ≥ 0.5 against a real model (`scripts/eval-decision-suggester.mjs`).
  */
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { registerKvAgeOut } from '../../host/kvAgeOut.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 import { resolveHeadlessAi } from '../../host/headlessAi.js';
 import { fenceUntrustedBlock } from '../../host/untrustedContent.js';
@@ -49,6 +51,9 @@ interface Pending { key: string; tenantId: string; projectId: string; conversati
 interface DayCount { key: string; tenantId: string; day: string; count: number }
 
 const queue = new DurableCollection<Pending>('team-ledger:suggester-queue', (p) => p.key, undefined, (p) => p.tenantId);
+declareCollection('team-ledger:suggester-queue', { // ADR 1169 P2
+  owner: 'team-intent-ledger', description: 'A team chat message queued for the decision classifier: its text, conversation, message ref and author', tenantKey: 'indexed', pii: ['text', 'authorUserId'], erasure: 'eraser', retention: { kind: 'operational', days: 7 },
+});
 /**
  * CHAN-F19 (ADR 0464 §9) — the queue holds a person's chat text until the classifier reads it.
  * `eraseSuggesterQueueSubject` deletes a person's queued rows on a DSAR, so the text never
@@ -59,7 +64,13 @@ const queue = new DurableCollection<Pending>('team-ledger:suggester-queue', (p) 
 export const QUEUE_TTL_DAYS = 7;
 registerKvAgeOut({ id: 'team-ledger:suggester-queue', prefix: 'hostext:team-ledger:suggester-queue:', ttlDays: QUEUE_TTL_DAYS, timestampField: 'createdAt', acceptIndexed: true });
 const counts = new DurableCollection<DayCount>('team-ledger:suggester-budget', (c) => c.key, undefined, (c) => c.tenantId);
+declareCollection('team-ledger:suggester-budget', { // ADR 1169 P2
+  owner: 'team-intent-ledger', description: 'How many messages the decision classifier read for a tenant on one UTC day, enforcing the daily cap', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per tenant per day, never deleted' },
+});
 const done = new DurableCollection<{ key: string; tenantId: string; at: string }>('team-ledger:suggester-done', (d) => d.key, undefined, (d) => d.tenantId);
+declareCollection('team-ledger:suggester-done', { // ADR 1169 P2
+  owner: 'team-intent-ledger', description: 'A marker that one chat message was already classified, so it is not queued again', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per classified message, never deleted' },
+});
 
 const today = (): string => new Date().toISOString().slice(0, 10);
 
@@ -92,7 +103,28 @@ export async function eraseSuggesterQueueSubject(tenantId: string, subjectKey: s
     if (p.tenantId === tenantId && p.authorUserId && forms.has(p.authorUserId)) await queue.delete(p.key);
   }
 }
-export function registerSuggesterQueueErasure(): void { registerSubjectEraser(eraseSuggesterQueueSubject); }
+export function registerSuggesterQueueErasure(): void {
+  registerSubjectEraser(eraseSuggesterQueueSubject);
+  registerSubjectExporter(exportSuggesterQueueSubject, { mirrors: ['eraseSuggesterQueueSubject'] }); // ADR 1170 P2
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSuggesterQueueSubject`, matched
+ * the SAME way (this tenant's queue, `subjectKeyForms` on `authorUserId`):
+ *  - `decisionSuggesterQueue`: each chat message the person posted that is still
+ *    waiting for the decision classifier: the project, conversation, message ref,
+ *    the (capped) text and when it was queued.
+ * Read only.
+ */
+export async function exportSuggesterQueueSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const out = (await queue.listForTenantIndexed(tenantId))
+    .filter((p) => p.tenantId === tenantId && p.authorUserId !== undefined && forms.has(p.authorUserId))
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.key.localeCompare(b.key))
+    .map((p) => ({ projectId: p.projectId, conversationId: p.conversationId, messageRef: p.messageRef, text: p.text, authorUserId: p.authorUserId, createdAt: p.createdAt }));
+  return out.length ? { decisionSuggesterQueue: out } : {};
+}
 
 export const SUGGESTER_PROMPT = [
   'You read ONE message from a team chat and decide whether it records a DECISION:',
@@ -176,7 +208,7 @@ export function startDecisionSuggester(): { stop: () => void } | null {
   const timer = setInterval(() => {
     if (running) return;
     running = true;
-    void runUnderWorkerContract(() => processSuggesterQueue()).catch((err) => log.warn('decision_suggester_tick_failed', { error: err instanceof Error ? err.message : String(err) })).finally(() => { running = false; });
+    void runUnderWorkerContract(() => processSuggesterQueue(), { job: 'decision-suggester' }).catch((err) => log.warn('decision_suggester_tick_failed', { error: err instanceof Error ? err.message : String(err) })).finally(() => { running = false; });
   }, pollMs);
   if (typeof timer.unref === 'function') timer.unref();
   return { stop: () => { clearInterval(timer); started = false; } };

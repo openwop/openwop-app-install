@@ -17,6 +17,7 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { appendAudit } from '../../host/auditChainService.js';
 import { getEventLog } from '../../executor/eventLog.js';
 import { toWireRunId } from '../../host/v2Ids.js';
@@ -50,6 +51,10 @@ const rows = new DurableCollection<StoredDeployment>(
   undefined,
   (r) => r.tenant,
 );
+declareCollection('agent-deployments', { // ADR 1169 P2
+  owner: 'agent-deployments', description: 'One deployment record of an agent version: state, channels, canary share, rollback pointer, cited eval run, approval gate and the last transition run', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept as the agent\'s deployment history; superseded edit drafts are deleted and every row goes with a deleted user agent' },
+  references: [{ field: 'agentId', target: 'sql:user_agents', onDelete: 'cascade' }, { field: 'evalRunId', target: 'run', onDelete: 'keep' }, { field: 'transitionRunId', target: 'run', onDelete: 'keep' }],
+});
 
 const log = createLogger('features.agent-deployments');
 const rowId = (tenant: string, agentId: string, version: string): string => `${tenant}::${agentId}::${version}`;
@@ -497,6 +502,52 @@ const pendingApprovals = new DurableCollection<PendingRow>(
   undefined,
   (p) => p.tenant,
 );
+declareCollection('agent-deployment-pending-approvals', { // ADR 1169 P2
+  owner: 'agent-deployments', description: 'The claim of one agent version by the single open promotion-approval run waiting on it', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'released when the approval resolves or is cancelled, abandoned with its run when the agent is deleted, and reclaimed by the next claim once its run is gone or no longer waiting; no age-out' },
+  references: [{ field: 'agentId', target: 'sql:user_agents', onDelete: 'cascade' }, { field: 'runId', target: 'run', onDelete: 'keep' }],
+});
+
+/**
+ * RI-13 — a deleted user agent's open promotion approvals go with it.
+ *
+ * A user agent's id is derived from its persona (`user.<slug>`) and its
+ * revisions restart at 1 once the old ones are purged, so a re-created agent
+ * reuses both the id and the version strings. An approval still open for the
+ * deleted agent would otherwise be decided later and committed, re-planned
+ * against the NEW agent's rows (`onResolved` → `planTransition`): a human
+ * approval granted for content that no longer exists, applied to content nobody
+ * reviewed. So each open approval's gate is closed and its run failed
+ * (`dispatchGateResume` skips a terminal host-owned run), then the claim is
+ * deleted. Idempotent: a second call finds nothing.
+ */
+export async function abandonApprovalsOfDeletedAgent(storage: Storage, tenant: string, agentId: string): Promise<number> {
+  let n = 0;
+  let firstError: unknown;
+  for (const row of await pendingApprovals.listByPrefix(`${tenant}::${agentId}::`)) {
+    if (row.tenant !== tenant || row.agentId !== agentId) continue;
+    // Fail closed (review M1): a run that cannot be READ is not a run that is gone.
+    // Its claim is kept, so the approval is not released while it may still be
+    // decidable, and the error is rethrown after the other rows so the agent-
+    // deleted cascade records it for retry. Only a null read means "run gone".
+    try {
+      const run = await storage.getRun(row.runId);
+      if (run && !isTerminalRunStatus(run.status)) {
+        const now = nowIso();
+        for (const itr of await storage.listOpenInterrupts(row.runId)) {
+          await storage.resolveInterrupt(itr.interruptId, { cancelled: true, reason: 'agent_deleted' }, now);
+        }
+        await closeManagementRun(storage, row.runId, { code: 'agent_deleted', message: 'The agent was deleted before this approval was decided.' });
+      }
+    } catch (err) {
+      firstError ??= err;
+      continue;
+    }
+    if (await pendingApprovals.compareAndDelete(row)) n += 1;
+  }
+  if (n > 0) await audit(tenant, 'deployment.approval.abandoned', { agentId, count: n, reason: 'agent_deleted' });
+  if (firstError !== undefined) throw firstError;
+  return n;
+}
 
 async function releasePending(tenant: string, agentId: string, version: string, runId: string): Promise<void> {
   const row = await pendingApprovals.get(rowId(tenant, agentId, version));

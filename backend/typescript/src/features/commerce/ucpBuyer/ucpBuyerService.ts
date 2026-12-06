@@ -12,6 +12,7 @@
  * real money has no free threshold), resumed idempotently by `spendIdemKey`.
  */
 import { randomUUID } from 'node:crypto';
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { DurableCollection, hostExtStorage } from '../../../host/hostExtPersistence.js';
 import { makeMcpClient, McpError } from '../../../host/mcpClient.js';
 import { getProvider } from '../../connections/providerRegistry.js';
@@ -27,6 +28,7 @@ import { toStripeMinorUnits } from '../../billing/stripeApi.js';
 import { CURRENCIES } from '../commerceService.js';
 import { registerRetentionPurger } from '../../../host/retentionPurger.js';
 import { registerSubjectEraser } from '../../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../../host/subjectExport.js';
 import { subjectKeyForms } from '../../../host/subjectErasureRedaction.js';
 
 const log = createLogger('commerce.ucp-buyer');
@@ -104,6 +106,9 @@ export interface UcpPurchase {
 }
 
 const purchases = new DurableCollection<UcpPurchase>('commerce:ucp-purchase', (p) => p.purchaseId, undefined, (p) => p.tenantId);
+declareCollection('commerce:ucp-purchase', { // ADR 1169 P2
+  owner: 'commerce', description: 'An outbound UCP agent purchase: merchant, AP2 intent, cart and payment mandates, approval, merchant order id, confirmed total, status and the creating user', tenantKey: 'indexed', pii: ['createdBy', 'intentMandate'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'an org spend record kept for the spend cap and disputes; erasure and the confidential-pii retention window redact the person but keep the row' },
+});
 
 // ── R2 UCP-P2-M4 — lifecycle for a store nobody could erase ──────────────────
 // These rows carry `createdBy` (a first-party subject) and `intentMandate.intent` —
@@ -151,6 +156,38 @@ export async function eraseSubjectUcpPurchases(tenantId: string, subjectKey: str
   }
 }
 registerSubjectEraser(eraseSubjectUcpPurchases);
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectUcpPurchases`, matched
+ * the SAME way (this tenant's purchases; `createdBy` case-folded against the
+ * key's forms and raw spelling):
+ *  - `ucpPurchases`: each agent purchase the person created: the merchant, the
+ *    authorization sentence they wrote and its ceiling, the cart lines and total,
+ *    the merchant order id and confirmed total, status and when.
+ * Left out: the signed payment mandate (its proof is the host's credential) and
+ * the merchant's raw status string. Read only.
+ */
+export async function exportSubjectUcpPurchases(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms, raw } = subjectKeyForms(subjectKey);
+  const keys = new Set([...forms, raw].map((f) => f.toLowerCase()));
+  const out = (await purchases.listForTenantIndexed(tenantId))
+    .filter((p) => p.tenantId === tenantId && keys.has(p.createdBy.toLowerCase()))
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.purchaseId.localeCompare(b.purchaseId))
+    .map((p) => ({
+      purchaseId: p.purchaseId, orgId: p.orgId,
+      ...(p.merchantUrl !== undefined ? { merchantUrl: p.merchantUrl } : {}),
+      ...(p.merchantServerId !== undefined ? { merchantServerId: p.merchantServerId } : {}),
+      intent: { text: p.intentMandate.intent, maxAmountMinor: p.intentMandate.maxAmountMinor, currency: p.intentMandate.currency, createdAt: p.intentMandate.createdAt },
+      cart: { lines: p.cartMandate.lines.map((l) => ({ ...l })), totalMinor: p.cartMandate.totalMinor, currency: p.cartMandate.currency },
+      ...(p.extOrderId !== undefined ? { merchantOrderId: p.extOrderId } : {}),
+      ...(p.confirmedTotalMinor !== undefined ? { confirmedTotalMinor: p.confirmedTotalMinor } : {}),
+      ...(p.confirmedCurrency !== undefined ? { confirmedCurrency: p.confirmedCurrency } : {}),
+      status: p.status, createdBy: p.createdBy, createdAt: p.createdAt, updatedAt: p.updatedAt,
+    }));
+  return out.length ? { ucpPurchases: out } : {};
+}
+registerSubjectExporter(exportSubjectUcpPurchases, { mirrors: ['eraseSubjectUcpPurchases'] });
 
 export async function listPurchases(tenantId: string, orgId: string): Promise<UcpPurchase[]> {
   return (await purchases.listForTenantIndexed(tenantId)).filter((p) => p.orgId === orgId).sort((a, b) => b.createdAt.localeCompare(a.createdAt));

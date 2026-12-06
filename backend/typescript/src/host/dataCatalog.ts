@@ -1,0 +1,210 @@
+/**
+ * ADR 1169 — collection declarations and the data catalog.
+ *
+ * Every `DurableCollection` already registers itself (ADR 0284), so the app
+ * always knew WHICH stores exist. It never knew, in one place, what each one
+ * holds: who owns it, how it is scoped to a tenant, whether it carries personal
+ * data, how long rows live, and what it points at. Those facts were scattered
+ * across side-effect registrations (`declarePiiFields`, `registerSubjectEraser`,
+ * `registerRetentionPurger`, …) or lived only in reviewers' heads.
+ *
+ * A DECLARATION attaches those facts to the namespace itself — the same place
+ * the registry already lives — rather than to a second, feature-level manifest
+ * that could drift from it. `defineCollection` builds the collection and its
+ * declaration in one call. `buildDataCatalog` joins the live registry with the
+ * declarations, so a collection nobody declared shows up as undeclared instead
+ * of silently missing.
+ *
+ * Declarations are SET-ONCE per namespace (two handles over one namespace share
+ * one declaration — the WF-SHARE-1 shape). A second, DIFFERENT declaration for
+ * the same namespace throws at import, so two owners cannot disagree quietly.
+ */
+import { DurableCollection, registeredHostExtNamespaces, hostExtNamespaceIndexed } from './hostExtPersistence.js';
+import { registerCollectionSchema, type CollectionSchema } from './hostExtSchema.js';
+
+/** How long rows in a collection live. The retention sweep (Data A+ plan WS9)
+ *  will act on this; today it is a declared fact the catalog reports. */
+export type RetentionClass =
+  | { kind: 'permanent'; reason: string }
+  | { kind: 'operational'; days: number }
+  | { kind: 'event'; days: number }
+  | { kind: 'scratch'; hours: number };
+
+/** How a row is tied to its tenant. Drives teardown and, later, isolation. */
+export type TenantKeying =
+  /** `${tenantId}:…` at the start of the row id. */
+  | 'id-prefix'
+  /** A `tenantOf` index marker (`hostextidx:`). */
+  | 'indexed'
+  /** A top-level `tenantId` field in the row, no index. */
+  | 'field'
+  /** Host-level data that belongs to no tenant (config, registries). */
+  | 'host-global';
+
+export interface ReferenceDeclaration {
+  /** Field in this collection's row that holds the referenced id. */
+  field: string;
+  /** Namespace of the referenced collection, or `sql:<table>`. */
+  target: string;
+  /** What deleting the target must do to rows here. */
+  onDelete: 'cascade' | 'unlink' | 'refuse' | 'keep';
+  /** ADR 1188 grade fix DEL-1 — the field stores the id behind this prefix
+   *  (`conn:<connectionId>`), not the bare id. A value without the prefix points
+   *  at something else (e.g. a `relay:` lane) and is not a reference to the
+   *  target. The orphan scan strips it before the lookup; the delete engine
+   *  matches `prefix + id`. Absent: the field holds the bare id. */
+  valuePrefix?: string;
+}
+
+export interface CollectionDeclaration {
+  /** The feature id that owns the data, or `host` for core stores. */
+  owner: string;
+  /** One sentence: what a row is. */
+  description: string;
+  tenantKey: TenantKeying;
+  /** Fields that hold personal data, or `[]` when none do. */
+  pii: readonly string[];
+  /** How a data-subject erasure reaches this data. `eraser`: a registered
+   *  subject eraser deletes or scrubs it. `not-subject-keyed`: no row names a
+   *  person. `tenant-only`: the data is personal but reachable only by tenant
+   *  teardown (a stated gap, not a pass). */
+  erasure: 'eraser' | 'not-subject-keyed' | 'tenant-only';
+  retention: RetentionClass;
+  references?: readonly ReferenceDeclaration[];
+  /** ADR 1181 — how a row's KEY is built from the entity id, for a collection
+   *  whose `tenantKey` is `id-prefix` (the tenant leads the key, so a bare id
+   *  found in another row's reference field is not the key). `tenant-id` means
+   *  `${tenantId}${separator}${id}`. Optional: the orphan scan reports a
+   *  reference to an id-prefix collection without it as unresolvable rather than
+   *  guessing the separator. */
+  rowKey?: { kind: 'tenant-id'; separator: ':' | '::' };
+  /** ADR 1182 P5 (plan DOC-7) — the JSON Schema (draft 2020-12) of one row.
+   *  Every write through a `DurableCollection` over this namespace is checked
+   *  against it: logged and counted by default, refused only under the test
+   *  runner or `OPENWOP_HOSTEXT_SCHEMA_MODE=enforce` (`hostExtSchema.ts`).
+   *  Optional; the number of namespaces without one only goes down. */
+  schema?: CollectionSchema;
+}
+
+const DECLARATIONS = new Map<string, CollectionDeclaration>();
+
+const canonical = (d: CollectionDeclaration): string => JSON.stringify({
+  owner: d.owner, description: d.description, tenantKey: d.tenantKey, pii: [...d.pii].sort(), erasure: d.erasure,
+  retention: d.retention, references: [...(d.references ?? [])].map((r) => `${r.field}>${r.target}:${r.onDelete}${r.valuePrefix !== undefined ? `@${r.valuePrefix}` : ''}`).sort(),
+  rowKey: d.rowKey ?? null,
+  schema: d.schema ?? null,
+});
+
+/**
+ * Attach a declaration to a namespace. Idempotent for an identical declaration;
+ * throws for a conflicting one. Validates what it can at declaration time.
+ */
+export function declareCollection(namespace: string, decl: CollectionDeclaration): void {
+  if (!/^[a-z0-9][a-z0-9._-]*(:[a-z0-9._-]+)*$/i.test(namespace)) throw new Error(`declareCollection: "${namespace}" is not a namespace`);
+  if (!decl.owner.trim()) throw new Error(`declareCollection(${namespace}): owner is required`);
+  if (!decl.description.trim()) throw new Error(`declareCollection(${namespace}): description is required`);
+  if (decl.pii.length > 0 && decl.erasure === 'not-subject-keyed') {
+    throw new Error(`declareCollection(${namespace}): declares PII fields but says no row names a person`);
+  }
+  const r = decl.retention;
+  if ((r.kind === 'operational' || r.kind === 'event') && !(Number.isInteger(r.days) && r.days > 0)) throw new Error(`declareCollection(${namespace}): retention days must be a positive integer`);
+  if (r.kind === 'scratch' && !(Number.isInteger(r.hours) && r.hours > 0)) throw new Error(`declareCollection(${namespace}): retention hours must be a positive integer`);
+  if (r.kind === 'permanent' && !r.reason.trim()) throw new Error(`declareCollection(${namespace}): permanent retention needs a reason`);
+  for (const ref of decl.references ?? []) {
+    if (ref.valuePrefix !== undefined && ref.valuePrefix.length === 0) throw new Error(`declareCollection(${namespace}): reference ${ref.field} declares an empty valuePrefix`);
+  }
+  if (decl.rowKey && decl.tenantKey !== 'id-prefix') throw new Error(`declareCollection(${namespace}): rowKey describes a tenant-prefixed key, so tenantKey must be 'id-prefix'`);
+  const prior = DECLARATIONS.get(namespace);
+  if (prior && canonical(prior) !== canonical(decl)) {
+    throw new Error(`declareCollection: "${namespace}" is declared twice with different facts (owners: ${prior.owner}, ${decl.owner})`);
+  }
+  // ADR 1182 P5 — compiled now, so a malformed schema fails at import.
+  if (decl.schema) registerCollectionSchema(namespace, decl.schema);
+  DECLARATIONS.set(namespace, decl);
+}
+
+export function collectionDeclaration(namespace: string): CollectionDeclaration | undefined {
+  return DECLARATIONS.get(namespace);
+}
+
+/** Every namespace with a declaration, constructed yet or not. The `ns`
+ *  backfill (ADR 1180 P3) reads it: a declared namespace that is not yet
+ *  registered must not lose its rows to a registered parent prefix. */
+export function declaredCollectionNamespaces(): readonly string[] {
+  return [...DECLARATIONS.keys()];
+}
+
+export interface DefineCollectionOptions<T> extends CollectionDeclaration {
+  name: string;
+  idOf: (item: T) => string;
+  validate?: (parsed: unknown) => T | null;
+  tenantOf?: (item: T) => string;
+}
+
+/**
+ * Build a `DurableCollection` and declare it, in one call. The preferred way to
+ * add a store from ADR 1169 on. A `tenantKey: 'indexed'` declaration must pass
+ * `tenantOf`, and only an indexed one may.
+ */
+export function defineCollection<T>(opts: DefineCollectionOptions<T>): DurableCollection<T> {
+  const { name, idOf, validate, tenantOf, ...decl } = opts;
+  if (decl.tenantKey === 'indexed' && !tenantOf) throw new Error(`defineCollection(${name}): tenantKey 'indexed' needs tenantOf`);
+  if (decl.tenantKey !== 'indexed' && tenantOf) throw new Error(`defineCollection(${name}): tenantOf builds an index, so tenantKey must be 'indexed'`);
+  declareCollection(name, decl);
+  return new DurableCollection<T>(name, idOf, validate, tenantOf);
+}
+
+export interface DataCatalogEntry {
+  namespace: string;
+  declared: boolean;
+  /** For an undeclared namespace, the part before the first `:` — a hint at the
+   *  owner, not a fact. */
+  owner: string;
+  indexed: boolean;
+  /** grade-code CAT-1 — present (and `false`) only when a declaration names a
+   *  namespace no live collection registered: a mistyped `declareCollection`, or
+   *  a store that was removed. Absent on every registered namespace, so the
+   *  committed catalog only changes when there is such a finding. */
+  registered?: false;
+  declaration?: CollectionDeclaration;
+}
+
+export interface DataCatalog {
+  /** Bumped when the shape of this file changes. */
+  version: 1;
+  summary: { namespaces: number; declared: number; undeclared: number; withPii: number };
+  entries: DataCatalogEntry[];
+}
+
+/**
+ * Join the live collection registry with the declarations. Sorted by namespace
+ * so the committed file diffs cleanly. A declaration for a namespace that no
+ * live collection registered is reported too (`declared: true, indexed: false`)
+ * — a declared store that no longer exists is a finding, not a silent pass.
+ */
+export function buildDataCatalog(): DataCatalog {
+  const registered = new Set(registeredHostExtNamespaces());
+  const names = new Set([...registered, ...DECLARATIONS.keys()]);
+  const entries: DataCatalogEntry[] = [...names].sort().map((namespace) => {
+    const declaration = DECLARATIONS.get(namespace);
+    return {
+      namespace,
+      declared: declaration !== undefined,
+      owner: declaration?.owner ?? namespace.split(':')[0]!,
+      indexed: hostExtNamespaceIndexed(namespace) ?? false,
+      ...(registered.has(namespace) ? {} : { registered: false as const }),
+      ...(declaration ? { declaration } : {}),
+    };
+  });
+  const declared = entries.filter((e) => e.declared).length;
+  return {
+    version: 1,
+    summary: {
+      namespaces: entries.length,
+      declared,
+      undeclared: entries.length - declared,
+      withPii: entries.filter((e) => (e.declaration?.pii.length ?? 0) > 0).length,
+    },
+    entries,
+  };
+}

@@ -76,7 +76,11 @@ export interface ReviewRequest {
   /** ADR 0778 D8 — may THIS caller decide it? `false` = the server would
    *  refuse, so the card offers no decision. Absent = not stated (decide as before). */
   canDecide?: boolean;
-  policy?: { requiredApprovals: number; approvals: number; rejections: number; rejectionPolicy?: string };
+  policy?: {
+    requiredApprovals: number; approvals: number; rejections: number; rejectionPolicy?: string;
+    /** ADR 0924 P2b (review L2) — a per-party gate's approvals by party. */
+    parties?: Array<{ party: 'agency' | 'client'; min: number; approvals: number }>;
+  };
   summary?: string;
   /** ADR 0478 §3 — the proposing AGENT'S stated reasoning (attributed claim). */
   reasoning?: string;
@@ -176,7 +180,7 @@ export async function http<T>(path: string, init: RequestInit = {}): Promise<T> 
 }
 
 /** List reviews. Omitted status ⇒ the pending inbox. */
-export async function listReviews(status?: ReviewStatus, opts: { conversationId?: string; boardId?: string } = {}): Promise<ReviewRequest[]> {
+export async function listReviews(status?: ReviewStatus, opts: { conversationId?: string; boardId?: string; campaignId?: string } = {}): Promise<ReviewRequest[]> {
   const params = new URLSearchParams();
   if (status) params.set('status', status);
   // ADR 0311 P2 — conversation-scoped reviews (the chat strip). Server-side,
@@ -184,6 +188,9 @@ export async function listReviews(status?: ReviewStatus, opts: { conversationId?
   if (opts.conversationId) params.set('conversationId', opts.conversationId);
   // ADR 0311 P3 — board-scoped reviews (the board's Needs-review lane).
   if (opts.boardId) params.set('boardId', opts.boardId);
+  // ADR 1154 D5 — one campaign's reviews (the campaign page's Review step).
+  // The server narrows what the caller could already see; it never widens it.
+  if (opts.campaignId) params.set('campaignId', opts.campaignId);
   const q = params.size > 0 ? `?${params.toString()}` : '';
   return (await http<{ items: ReviewRequest[] }>(`${BASE}${q}`)).items;
 }

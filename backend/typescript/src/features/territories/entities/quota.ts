@@ -11,6 +11,7 @@
  * @see docs/adr/0272-sales-territory-management.md
  */
 
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
 import { validateQuota } from './rowGuards.js';
 import { OpenwopError } from '../../../types.js';
@@ -44,6 +45,10 @@ export interface Quota {
 }
 
 const quotas = new DurableCollection<Quota>('crm:territory-quota', (q) => q.quotaId, validateQuota, (q) => q.tenantId);
+declareCollection('crm:territory-quota', { // ADR 1169 P2
+  owner: 'territories', description: 'A territory quota for one period: amount, currency and per-rep splits', tenantKey: 'indexed', pii: ['repSplits'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept with its model; an erasure anonymizes the rep split' },
+  references: [{ field: 'modelId', target: 'crm:territory-model', onDelete: 'cascade' }],
+});
 const nowIso = (): string => new Date().toISOString();
 const quotaId = (modelId: string, territoryId: string, period: string): string => `${modelId}:${territoryId}:${period}`;
 const scoped = <T extends { tenantId: string; orgId: string }>(rows: T[], tenantId: string, orgId: string): T[] => rows.filter((r) => r.tenantId === tenantId && r.orgId === orgId);

@@ -19,12 +19,14 @@
  */
 import { randomUUID } from 'node:crypto';
 import { DurableCollection, hostExtStorage } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { onWorkflowForked } from '../../host/workflowsRegistry.js';
 import { casRepoint } from '../../host/forkRepoint.js';
 import { OpenwopError } from '../../types.js';
 import { registerJob, setJobEnabled, deleteJob, getJob, updateJob, isErasedJob, ONE_SHOT_CRON, type ScheduledJob, type ScheduleSkipReason } from '../../host/schedulingService.js';
 import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subjectErasure.js';
-import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
+import { subjectKeyForms, ERASED } from '../../host/subjectErasureRedaction.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { parseCron, computeNextFire } from '../../host/cronSchedule.js';
 import { getConversationMeta } from '../../host/conversationStore.js';
 import { isVisibleToAsync } from '../../host/conversationVisibility.js';
@@ -66,6 +68,10 @@ export interface ScheduledChat {
 // org rows; an org row's key is UNCHANGED from ADR 0125 (back-compat — no migration).
 const chats = new DurableCollection<ScheduledChat>('schedchat:config', (c) =>
   c.channelId ? `${c.tenantId}:chan:${c.channelId}:${c.chatId}` : `${c.tenantId}:${c.orgId}:${c.chatId}`);
+declareCollection('schedchat:config', { // ADR 1169 P2
+  owner: 'scheduled-agent-chats', description: 'A scheduled agent chat of an org or channel: agent, prompt, target conversation, cron cadence, timezone, turn workflow, enabled flag and the creating user', tenantKey: 'id-prefix', pii: ['createdBy', 'prompt'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until deleted; an erased creator or deleted agent pauses the chat rather than deleting it' },
+  references: [{ field: 'agentId', target: 'roster', onDelete: 'keep' }, { field: 'conversationId', target: 'chat:conversation', onDelete: 'keep' }, { field: 'workflowId', target: 'wfreg', onDelete: 'keep' }],
+});
 const jobIdOf = (chatId: string): string => `schedchat-${chatId}`;
 /** The feature's toggle id (ADR 0820 §8.2). Stamped as `featureId` on every
  *  scheduler job this feature registers, so the daemon's per-tenant fire-time gate
@@ -416,12 +422,42 @@ export async function eraseScheduledChatsSubject(tenantId: string, subjectKey: s
     if (c.tenantId !== tenantId) continue;      // defensive: a foreign-tenant prefix collision
     if (!forms.has(c.createdBy)) continue;      // only rows this subject authored
     await setJobEnabled(jobIdOf(c.chatId), false);   // stop it firing (idempotent)
-    await casChat(keyOfRow(c), (row) => (forms.has(row.createdBy) ? { ...row, enabled: false, createdBy: ERASED_SUBJECT, updatedAt: new Date().toISOString() } : null));
+    // CAT-11 (ADR 1169/1170) — the prompt is the person's own words and goes too.
+    // The schedule cannot be resumed once its creator is erased (`creatorErased`),
+    // so nothing ever needs it again. RESIDUAL: the scheduler job's
+    // `configurable.task`/`prompt` copy is not reached (`ScheduledJobPatch` has no
+    // configurable field); the job is disabled and refuses resume.
+    await casChat(keyOfRow(c), (row) => (forms.has(row.createdBy) ? { ...row, enabled: false, createdBy: ERASED_SUBJECT, prompt: ERASED, updatedAt: new Date().toISOString() } : null));
     rowsTouched += 1;
   }
   return { rowsTouched };
 }
 registerSubjectEraser(eraseScheduledChatsSubject);
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseScheduledChatsSubject`, matched
+ * the SAME way (this tenant's prefix, `createdBy` in `subjectKeyForms`).
+ *  - `scheduledChats`: each scheduled chat the person created: id, org or
+ *    channel, agent, the prompt they wrote, conversation, cadence, time zone,
+ *    workflow, whether it is on, and times.
+ * The scheduler job behind each one is not a separate row of theirs here (the
+ * eraser only disables it; its owner attribution is `eraseSubjectSchedules`').
+ * Read only.
+ */
+export async function exportScheduledChatsSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const out = (await chats.listByPrefix(`${tenantId}:`))
+    .filter((c) => c.tenantId === tenantId && forms.has(c.createdBy))
+    .map((c) => ({
+      chatId: c.chatId, ...(c.orgId ? { orgId: c.orgId } : {}), ...(c.channelId ? { channelId: c.channelId } : {}),
+      agentId: c.agentId, prompt: c.prompt, conversationId: c.conversationId, cronExpr: c.cronExpr,
+      ...(c.timezone ? { timezone: c.timezone } : {}), ...(c.workflowId ? { workflowId: c.workflowId } : {}),
+      enabled: c.enabled, createdBy: c.createdBy, createdAt: c.createdAt, updatedAt: c.updatedAt,
+    }));
+  return out.length ? { scheduledChats: out } : {};
+}
+registerSubjectExporter(exportScheduledChatsSubject, { mirrors: ['eraseScheduledChatsSubject'] });
 
 export async function deleteScheduledChat(tenantId: string, scope: ScheduledChatScope, chatId: string): Promise<void> {
   await mustGet(tenantId, scope, chatId);

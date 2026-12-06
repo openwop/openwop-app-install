@@ -33,6 +33,7 @@ const api = vi.hoisted(() => ({
   getAccess: vi.fn(async () => ({ canManage: true })), // ADR 0849 D1 — an admin by default
   listRecords: vi.fn(),
   getSubject: vi.fn(),
+  listDsarRequests: vi.fn(async () => []),
 }));
 vi.mock('../consentClient.js', async (importOriginal) => {
   const orig = await importOriginal<Record<string, unknown>>();

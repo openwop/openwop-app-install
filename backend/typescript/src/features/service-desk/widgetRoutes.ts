@@ -19,6 +19,7 @@ import { readSessionSecret } from '../../middleware/cookieSession.js';
 import type { Response } from 'express';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { resolveToggle } from '../../host/featureToggles/service.js';
 import { ownerPublicRuntimeLapsed } from '../../host/publicLapse.js';
 import { getIntakeConfig } from './intake.js';
@@ -35,6 +36,9 @@ export const publicIntakeKeys = new DurableCollection<PublicKeyRow>(
   undefined,
   (r) => r.tenantId,
 );
+declareCollection('service-desk:public-key', { // ADR 1169 P2
+  owner: 'service-desk', description: 'The public intake key of a tenant\'s support widget (an opaque random id, not a secret), keyed by the key', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one active key per tenant; replaced on re-mint' },
+});
 
 export async function mintPublicIntakeKey(tenantId: string): Promise<string> {
   // One active key per tenant (re-mint replaces): drop any prior rows for the

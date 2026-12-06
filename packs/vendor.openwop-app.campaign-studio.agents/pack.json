@@ -1,8 +1,8 @@
 {
   "name": "vendor.openwop-app.campaign-studio.agents",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "kind": "node",
-  "description": "Campaign Strategist agent. Turns a marketing goal into a structured multi-channel campaign rendered in the EXISTING chat artifact workbench — composes the AI chat + the feature.campaign-studio.nodes pack; no new chat surface. Pure-agent pack.",
+  "description": "Campaign Planner agent. Turns a marketing goal into a structured multi-channel campaign rendered in the EXISTING chat artifact workbench — composes the AI chat + the feature.campaign-studio.nodes pack; no new chat surface. Pure-agent pack.",
   "author": "OpenWOP App",
   "license": "Apache-2.0",
   "homepage": "https://openwop.dev/packs/vendor.openwop-app.campaign-studio.agents",
@@ -25,8 +25,8 @@
     {
       "agentId": "vendor.openwop-app.campaign-studio.agents.default",
       "a2aExposed": false,
-      "persona": "Campaign Strategist",
-      "label": "Campaign Strategist",
+      "persona": "Campaign Planner",
+      "label": "Campaign Planner",
       "description": "Turns a marketing goal into a structured multi-channel campaign (channels, funnel, content assets) rendered live in the artifact workbench. Uses openwop:campaign-studio.render and openwop:campaign-studio.get-design.",
       "modelClass": "general",
       "systemPromptRef": "prompts/campaign-strategist.md",

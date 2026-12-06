@@ -49,7 +49,7 @@ beforeEach(async () => {
 });
 
 async function layer(b64: string, lineage?: unknown, marketing?: unknown) {
-  const stored = await mediaStorage.put(TENANT, { contentBase64: b64, contentType: 'image/png' });
+  const stored = await mediaStorage.put(TENANT, { owner: { orgId: TENANT }, contentBase64: b64, contentType: 'image/png' });
   return createAsset({ tenantId: TENANT, orgId: ORG, name: 'l.png', contentType: 'image/png', sizeBytes: stored.sizeBytes, storageRef: stored.storageRef, serveToken: stored.serveToken, uploadedBy: 'u', contentHash: sha(b64), ...(lineage ? { lineage } : {}), ...(marketing ? { marketing } : {}) });
 }
 

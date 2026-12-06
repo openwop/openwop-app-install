@@ -29,6 +29,8 @@ import { deleteReactionsForConversation } from './messageReactionsStore.js';
 import { deleteReadStateForConversation } from './conversationReadState.js';
 import { deleteToolSummariesForConversation } from './chatToolSummaries.js';
 import { deleteExchangeClaimsForConversation } from './conversationExchangeIdem.js';
+import { deleteUiStateForConversation } from './uiStateStore.js';
+import { afterEntityDeleted } from './entityDeleted.js';
 
 /**
  * Delete a conversation and every sidecar keyed to it. Returns `false` when
@@ -58,6 +60,10 @@ export async function deleteConversationCompletely(
   await deleteReadStateForConversation(tenantId, conversationId);
   await deleteToolSummariesForConversation(tenantId, conversationId); // ADR 1040 D7 F3
   await deleteExchangeClaimsForConversation(tenantId, conversationId);
+  await deleteUiStateForConversation(tenantId, conversationId, messageIds);
   await fireConversationDeleted({ tenantId, conversationId, messageIds });
+  // ADR 1188 compare mode. Grade fix DEL-6: only a delete that happened is
+  // reported; a cascade re-run for a missing conversation is not evidence.
+  if (existed) afterEntityDeleted('chat:conversation', tenantId, conversationId);
   return existed;
 }

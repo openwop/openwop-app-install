@@ -16,6 +16,8 @@
  */
 import { createHash } from 'node:crypto';
 import { DurableCollection } from '../hostExtPersistence.js';
+import { declareCollection } from '../dataCatalog.js';
+import { onCampaignDeleted } from '../campaignLifecycle.js';
 import type { ActionClass, NotifySpec } from './types.js';
 
 export type VetoStatus = 'open' | 'vetoed' | 'elapsed';
@@ -43,6 +45,9 @@ export interface VetoRecord {
 }
 
 const vetoes = new DurableCollection<VetoRecord>('autonomy:veto', (r) => r.key, undefined, (r) => r.tenantId);
+declareCollection('autonomy:veto', { // ADR 1169 P2
+  owner: 'host', description: 'The veto window of one campaign step: run, gate, action class, rule, frozen notify spec, deadline, status, and who vetoed it and why', tenantKey: 'indexed', pii: ['vetoedBy', 'reason'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept as the record of the gate while its campaign exists; deleted with the campaign (ADR 1169 RI-9), and a campaign-less window only by tenant teardown' }, references: [{ field: 'campaignId', target: 'campaign-orchestration:campaign', onDelete: 'cascade' }],
+});
 
 export const vetoIdFor = (tenantId: string, runId: string, gateKey: string): string =>
   createHash('sha256').update([tenantId, runId, gateKey].join('\u0000')).digest('hex').slice(0, 24);
@@ -122,6 +127,18 @@ export async function listOpenVetoes(tenantId: string, campaignId: string): Prom
 }
 
 /** Subject erasure: `vetoedBy` names a person; it is redacted, the decision kept. */
+/** ADR 1170 P2 — the read half of `eraseVetoSubjects`: the vetoes cast by one of
+ *  the forms, with the reason they gave (both of which the eraser removes). */
+export async function vetoesCastBy(tenantId: string, forms: ReadonlySet<string>): Promise<Array<{ vetoId: string; orgId?: string; campaignId?: string; runId: string; actionClass: ActionClass; status: VetoStatus; vetoedBy: string; reason?: string; closedAt?: string }>> {
+  return (await vetoes.listForTenantIndexed(tenantId))
+    .flatMap((r) => (r.tenantId === tenantId && r.vetoedBy !== undefined && forms.has(r.vetoedBy) ? [{
+      vetoId: r.vetoId, ...(r.orgId !== undefined ? { orgId: r.orgId } : {}), ...(r.campaignId !== undefined ? { campaignId: r.campaignId } : {}),
+      runId: r.runId, actionClass: r.actionClass, status: r.status, vetoedBy: r.vetoedBy,
+      ...(r.reason !== undefined ? { reason: r.reason } : {}), ...(r.closedAt !== undefined ? { closedAt: r.closedAt } : {}),
+    }] : []))
+    .sort((a, b) => (a.closedAt ?? '').localeCompare(b.closedAt ?? '') || a.vetoId.localeCompare(b.vetoId));
+}
+
 export async function eraseVetoSubjects(tenantId: string, forms: ReadonlySet<string>, erasedRef: string): Promise<number> {
   let n = 0;
   for (const row of await vetoes.listForTenantIndexed(tenantId)) {
@@ -134,3 +151,18 @@ export async function eraseVetoSubjects(tenantId: string, forms: ReadonlySet<str
   }
   return n;
 }
+
+/**
+ * ADR 1169 RI-9 — a deleted campaign takes its veto windows with it. They are
+ * keyed `tenant::campaign::vetoId`, so this is one bounded prefix read. A window
+ * opened without a campaign (`-`) is not touched.
+ */
+export async function deleteVetoesForCampaign(tenantId: string, campaignId: string): Promise<number> {
+  if (!tenantId || !campaignId) return 0;
+  let n = 0;
+  for (const r of await vetoes.listByPrefix(`${tenantId}::${campaignId}::`)) {
+    if (r.tenantId === tenantId && r.campaignId === campaignId && (await vetoes.delete(r.key))) n++;
+  }
+  return n;
+}
+onCampaignDeleted('autonomy-veto-windows', async ({ tenantId, campaignId }) => { await deleteVetoesForCampaign(tenantId, campaignId); });

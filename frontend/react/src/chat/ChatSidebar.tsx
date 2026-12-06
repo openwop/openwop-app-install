@@ -3,6 +3,7 @@
  * input) inside a vertical flex container.
  */
 
+import { uploadOwnerOf } from '../client/mediaClient.js';
 import { selectPurgeableEmptyChats } from './lib/abandonedChat.js';
 import { attachmentCaps } from './lib/attachmentCaps.js';
 import { Button } from '../ui/Button.js';
@@ -836,6 +837,7 @@ export function ChatSidebar({ config, byokStored, onOpenSettings, onRemoveKey, t
         <ConversationView
           messages={session.messages}
           tenantId={tenantId}
+          uploadOwner={uploadOwnerOf(activeConversation)}
           draftKey={`openwop-app.chat.draft:${tenantId}:${session.id}`}
           {...(commentsContext ? { commentsContext: { orgId: commentsContext.orgId, sessionId: session.id } } : {})}
           onLiveTranscript={upsertTranscriptTurn}

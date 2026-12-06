@@ -131,7 +131,7 @@ export function registerComputerUseRevocation(storage?: Pick<Storage, 'getRun'>)
     } finally { runningSince = 0; }
   };
   // ADR 0650 — an interval worker enters the event seat explicitly.
-  const timer = setInterval(() => void runUnderWorkerContract(tick), SWEEP_MS);
+  const timer = setInterval(() => void runUnderWorkerContract(tick, { job: 'computer-use-revocation' }), SWEEP_MS);
   if (typeof timer.unref === 'function') timer.unref();
 }
 

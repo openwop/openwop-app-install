@@ -12,7 +12,7 @@
 import { registerCmsExperimentSurface } from './experimentSurface.js';
 import { startLegacyCmsExperimentContract } from './pageExperimentsService.js';
 import type { BackendFeature } from '../types.js';
-import { registerCmsExperimentStampResolver } from './pageExperimentsService.js';
+import { registerCmsExperimentStampResolver, registerLegacyMigrationOrgDeletedHook } from './pageExperimentsService.js';
 import { registerCmsRoutes } from './routes.js';
 import { registerContentProtocolRoutes } from './contentProtocolRoutes.js';
 import { registerCmsErasure } from './erasure.js';
@@ -53,6 +53,8 @@ export const cmsFeature: BackendFeature = {
     // R3 (UX_UPGRADE-content known-open) — DSAR erasure; registered with the
     // routes (the documents/media precedent) so a tenant that used CMS is erasable.
     registerCmsErasure();
+    // RI-13 (ADR 1161) — the org's legacy-experiment migration marker carries no `orgId`.
+    registerLegacyMigrationOrgDeletedHook();
     registerCmsRoutes(deps);
     // ADR 0748 — RFC 0103 §D `/v1/content/*` (delivery + admin ops) over the
     // same kernel rows; the one owner of that path space.

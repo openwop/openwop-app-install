@@ -30,7 +30,7 @@ let server: http.Server;
 
 const anonRead = async (token: string): Promise<number> => (await fetch(`${BASE}/host/openwop-app/assets/${token}`)).status;
 const settle = (): Promise<void> => new Promise((r) => setTimeout(r, 80)); // hooks run on setImmediate
-const image = async (tenantId: string): Promise<string> => (await storeMediaAsset(tenantId, { contentBase64: PNG, contentType: 'image/png' })).token;
+const image = async (tenantId: string): Promise<string> => (await storeMediaAsset(tenantId, { owner: { orgId: tenantId }, contentBase64: PNG, contentType: 'image/png' })).token;
 
 function client(): { post: (p: string, b?: unknown) => Promise<{ status: number; body: Record<string, unknown> }> } {
   let cookie = '';

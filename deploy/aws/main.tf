@@ -138,9 +138,51 @@ resource "aws_db_instance" "pg" {
   username               = var.db_username
   password               = random_password.db.result
   vpc_security_group_ids = [aws_security_group.db.id]
-  skip_final_snapshot    = true # CC-5: eval convenience — set false where data matters
   publicly_accessible    = false
-  tags                   = local.tags
+
+  # ── Recovery (deploy/RESTORE.md) ──
+  # Automated backups ON by default. On RDS a retention period above 0 is what
+  # enables point-in-time recovery: you can restore to any second inside the
+  # window, not only to the nightly snapshot.
+  backup_retention_period = local.db_backup_retention_days
+  backup_window           = "08:00-09:00" # UTC; keep clear of the app's hourly jobs
+  # RDS refuses a backup window that overlaps the maintenance window, and when
+  # no maintenance window is given it picks a RANDOM 30-minute slot — which can
+  # land inside 08:00–09:00 and fail `terraform apply`. Pin it clear of backups.
+  maintenance_window      = var.db_maintenance_window
+  copy_tags_to_snapshot   = true
+  # A second, synchronously replicated instance in another zone. Off by default
+  # because it roughly doubles the database cost; turn it on for production.
+  multi_az = local.db_multi_az
+  # `terraform destroy` now takes a final snapshot instead of discarding the
+  # data. (This was `skip_final_snapshot = true` until the 2026-11 data review:
+  # an evaluation convenience that made a mistyped destroy unrecoverable.)
+  skip_final_snapshot       = var.db_skip_final_snapshot
+  final_snapshot_identifier = var.db_skip_final_snapshot ? null : "${local.name}-pg-final"
+  deletion_protection       = local.db_deletion_protection
+
+  # ADR 1201 D1b — the production tier refuses a setting below its targets,
+  # the same way the app refuses a contradictory OPENWOP_RECOVERY_TIER.
+  lifecycle {
+    precondition {
+      condition     = var.recovery_tier != "production" || (local.db_multi_az && local.db_backup_retention_days >= 30 && local.db_deletion_protection)
+      error_message = "recovery_tier = production needs db_multi_az = true, db_backup_retention_days >= 30 and db_deletion_protection = true. Unset them to take the tier's values, or use recovery_tier = small-team."
+    }
+    precondition {
+      condition     = local.db_backup_retention_days >= 7
+      error_message = "Every recovery tier keeps at least 7 days of backups (ADR 1201 D2): db_backup_retention_days below 7 breaks the small-team target, and 0 turns backups off."
+    }
+  }
+
+  tags = local.tags
+}
+
+# ── Recovery tier (ADR 1201) ─────────────────────────────────────────────────
+locals {
+  recovery_production      = var.recovery_tier == "production"
+  db_backup_retention_days = var.db_backup_retention_days != null ? var.db_backup_retention_days : (local.recovery_production ? 30 : 7)
+  db_multi_az              = var.db_multi_az != null ? var.db_multi_az : local.recovery_production
+  db_deletion_protection   = var.db_deletion_protection != null ? var.db_deletion_protection : true
 }
 
 # ── ALB ──────────────────────────────────────────────────────────────────────
@@ -330,6 +372,10 @@ resource "aws_ecs_task_definition" "app" {
       { name = "NODE_ENV", value = "production" },
       { name = "PORT", value = "8080" },
       { name = "OPENWOP_DEPLOY_POSTURE", value = var.deploy_posture },
+      # ADR 1201 — the tier this stack was provisioned at. RDS keeps point-in-time
+      # recovery whenever backups are on, which every tier requires.
+      { name = "OPENWOP_RECOVERY_TIER", value = var.recovery_tier },
+      { name = "OPENWOP_RECOVERY_PITR", value = "true" },
       { name = "OPENWOP_COOKIE_SECURE", value = "true" },
       { name = "OPENWOP_SURFACE_BACKEND", value = "durable" },
       { name = "OPENWOP_BYOK_KMS_KEY", value = "aws-kms:${aws_kms_key.byok.arn}" },

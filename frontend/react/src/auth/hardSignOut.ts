@@ -29,6 +29,7 @@ import { containAuthChangeDispatch, fireAuthChanged, setCurrentIdToken } from '.
 import { registerSessionRefusalHandler, type SessionRefusalCode } from '../client/sessionRefusal.js';
 import { setBackendSessionUser } from './backendSession.js';
 import { signOut } from './firebase.js';
+import { sweepPersonalStorage } from '../platform/storage.js';
 
 /** The three server refusals + the self-service "sign out everywhere". */
 export type HardSignOutReason = SessionRefusalCode | 'self_revoked';
@@ -58,6 +59,11 @@ export function hardSignOut(why: HardSignOutReason): Promise<void> {
   // always runs to the end; a listener failure is logged.
   containAuthChangeDispatch('hardSignOut.token', () => setCurrentIdToken(null));
   setBackendSessionUser(null);
+  // ADR 1171 — a refused session (disabled, erased, revoked, signed out
+  // everywhere) leaves no personal data in this browser. An EXPIRED session does
+  // not sweep: the same person signs straight back in and must find everything
+  // as they left it (review finding). Synchronous and never throws.
+  if (why !== 'session_expired') sweepPersonalStorage();
   inflight = signOut()
     .catch(() => { /* IdP unreachable — the token is already dropped */ })
     .then(() => { containAuthChangeDispatch('hardSignOut.changed', () => { fireAuthChanged(); }); })

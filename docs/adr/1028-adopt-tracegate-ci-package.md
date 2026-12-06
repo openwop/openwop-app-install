@@ -98,6 +98,19 @@ package's own modules at the pinned version.
 > ran, so it can reuse such a test. Witness: `test-tracegate-package-shadow.sh` (the
 > fork-side cases; reading `selected.txt` again reddens 3).
 
+> **UPDATED 2026-12-02: the pin moves to `tracegate-ci@0.11.1`** (0.11.0 plus a `doctor --canary` fix, tracegate-ci #36). It is the first release
+> with one broker per machine (scope `machine`), so a daemon lease from this repo yields to
+> a gate from any other repo on the Mac. It also has `tracegate pr` (the per-PR bar, which
+> posts `local/pr-bar` on a head) and the solo re-check of every red with a bisect verdict
+> (tracegate-ci #34). The vendored broker in `scripts/vendor/tracegate-ci` already carries
+> the machine scope (`720b219`), so package and fork talk to the same broker. Every repo on
+> one Mac should move to 0.11.0 together: a 0.10.x client keeps its per-ledger broker and
+> can't see the others. This repo also drops its `"broker": {"scope": "ledger"}` pin (set 2026-12-01
+> to keep the old socket through the 720b219 re-vendor), or it would stay on a broker of its
+> own. Cutover on each Mac after merge: fast-forward `<checkout>-broker`, then in a gap with
+> no train registered stop the ledger broker by pid and let the next client start the
+> machine one from that worktree (VENDORED.md).
+
 > **CORRECTED 2026-11-23 (P1 exit, a third time): a recording expires, so the daemon now
 > re-records the package nightly.** MEASURED on `compare-frontend.tsv`: of the 24 rows
 > after 2026-11-18, 1 had the package selecting fewer than all files. Every row on

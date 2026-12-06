@@ -24,6 +24,22 @@ interface BreakdownRow { weight: number; score: number; weighted: number }
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { bootPlanningApp, makeClient, enableToggle, type Client } from './planningHarness.js';
+import type { HostErrorEnvelope } from '../src/types.js';
+import type { Organization } from '../src/host/accessControlService.js';
+import type { Strategy } from '../src/features/strategy/types.js';
+import type { TimelineItem } from '../src/features/strategy/timeline.js';
+import type { PriorityList, PlanningSession } from '../src/features/priority-matrix/types.js';
+import type { RankedIdea } from '../src/features/priority-matrix/priorityMatrixService.js';
+import type { VisibleScoreChange } from '../src/features/priority-matrix/scoreHistory.js';
+import type { DocumentRecord, DocumentVersion } from '../src/features/documents/documentsService.js';
+
+/** `GET …/ideas/:cardId/score-history` (priority-matrix routes). */
+type ScoreHistoryRes = {
+  history: VisibleScoreChange[];
+  breakdown: Array<{ criterionId: string; name: string; weight: number; score?: number; weighted?: number }>;
+  computedPriority?: number;
+  rank?: number;
+};
 
 let BASE = '';
 let closeApp: () => Promise<void>;
@@ -44,7 +60,7 @@ const PM = '/host/openwop-app/priority-matrix';
 async function login(): Promise<{ c: ReturnType<typeof client>; orgId: string }> {
   const c = client();
   expect((await c.post('/host/openwop-app/test/login', { email: `tl-${Date.now()}-${n++}@acme.test`, tenantId: `org:tl-${Date.now()}-${n++}` })).status).toBe(201);
-  const orgId = (await c.post('/host/openwop-app/orgs', { name: 'Acme' })).body.orgId;
+  const orgId = (await c.post<Organization>('/host/openwop-app/orgs', { name: 'Acme' })).body.orgId;
   return { c, orgId };
 }
 
@@ -58,7 +74,7 @@ describe('initiative dates + dependencies (ADR 0234 §C6)', () => {
       [[{ id: 'a', title: 'A', dependsOn: ['ghost'] }], /unknown initiative id: ghost/],
       [[{ id: 'a', title: 'A', dependsOn: ['a'] }], /cannot depend on itself/],
     ] as const) {
-      const r = await c.post(S, { orgId, title: 'Bad', initiatives });
+      const r = await c.post<HostErrorEnvelope>(S, { orgId, title: 'Bad', initiatives });
       expect(r.status, String(rule)).toBe(400);
       expect(r.body.error).toBe('validation_error');
       expect(r.body.message).toMatch(rule);
@@ -67,7 +83,7 @@ describe('initiative dates + dependencies (ADR 0234 §C6)', () => {
 
   it('projects the timeline with overdue + dependencyLate flags', async () => {
     const { c, orgId } = await login();
-    const s = (await c.post(S, {
+    const s = (await c.post<Strategy>(S, {
       orgId, title: 'Dated plan',
       initiatives: [
         { id: 'found', title: 'Foundation', startDate: '2020-01-01', endDate: '2099-06-30' },
@@ -77,7 +93,7 @@ describe('initiative dates + dependencies (ADR 0234 §C6)', () => {
     })).body;
     expect(s.id, JSON.stringify(s)).toBeTruthy();
 
-    const tl = await c.get(`${S}/${s.id}/timeline`);
+    const tl = await c.get<{ items: TimelineItem[] }>(`${S}/${s.id}/timeline`);
     expect(tl.status, JSON.stringify(tl.body)).toBe(200);
     const byId = new Map<string, Item>((tl.body.items as Item[]).map((i) => [i.id, i]));
     expect(byId.get('past')?.overdue).toBe(true);                   // ended 2020, not done
@@ -85,16 +101,16 @@ describe('initiative dates + dependencies (ADR 0234 §C6)', () => {
     expect(byId.get('found')?.overdue).toBeUndefined();             // ends 2099
 
     // Linked idea schedules join the projection.
-    const listId = (await c.post(`${PM}/lists`, { orgId, name: 'Bets', presetId: 'weighted' })).body.id;
+    const listId = (await c.post<PriorityList>(`${PM}/lists`, { orgId, name: 'Bets', presetId: 'weighted' })).body.id;
     await c.post(`${PM}/lists/${listId}/ideas`, { title: 'Dated idea' });
-    const cardId = (await c.get(`${PM}/lists/${listId}/ideas`)).body.ideas[0].card.id;
+    const cardId = (await c.get<{ ideas: RankedIdea[] }>(`${PM}/lists/${listId}/ideas`)).body.ideas[0].card.id;
     await c.put(`${PM}/lists/${listId}/ideas/${cardId}/schedule`, { targetDate: '2099-03-01' });
     await c.put(`${S}/${s.id}/links`, { links: [{ kind: 'priority-idea', listId, cardId }] });
-    const tl2 = await c.get(`${S}/${s.id}/timeline`);
+    const tl2 = await c.get<{ items: TimelineItem[] }>(`${S}/${s.id}/timeline`);
     expect((tl2.body.items as Item[]).some((i) => i.kind === 'idea-schedule' && i.title === 'Dated idea')).toBe(true);
 
     // The portfolio variant includes this strategy's items.
-    const port = await c.get(`${S}/timeline`);
+    const port = await c.get<{ items: TimelineItem[] }>(`${S}/timeline`);
     expect(port.status).toBe(200);
     expect((port.body.items as Item[]).some((i) => i.source.strategyId === s.id)).toBe(true);
   });
@@ -103,19 +119,19 @@ describe('initiative dates + dependencies (ADR 0234 §C6)', () => {
 describe('score history + breakdown + session rationale (ADR 0234 §C7)', () => {
   it('returns the B4 trail with a per-criterion breakdown; rationale persists', async () => {
     const { c, orgId } = await login();
-    const listId = (await c.post(`${PM}/lists`, { orgId, name: 'Scored', presetId: 'weighted' })).body.id;
+    const listId = (await c.post<PriorityList>(`${PM}/lists`, { orgId, name: 'Scored', presetId: 'weighted' })).body.id;
     await c.post(`${PM}/lists/${listId}/ideas`, { title: 'Scored idea' });
-    const cardId = (await c.get(`${PM}/lists/${listId}/ideas`)).body.ideas[0].card.id;
+    const cardId = (await c.get<{ ideas: RankedIdea[] }>(`${PM}/lists/${listId}/ideas`)).body.ideas[0].card.id;
 
     // Score twice → two history rows with prior/new priorities.
-    const criteria = ((await c.get(`${PM}/lists`)).body.lists as Array<{ id: string; criteriaSet: { criteria: Criterion[] } }>)
+    const criteria = ((await c.get<{ lists: PriorityList[] }>(`${PM}/lists`)).body.lists as Array<{ id: string; criteriaSet: { criteria: Criterion[] } }>)
       .find((l) => l.id === listId)!.criteriaSet.criteria;
     const scoresA: Record<string, number> = Object.fromEntries(criteria.map((cr) => [cr.id, 4]));
     const scoresB: Record<string, number> = Object.fromEntries(criteria.map((cr) => [cr.id, 8]));
     await c.put(`${PM}/lists/${listId}/ideas/${cardId}/scores`, { scores: scoresA });
     await c.put(`${PM}/lists/${listId}/ideas/${cardId}/scores`, { scores: scoresB });
 
-    const hist = await c.get(`${PM}/lists/${listId}/ideas/${cardId}/score-history`);
+    const hist = await c.get<ScoreHistoryRes>(`${PM}/lists/${listId}/ideas/${cardId}/score-history`);
     expect(hist.status, JSON.stringify(hist.body)).toBe(200);
     expect(hist.body.history).toHaveLength(2);
     expect(hist.body.history[1].priorPriority).toBe(hist.body.history[0].newPriority);
@@ -129,11 +145,11 @@ describe('score history + breakdown + session rationale (ADR 0234 §C7)', () => 
     expect(hist.body.computedPriority).toBeGreaterThan(0);
 
     // Session rationale: set at create, PATCHable, '' clears.
-    const session = (await c.post(`${PM}/lists/${listId}/sessions`, { mode: 'top-n', n: 1, rationale: 'Q3 focus: EU.' })).body;
+    const session = (await c.post<PlanningSession>(`${PM}/lists/${listId}/sessions`, { mode: 'top-n', n: 1, rationale: 'Q3 focus: EU.' })).body;
     expect(session.rationale).toBe('Q3 focus: EU.');
-    const patched = (await c.patch(`${PM}/lists/${listId}/sessions/${session.id}`, { rationale: 'Revised: EU + churn.' })).body;
+    const patched = (await c.patch<PlanningSession>(`${PM}/lists/${listId}/sessions/${session.id}`, { rationale: 'Revised: EU + churn.' })).body;
     expect(patched.rationale).toBe('Revised: EU + churn.');
-    const cleared = (await c.patch(`${PM}/lists/${listId}/sessions/${session.id}`, { rationale: '' })).body;
+    const cleared = (await c.patch<PlanningSession>(`${PM}/lists/${listId}/sessions/${session.id}`, { rationale: '' })).body;
     expect(cleared.id).toBe(session.id);
     expect(cleared.rationale).toBeUndefined();
   });
@@ -142,7 +158,7 @@ describe('score history + breakdown + session rationale (ADR 0234 §C7)', () => 
 describe('decision records (ADR 0233 §C8)', () => {
   it('requires documents; persists the record + canonical link when enabled', async () => {
     const { c, orgId } = await login();
-    const s = (await c.post(S, { orgId, title: 'Decided plan' })).body;
+    const s = (await c.post<Strategy>(S, { orgId, title: 'Decided plan' })).body;
 
     // documents OFF ⇒ honest 409 (the Document IS the record).
     await enableToggle('documents', 'off');
@@ -151,7 +167,7 @@ describe('decision records (ADR 0233 §C8)', () => {
     // documents ON ⇒ the record persists and links canonically.
     await enableToggle('documents', 'on');
     try {
-      const r = await c.post(`${S}/${s.id}/decisions`, {
+      const r = await c.post<{ documentId: string; strategy: Strategy }>(`${S}/${s.id}/decisions`, {
         title: 'Pick EU', decision: 'We enter the EU in Q1.',
         rationale: 'Largest under-served segment.', alternatives: 'APAC first (deferred).',
       });
@@ -159,7 +175,7 @@ describe('decision records (ADR 0233 §C8)', () => {
       expect(r.body.documentId).toBeTruthy();
       expect((r.body.strategy.links as Array<{ kind: string; documentId?: string }>).some((l) => l.kind === 'document' && l.documentId === r.body.documentId)).toBe(true);
       // The Document IS the record: it must hold the decision, not just exist.
-      const doc = await c.get(`/host/openwop-app/documents/orgs/${orgId}/documents/${r.body.documentId}`);
+      const doc = await c.get<DocumentRecord & { currentVersion: DocumentVersion | null }>(`/host/openwop-app/documents/orgs/${orgId}/documents/${r.body.documentId}`);
       expect(doc.status, JSON.stringify(doc.body)).toBe(200);
       expect(doc.body.kind).toBe('decision-record');
       expect(doc.body.currentVersion?.content).toContain('We enter the EU in Q1.');

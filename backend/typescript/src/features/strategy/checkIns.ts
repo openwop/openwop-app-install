@@ -17,10 +17,12 @@
  * Progress is computed AT READ from the latest CONFIRMED check-in (never
  * stored — `strategyHealth.ts` consumes the helpers below).
  */
+import { declarePiiFields } from '../../host/dataClassification.js';
 import { randomUUID } from 'node:crypto';
-import { ERASED_USER_REF } from '../../host/subjectErasureRedaction.js';
+import { ERASED, ERASED_USER_REF, freeTextMentionForms, mentionsSubject } from '../../host/subjectErasureRedaction.js';
 import { OpenwopError } from '../../types.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { createStrategyCheckInApproval, hasPendingApprovalForCheckIn, findApprovalForCheckIn, resolveApproval } from '../../host/approvalService.js';
 import type { Strategy, StrategyKeyResult, StrategyConfidence } from './types.js';
 import { strategyMutated } from './emit.js';
@@ -53,6 +55,9 @@ const checkIns = new DurableCollection<StrategyCheckIn>(
   undefined,
   (c) => c.tenantId,
 );
+declareCollection('strategy:checkin', { // ADR 1169 P2
+  owner: 'strategy', description: 'One measurement check-in under a key result of a strategy: value, note, confidence, status, origin, the acting principal or run and the deciding user', tenantKey: 'indexed', pii: ['actor', 'decidedBy', 'note'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the newest 200 per key result are kept; deleted when the strategy is hard-deleted' }, references: [{ field: 'strategyId', target: 'strategy:record', onDelete: 'cascade' }],
+});
 
 export const CHECKIN_CAP_PER_KR = 200;
 /** Default staleness window (days) — no confirmed check-in within it ⇒ stale. */
@@ -280,12 +285,27 @@ function clampWeight(w: number | undefined): number {
 /** R2 STR2-M7 — sever the person-link on the measurement trail. The check-in itself is
  *  business truth (it is what a KR's progress is computed from), so the row survives. */
 export async function eraseCheckInSubject(tenantId: string, forms: ReadonlySet<string>): Promise<void> {
+  const mention = freeTextMentionForms(forms);
   for (const r of await checkIns.list()) {
     if (r.tenantId !== tenantId) continue;
     const next = { ...r };
     let touched = false;
+    // ADR 1169/1170 CAT-9 — the free-text `note` is redacted when the subject
+    // wrote it (they are the `actor`) or it mentions them; another person's note
+    // that does not mention them is kept.
+    if (r.note !== undefined && r.note !== ERASED && (forms.has(r.actor) || mentionsSubject(r.note, mention))) { next.note = ERASED; touched = true; }
     if (forms.has(r.actor)) { next.actor = ERASED_USER_REF; touched = true; }
     if (r.decidedBy !== undefined && forms.has(r.decidedBy)) { next.decidedBy = ERASED_USER_REF; touched = true; }
     if (touched) await checkIns.put(next);
   }
+}
+
+// Census wave G — the member who checked in and the decider; eraseCheckInSubject tombstones them.
+declarePiiFields('strategy:checkin', ['actor', 'decidedBy'], { maskGloballyByFieldName: false });
+/** ADR 1170 P2 — the read twin of `eraseCheckInSubject` (same tenant, same two
+ *  fields, same `forms` match): the check-ins it would redact. Read only. */
+export async function listCheckInsForSubjectExport(tenantId: string, forms: ReadonlySet<string>): Promise<StrategyCheckIn[]> {
+  const mention = freeTextMentionForms(forms);
+  return (await checkIns.list()).filter((r) => r.tenantId === tenantId
+    && (forms.has(r.actor) || (r.decidedBy !== undefined && forms.has(r.decidedBy)) || (r.note !== undefined && mentionsSubject(r.note, mention))));
 }

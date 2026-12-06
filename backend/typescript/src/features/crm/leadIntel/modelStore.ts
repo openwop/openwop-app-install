@@ -12,6 +12,7 @@
  *
  * Every row carries `tenantId` and `orgId`, so `deleteOrg` sees a client's models.
  */
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
 import { OpenwopError } from '../../../types.js';
 import { randomUUID } from 'node:crypto';
@@ -40,9 +41,15 @@ const versions = new DurableCollection<StoredModel>(
   undefined,
   (m) => m.tenantId,
 );
+declareCollection('crm:lead-model', { // ADR 1169 P2
+  owner: 'crm', description: 'One immutable version of a client lead scoring model, with its author', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'versions are immutable history; an erasure redacts the author' },
+});
 
 export interface ActiveModelPointer { tenantId: string; orgId: string; modelId: string; version: number; activatedBy: string; activatedAt: string }
 const active = new DurableCollection<StoredPointer>('crm:lead-model-active', (p) => `${p.tenantId}::${p.orgId}`, undefined, (p) => p.tenantId);
+declareCollection('crm:lead-model-active', { // ADR 1169 P2
+  owner: 'crm', description: 'The pointer to the model version that scores one client leads, and who activated it', tenantKey: 'indexed', pii: ['activatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one pointer per client; an erasure redacts the activator' },
+});
 
 const nowIso = (): string => new Date().toISOString();
 
@@ -177,6 +184,32 @@ export async function eraseModelAttribution(tenantId: string, subjectKey: string
   }
   await redact(versions, 'createdBy', (m) => `${m.tenantId}::${m.orgId}::${m.modelId}::${m.version}`);
   await redact(active, 'activatedBy', (p) => `${p.tenantId}::${p.orgId}`);
+}
+
+/** ADR 1170 P2 — the read half of `eraseModelAttribution`, matched the SAME way
+ * (the actor's forms, or a pending attribution receipt carrying the subject's
+ * hash): each model version this person saved and each client model they
+ * activated. Version metadata only (client, model, version, content hash, when):
+ * the weights are the client's configuration. A staged attribution reads as
+ * `attribution: 'pending'`. Read only. */
+export async function modelAttributionFor(tenantId: string, subjectKey: string): Promise<{
+  saved: Array<{ orgId: string; modelId: string; version: number; contentHash: string; createdAt: string; attribution: 'recorded' | 'pending' }>;
+  activated: Array<{ orgId: string; modelId: string; version: number; activatedAt: string; attribution: 'recorded' | 'pending' }>;
+}> {
+  if (!tenantId || !subjectKey) return { saved: [], activated: [] };
+  const forms = subjectForms(subjectKey);
+  const hashes = new Set(forms.map((form) => tombstoneId(tenantId, form)));
+  const named = (actor: unknown): boolean => typeof actor === 'string' && actorForms(actor).some((form) => forms.includes(form));
+  const staged = (row: PendingAttribution): boolean => !!row.attributionPending?.subjectHashes.some((hash) => hashes.has(hash));
+  const saved = (await versions.listByPrefix(`${tenantId}::`))
+    .filter((m) => m.tenantId === tenantId && (named(m.createdBy) || staged(m)))
+    .sort((a, b) => a.orgId.localeCompare(b.orgId) || a.modelId.localeCompare(b.modelId) || a.version - b.version)
+    .map((m) => ({ orgId: m.orgId, modelId: m.modelId, version: m.version, contentHash: m.contentHash, createdAt: m.createdAt, attribution: named(m.createdBy) ? 'recorded' as const : 'pending' as const }));
+  const activated = (await active.listByPrefix(`${tenantId}::`))
+    .filter((p) => p.tenantId === tenantId && (named(p.activatedBy) || staged(p)))
+    .sort((a, b) => a.orgId.localeCompare(b.orgId))
+    .map((p) => ({ orgId: p.orgId, modelId: p.modelId, version: p.version, activatedAt: p.activatedAt, attribution: named(p.activatedBy) ? 'recorded' as const : 'pending' as const }));
+  return { saved, activated };
 }
 
 /** The model that scores a client's leads: its active version, else v0. */

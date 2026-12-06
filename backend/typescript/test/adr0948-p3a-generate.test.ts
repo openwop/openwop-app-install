@@ -32,12 +32,18 @@ import { listPages } from '../src/features/cms/cmsService.js';
 import { createAgentToolProvider } from '../src/host/agentToolProvider.js';
 import { FUNNELS_BLUEPRINTS_TOOL_ID, FUNNELS_GENERATE_TOOL_ID } from '../src/features/funnels/agentTools.js';
 import { toWireRunId } from '../src/host/v2Ids.js';
+import type { GenerateFunnelResult } from '../src/features/funnels/generateService.js';
 import { listCampaignRuns } from '../src/features/campaign-orchestration/campaignRunTag.js';
 
 let BASE = '';
 let close: () => Promise<void>;
 let n = 0;
 const FIXTURE = 'funnels.blueprint.test-lead';
+
+/** `GET …/funnels/orgs/:orgId/blueprints` (funnels/routes.ts): `parameters` is the chain's JSON Schema. */
+interface BlueprintsBody { blueprints: Array<{ chainId: string; parameters?: { properties?: Record<string, unknown> } }>; filledByGenerate: string[] }
+/** `GET /runs/:runId`: the fields this file reads. */
+interface RunBody { status: string; error?: unknown }
 const H = '/host/openwop-app';
 
 beforeAll(async () => {
@@ -89,24 +95,24 @@ function loadFixture(): void {
 async function team() {
   const tenantId = `org:p3a-${Date.now()}-${n++}`;
   const owner = makeClient(() => BASE);
-  const ownerId = (await owner.post(`${H}/test/login`, { email: uniqEmail('p3a-o'), tenantId })).body.user.userId as string;
-  const orgA = (await owner.post(`${H}/orgs`, { name: 'Client A' })).body.orgId as string;
-  const orgB = (await owner.post(`${H}/orgs`, { name: 'Client B' })).body.orgId as string;
+  const ownerId = (await owner.post<{ user: { userId: string } }>(`${H}/test/login`, { email: uniqEmail('p3a-o'), tenantId })).body.user.userId;
+  const orgA = (await owner.post<{ orgId: string }>(`${H}/orgs`, { name: 'Client A' })).body.orgId;
+  const orgB = (await owner.post<{ orgId: string }>(`${H}/orgs`, { name: 'Client B' })).body.orgId;
   const viewer = makeClient(() => BASE);
-  const viewerId = (await viewer.post(`${H}/test/login`, { email: uniqEmail('p3a-v'), tenantId })).body.user.userId as string;
+  const viewerId = (await viewer.post<{ user: { userId: string } }>(`${H}/test/login`, { email: uniqEmail('p3a-v'), tenantId })).body.user.userId;
   expect((await owner.post(`${H}/test/orgs/${encodeURIComponent(orgA)}/members`, { displayName: 'V', subject: viewerId, roles: ['viewer'] })).status).toBeLessThan(300);
   // `as never`: the brief input carries many optional fields; only these matter here.
   const brief = await createBrief(tenantId, orgA, ownerId, { name: 'Guide launch', productName: 'Guide' } as never);
   const briefB = await createBrief(tenantId, orgB, ownerId, { name: 'Other client', productName: 'X' } as never);
   return { tenantId, owner, ownerId, viewer, orgA, orgB, briefId: brief.id, briefB: briefB.id };
 }
-const gen = (c: Client, orgId: string, body: Record<string, unknown>) => c.post(`${H}/funnels/orgs/${encodeURIComponent(orgId)}/generate`, body);
+const gen = (c: Client, orgId: string, body: Record<string, unknown>) => c.post<GenerateFunnelResult>(`${H}/funnels/orgs/${encodeURIComponent(orgId)}/generate`, body);
 const code = (r: { body: unknown }): string => JSON.stringify(r.body);
 
 describe('ADR 0948 P3a — before the fixture is installed', () => {
   it('lists only the shipped blueprints and refuses an uninstalled one as unknown_blueprint', async () => {
     const t = await team();
-    const list = await t.owner.get(`${H}/funnels/orgs/${encodeURIComponent(t.orgA)}/blueprints`);
+    const list = await t.owner.get<BlueprintsBody>(`${H}/funnels/orgs/${encodeURIComponent(t.orgA)}/blueprints`);
     expect(list.status).toBe(200);
     expect(list.body.blueprints.filter((b: { chainId: string }) => b.chainId === FIXTURE)).toEqual([]);
     const tool = await createAgentToolProvider({ tenantId: t.tenantId, actingUserId: t.ownerId }).executeTool({ name: FUNNELS_BLUEPRINTS_TOOL_ID, input: { orgId: t.orgA } });
@@ -126,7 +132,7 @@ describe('ADR 0948 P3a — with a blueprint installed', () => {
 
   it('lists the blueprint with its own parameters; generate drafts a page and a funnel, nothing published', async () => {
     const t = await team();
-    const list = await t.owner.get(`${H}/funnels/orgs/${encodeURIComponent(t.orgA)}/blueprints`);
+    const list = await t.owner.get<BlueprintsBody>(`${H}/funnels/orgs/${encodeURIComponent(t.orgA)}/blueprints`);
     const bp = list.body.blueprints.find((b: { chainId: string }) => b.chainId === FIXTURE);
     expect(bp?.parameters?.properties?.headline).toMatchObject({ type: 'string' });
     expect(list.body.filledByGenerate).toEqual(['orgId', 'briefId', 'campaignId']);
@@ -134,12 +140,12 @@ describe('ADR 0948 P3a — with a blueprint installed', () => {
     await updateBrief(t.tenantId, t.briefId, { status: 'confirmed' } as never);
     const r = await gen(t.owner, t.orgA, { blueprintId: FIXTURE, briefId: t.briefId, params: { headline: 'Free watercolor guide' } });
     expect(r.status, code(r)).toBe(201);
-    const runId = r.body.runId as string;
+    const runId = r.body.runId;
     // The service returns the stored id; the protocol path takes the tenant-bound one.
     const wire = toWireRunId(runId, t.tenantId);
     // A run has no settle hook to await: poll its status until terminal.
-    await vi.waitFor(async () => { expect(['completed', 'failed']).toContain((await t.owner.get(`/runs/${wire}`)).body?.status); }, { timeout: 8000, interval: 50 });
-    const final = (await t.owner.get(`/runs/${wire}`)).body;
+    await vi.waitFor(async () => { expect(['completed', 'failed']).toContain((await t.owner.get<RunBody | undefined>(`/runs/${wire}`)).body?.status); }, { timeout: 8000, interval: 50 });
+    const final = (await t.owner.get<RunBody | undefined>(`/runs/${wire}`)).body;
     expect(final?.status, JSON.stringify(final?.error)).toBe('completed');
     const funnels = await listFunnels(t.tenantId, t.orgA);
     expect(funnels.map((f) => [f.name, f.status])).toEqual([['Free watercolor guide', 'draft']]);
@@ -188,7 +194,7 @@ describe('ADR 0948 P3a — with a blueprint installed', () => {
 
   it('a chain without the generate contract is not a blueprint', async () => {
     const t = await team();
-    const list = await t.owner.get(`${H}/funnels/orgs/${encodeURIComponent(t.orgA)}/blueprints`);
+    const list = await t.owner.get<BlueprintsBody>(`${H}/funnels/orgs/${encodeURIComponent(t.orgA)}/blueprints`);
     expect(list.body.blueprints.map((b: { chainId: string }) => b.chainId)).not.toContain('funnels.blueprint.no-contract');
   });
 

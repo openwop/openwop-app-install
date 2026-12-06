@@ -20,7 +20,8 @@ import { configureUserReasoningOverride } from '../../host/envelopeReasoningConf
 import { getNotificationEmitter } from '../../notifications/emitter.js';
 import { createLogger } from '../../observability/logger.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
-import { getUserPrefs, getUserByokUsage, incrementUserByokUsage, eraseSettingsSubject } from './prefsStore.js';
+import { registerSubjectExporter } from '../../host/subjectExport.js';
+import { getUserPrefs, getUserByokUsage, incrementUserByokUsage, eraseSettingsSubject, exportSettingsSubject } from './prefsStore.js';
 
 const log = createLogger('features.settings');
 const DEFAULT_SOFT_WARNING_PCT = 80;
@@ -31,6 +32,7 @@ export const settingsFeature: BackendFeature = {
     registerSettingsRoutes(deps);
     // CHAN-F19 #4 (ADR 0464 §9) — a DSAR deletes the person's prefs and usage counters.
     registerSubjectEraser(eraseSettingsSubject);
+    registerSubjectExporter(exportSettingsSubject, { mirrors: ['eraseSettingsSubject'] });
     // ── The personal BYOK budget lane (ADR 0396 P3, composing ADR 0178). ────
     configurePersonalByokBudget({
       async resolveCap(tenantId, userId) {

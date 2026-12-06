@@ -25,6 +25,8 @@ import {
 import { startCollaboratorExpiryNotices } from '../host/externalCollaboratorExpiry.js';
 import { runCollaboratorTurn } from '../host/collaboratorTurn.js';
 import { clearTurnMemory, readTurnMemory, registerCollaboratorTurnMemory } from '../host/collaboratorTurnMemory.js';
+import { clearGrantAttachments, deleteAttachment, registerCollabAttachments, storeAttachment, viewOf } from '../host/collabAttachments.js';
+import { scannerRequiredButMissing } from '../host/uploadScan.js';
 import { registerCollabProposalGate } from '../host/collabProposals.js';
 import { clientScopeOf } from '../host/grantScope.js';
 import { grantViewSection, grantViewSectionsFor, readGrantViewSection } from '../host/grantViewSections.js';
@@ -78,6 +80,7 @@ export function registerExternalCollaboratorRoutes(app: Express, storage: Storag
   startCollaboratorExpiryNotices();
   registerCollabProposalGate(); // ADR 1099 D6 — a member decides each collaborator proposal
   registerCollaboratorTurnMemory(); // ADR 1099 P3d — the conversation's erase hook
+  registerCollabAttachments(); // ADR 1197 P2 — the attachments' erase and purge hooks
 
   // ── The collaborator's side (ADR 0958 P2). A signed-in person in THEIR OWN home
   // tenant; every answer is derived from a grant they are bound to, so nothing here
@@ -117,6 +120,9 @@ export function registerExternalCollaboratorRoutes(app: Express, storage: Storag
       res.json({
         grant: { grantId: use.grant.grantId, resourceKind: use.grant.resource.kind, actions: use.grant.actions, expiresAt: use.grant.expiresAt },
         title: shown.title, clientName: shown.clientName, resource: shown.body, chat,
+        // ADR 1197 P4 — files can be attached where the chat is AND a scanner is set
+        // up (no scanner, no outsider uploads), so the portal never offers a dead control.
+        chatFiles: chat && !scannerRequiredButMissing(),
       });
     } catch (err) { next(err); }
   });
@@ -127,7 +133,8 @@ export function registerExternalCollaboratorRoutes(app: Express, storage: Storag
     try {
       res.set('Cache-Control', 'no-store'); // ADR 0887 S4
       const user = await resolveCallerUser(req);
-      const turn = await runCollaboratorTurn({ storage, grantId: req.params.grantId, userId: user.userId, message: (req.body ?? {}).message });
+      const body = (req.body ?? {}) as { message?: unknown; attachmentIds?: unknown };
+      const turn = await runCollaboratorTurn({ storage, grantId: req.params.grantId, userId: user.userId, message: body.message, attachmentIds: body.attachmentIds });
       if (turn.failed) throw new OpenwopError('service_unavailable', 'The project assistant could not answer. Try again.', 503, {});
       // The run is the firm's: its id is never handed to the outsider.
       res.json({ reply: turn.reply });
@@ -158,6 +165,31 @@ export function registerExternalCollaboratorRoutes(app: Express, storage: Storag
     try {
       const use = await conversationUse(req);
       await clearTurnMemory(use.grant.grantId);
+      // ADR 1197 D7 — starting over forgets the files attached to the conversation too.
+      await clearGrantAttachments(use);
+      res.status(204).end();
+    } catch (err) { next(err); }
+  });
+
+  /** ADR 1197 P2 — a file for the next turn, one per request. Only where the chat is
+   *  (the kind names an agent and its switch is on). No route returns the bytes. */
+  const chatUse = async (req: Request): Promise<GrantUse> => {
+    const use = await conversationUse(req);
+    if (!grantResourceKind(use.grant.resource.kind)?.turnAgentId) throw new OpenwopError('not_found', 'Not found.', 404, {});
+    return use;
+  };
+  app.post('/host/openwop-app/collab/grants/:grantId/attachments', async (req, res, next) => {
+    try {
+      res.set('Cache-Control', 'no-store');
+      const use = await chatUse(req);
+      const { attachment, created } = await storeAttachment(use, (req.body ?? {}) as Record<string, unknown>);
+      res.status(created ? 201 : 200).json({ attachment: viewOf(attachment) });
+    } catch (err) { next(err); }
+  });
+  app.delete('/host/openwop-app/collab/grants/:grantId/attachments/:attachmentId', async (req, res, next) => {
+    try {
+      const use = await chatUse(req);
+      await deleteAttachment(use, req.params.attachmentId);
       res.status(204).end();
     } catch (err) { next(err); }
   });

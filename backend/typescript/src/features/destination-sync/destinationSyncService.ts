@@ -7,6 +7,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { normalizeLabel, isNoOnwardUse, reEmitLabel } from '../cdp/purposeLabels.js';
 import { COLLECTED_IDENTITY_KEYS, collectedIdentityForms } from '../cdp/collectedEventIdentity.js';
@@ -92,6 +93,9 @@ export interface OnwardTriggerEnvelope {
 }
 
 const store = new DurableCollection<DestinationSync>('cdp:destination-sync', (s) => s.syncId, undefined, (s) => s.tenantId);
+declareCollection('cdp:destination-sync', { // ADR 1169 P2
+  owner: 'destination-sync', description: 'A destination sync config of a tenant: destination kind, source object, field map, mode, cursor, connection and warehouse or peer target', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'kept until a user deletes the sync' },
+});
 const MAX = { name: 160, mappings: 200, perTenant: 200 } as const;
 
 // ── pure primitives (the testable CDP-D core) ───────────────────────────────

@@ -13,6 +13,7 @@
 
 import { createHash } from 'node:crypto';
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
+import { declareCollection } from '../../../host/dataCatalog.js';
 import type { VideoReservation } from '../../../aiProviders/mediaBudget.js';
 import type { LikenessConsentSnapshot } from '../likenessConsent.js';
 
@@ -76,6 +77,9 @@ function isVideoJob(v: unknown): VideoJob | null {
 }
 
 const jobs = new DurableCollection<VideoJob>('creative-video:job', (j) => j.jobId, isVideoJob, (j) => j.tenantId);
+declareCollection('creative-video:job', { // ADR 1169 P2
+  owner: 'creative-video', description: 'An AI video generation job keyed by its request hash: kind, provider and model, status, provider job id, the produced asset, prompt snippet and hash, source still, reservation, connection, the likeness consent snapshot and the creating and submitting users', tenantKey: 'indexed', pii: ['createdBy', 'submitterUserId', 'likenessConsent.attestedBy', 'promptSnippet'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the replay anchor and spend record of a generation; no age-out is registered' }, references: [{ field: 'assetId', target: 'media:asset', onDelete: 'keep' }, { field: 'sourceAssetId', target: 'media:asset', onDelete: 'keep' }, { field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }],
+});
 
 /** Fork-stable request hash — the SUBMIT dedup key. Inputs only; NO run/node ids.
  *  `orgId` is included so two ORGS in one tenant with byte-identical inputs get

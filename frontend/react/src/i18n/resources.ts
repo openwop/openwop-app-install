@@ -124,6 +124,12 @@ for (const [path, loader] of Object.entries(import.meta.glob(['/src/features/*/i
  * headroom, 2026-10-26): every renderer is a page `chrome/features.tsx` lazy-imports
  * as a route, and nothing outside either directory reads the namespace.
  */
+/**
+ * The deferred AREA namespaces above, as a set the lazy-locale partition below reads
+ * (2026-11-30). The `en` globs stay literal because Vite needs literal patterns;
+ * `namespaceSplit.test.ts` pins this set to them and to vite.config.ts.
+ */
+const LAZY_AREA_NAMESPACES: ReadonlySet<string> = new Set(['featureToggles', 'assistantAction', 'workforces', 'settings']);
 for (const [path, loader] of Object.entries(import.meta.glob(['/src/featureToggles/i18n/en.ts', '/src/assistantAction/i18n/en.ts', '/src/workforces/i18n/en.ts', '/src/settings/i18n/en.ts']))) {
   enFeatureLoaders[nsFromPath(path)] = loader;
 }
@@ -207,6 +213,15 @@ const lazyLocaleGlobs: Record<string, Record<string, () => Promise<unknown>>> = 
  * the locale's shell chunk for the same reason they stay eager in `en` — they
  * render inside the chat feed, which is shell, not a route.
  *
+ * The deferred AREA namespaces (`LAZY_AREA_NAMESPACES`: featureToggles,
+ * assistantAction, workforces, settings) are deferred for every lazy locale too
+ * (2026-11-30). Until then only `en` deferred them, so each locale's shell chunk
+ * still carried ~24 kB gzip of route-only copy (`settings` alone ~15 kB) and
+ * `i18n-fr` reached 150.4 kB against the 150 kB chunk ceiling. Their readers are
+ * the same lazy routes and Suspense-owning panels whichever locale is active, so
+ * the guards that make the `en` deferral safe (`namespaceSplit.test.ts`) cover
+ * this too. A failed chunk resolves empty in the backend and falls back to `en`.
+ *
  * NOTE on the filter, because it looks like the trap ADR 0490 documents: that
  * trap was filtering an `{ eager: true }` glob, which bundles every match at
  * build time no matter what you do with the object afterwards. These globs are
@@ -223,6 +238,8 @@ function partitionLocaleGlobs(globs: Record<string, () => Promise<unknown>>): {
     // ADR 1031 — `src/adopter/features/<id>/` catalogs partition like first-party ones.
     const isFeature = /\/src\/(?:adopter\/)?features\/[^/]+\/i18n\//.test(path);
     if (isFeature && !SHELL_FEATURE_NAMESPACES.has(nsFromPath(path))) features[nsFromPath(path)] = loader;
+    // A deferred AREA catalog (`src/<area>/i18n/<locale>.ts`) leaves the shell too.
+    else if (!isFeature && /\/src\/[^/]+\/i18n\/[^/]+\.ts$/.test(path) && LAZY_AREA_NAMESPACES.has(nsFromPath(path))) features[nsFromPath(path)] = loader;
     else shell[path] = loader;
   }
   return { shell, features };

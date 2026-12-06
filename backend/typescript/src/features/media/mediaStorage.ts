@@ -12,7 +12,8 @@
  * horizon rather than the 7-day scratch TTL.
  */
 
-import { storeMediaAsset, deleteMediaAsset, resolveMediaAsset, listMediaAssetTokens, extendMediaAssetExpiry, capMediaAssetExpiry } from '../../host/inMemorySurfaces.js';
+import { storeMediaAsset, deleteMediaAsset, resolveMediaAsset, listMediaAssetTokens, extendMediaAssetExpiry, capMediaAssetExpiry, type MediaOwner } from '../../host/inMemorySurfaces.js';
+export type { MediaOwner } from '../../host/inMemorySurfaces.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { assetServeUrl } from '../../host/assetServePath.js';
 
@@ -30,15 +31,19 @@ export interface StoredBytes {
   sizeBytes: number;
 }
 
-/** Persist bytes for a tenant; returns the refs the asset metadata stores. */
+/** Persist bytes for a tenant; returns the refs the asset metadata stores.
+ *  ADR 1211 D1/D4 — `owner` is REQUIRED: the org (and optionally the project) that
+ *  owns the bytes, stamped on the byte row the serve route checks. A library write
+ *  passes its path org; `{ orgId: tenantId }` is the workspace root. */
 export async function put(
   tenantId: string,
-  input: { contentBase64: string; contentType: string },
+  input: { contentBase64: string; contentType: string; owner: MediaOwner },
 ): Promise<StoredBytes> {
   const stored = await storeMediaAsset(tenantId, {
     contentBase64: input.contentBase64,
     contentType: input.contentType,
     ttlSeconds: DURABLE_TTL_SECONDS,
+    owner: input.owner,
   });
   // In this impl the storage ref IS the capability token; a real backend would
   // return a bucket key for `storageRef` and mint a separate signed serve URL.

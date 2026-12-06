@@ -9,6 +9,7 @@
  */
 
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { CAS_RETRIES, entityEtag, staleWriteError } from './entityVersion.js';
 import {
   MIGRATION_STAGE_KEYS,
@@ -24,6 +25,9 @@ const journeys = new DurableCollection<MigrationJourney>(
   'migration',
   (j) => `${j.tenantId}:${j.workforceId}`,
 );
+declareCollection('migration', { // ADR 1169 P2
+  owner: 'host', description: 'One tenant migration journey for a workforce template: stage statuses, target, data manifest (data sources, sensitivity, approval model) and automation boundaries', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'tenant configuration, one row per workforce, no delete path today' }, references: [{ field: 'workforceId', target: 'workforce', onDelete: 'keep' }],
+});
 
 function nowIso(): string {
   return new Date().toISOString();

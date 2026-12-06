@@ -35,6 +35,10 @@
  *     execs `git` from the repo root. The only novel part here is that the
  *     binary is `bash`.
  *
+ * CORRECTED 2026-12-03: the "~2.5s" below is stale. The harness grew to 328
+ * cases and measured ~60 s quiet, 227 s at background QoS; see the watchdog in the
+ * test body. The double run in the gate (ci.sh + this file) is now the larger cost.
+ *
  * KNOWN COST, accepted: `npm run ci` now runs the harness twice (once at
  * `ci.sh:155`, once here) for ~2.5s. The lanes have different audiences — the
  * merge gate vs. the person iterating on backend tests, who is exactly the
@@ -45,7 +49,7 @@
  * 1 on a held cut lock) or the harness runs fewer cases than the floor below
  * (e.g. its summary line reports 0 passed).
  */
-import { execFileSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -53,6 +57,12 @@ import { describe, expect, it } from 'vitest';
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '../../..');
 const harness = join(repoRoot, 'scripts/test-deploy-gates.sh');
+/** The hang detector: the longest a LIVE harness goes without printing is one case
+ *  (the slowest, the no-gcloud PATH farm, measured 20 s at background QoS before it
+ *  was cut to one `ln` per directory). */
+const HARNESS_SILENCE_MS = 90_000;
+/** Outer bound only; the silence watchdog above is what catches a hang. */
+const HARNESS_OUTER_MS = 900_000;
 
 describe('deploy gates — the shell harness runs inside the backend suite (DGATE-3)', () => {
   it('the harness exists where ci.sh and this test both expect it', () => {
@@ -63,30 +73,44 @@ describe('deploy gates — the shell harness runs inside the backend suite (DGAT
 
   it(
     'every deploy-gate case passes',
-    () => {
-      let stdout = '';
-      try {
-        stdout = execFileSync('bash', [harness], {
-          cwd: repoRoot,
-          encoding: 'utf8',
-          // The harness spawns processes and does git work. On a loaded machine
-          // (this repo runs several sessions at once) it is SLOW, not wrong, so
-          // the timeout is generous — a bare timeout would read like a real
-          // failure and send the next person chasing a defect that isn't there.
-          // 240 s since 2026-10-03: the harness takes ~40 s on a quiet box and
-          // ~80 s at load 18, and a peer's full gate hit the old 120 s cap
-          // (`spawnSync bash ETIMEDOUT`) with every case passing when run alone.
-          timeout: 240_000,
-        });
-      } catch (err) {
+    async () => {
+      // A SILENCE watchdog, not a wall-clock deadline (CI flake workstream D,
+      // 2026-12-03). The harness prints one line per case, so a live run is never
+      // quiet for long; a hung one is. The old guard was `execFileSync(…, {timeout:
+      // 240_000})`: MEASURED, the harness takes ~60 s on a quiet machine and 227 s at
+      // background QoS, and in the gate it runs beside the whole backend suite (and
+      // beside ci.sh's own copy of it), so the 240 s cap was crossed in 16 red packets
+      // that week with every case passing when the file re-ran alone. The deadline
+      // measured the machine. Now: fail when the harness prints nothing for
+      // HARNESS_SILENCE_MS; otherwise wait for it to finish. The vitest budget below
+      // is only the outer bound.
+      const { code, signal, stdout, stderr, silent } = await new Promise<{
+        code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string; silent: boolean;
+      }>((resolve, reject) => {
+        // Its own process group, so a hang kill takes the harness's children too: a
+        // killed bash alone leaves e.g. a `sleep` holding the pipes open, and `close`
+        // would then wait for it (sabotage-measured: 310 s instead of 90 s).
+        const child = spawn('bash', [harness], { cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+        let out = '';
+        let err = '';
+        let silent = false;
+        const watchdog = setTimeout(() => {
+          silent = true;
+          try { if (child.pid !== undefined) process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
+        }, HARNESS_SILENCE_MS);
+        child.stdout.setEncoding('utf8').on('data', (d: string) => { out += d; watchdog.refresh(); });
+        child.stderr.setEncoding('utf8').on('data', (d: string) => { err += d; watchdog.refresh(); });
+        child.once('error', (e) => { clearTimeout(watchdog); reject(e); });
+        child.once('close', (c, sig) => { clearTimeout(watchdog); resolve({ code: c, signal: sig, stdout: out, stderr: err, silent }); });
+      });
+      if (code !== 0) {
         // Surface the harness's own output. A wrapped "exit 1" with no stdout is
         // undebuggable, and the harness already names each failing case.
-        const e = err as { stdout?: string; stderr?: string; message?: string };
         throw new Error(
-          `scripts/test-deploy-gates.sh FAILED.\n` +
-            `Adding a preflight gate usually needs a matching fixture line in the harness ` +
-            `(Gate 4 needed \`stamp_head\`).\n\n--- stdout ---\n${e.stdout ?? ''}\n` +
-            `--- stderr ---\n${e.stderr ?? ''}\n--- error ---\n${e.message ?? String(err)}`,
+          `scripts/test-deploy-gates.sh FAILED` +
+            (silent ? ` (no output for ${HARNESS_SILENCE_MS} ms: the harness HUNG, killed)` : ` (exit ${code}, signal ${signal})`) +
+            `.\nAdding a preflight gate usually needs a matching fixture line in the harness ` +
+            `(Gate 4 needed \`stamp_head\`).\n\n--- stdout ---\n${stdout}\n--- stderr ---\n${stderr}`,
         );
       }
 
@@ -100,6 +124,6 @@ describe('deploy gates — the shell harness runs inside the backend suite (DGAT
       // legitimately removes cases edits this floor in the same change.
       expect(passed).toBeGreaterThanOrEqual(305);
     },
-    250_000,
+    HARNESS_OUTER_MS,
   );
 });

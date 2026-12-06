@@ -26,27 +26,30 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { resolveRequestTimeoutMs } from '../middleware/requestTimeout.js';
+import type { Storage } from '../storage/storage.js';
 
 /**
- * The CLOSED set of endpoints that accept an `Idempotency-Key`.
+ * The CLOSED set of endpoints that accept an `Idempotency-Key`, spelled as
+ * CANONICAL endpoint ids (ADR 1194 I1: the code speaks canonical ids; the
+ * persisted spellings live in `LEGACY_LEDGER_NAMESPACE` below and nowhere else).
  *
  * Deliberately a union and not a string: `endpointId` is part of the ledger's
- * primary key, so a typo (`post:/v1/runs` vs `POST:/v1/runs`) would silently
+ * primary key, so a typo (`post:/runs` vs `POST:/runs`) would silently
  * mint a SECOND keyspace and reopen the cross-endpoint replay this key
  * component exists to prevent. A new participating route must add its literal
  * here, which makes registration a compile-time obligation rather than a
  * convention someone can forget.
  */
-export type IdempotentEndpoint = 'POST:/v1/runs' | 'POST:/v1/host/openwop-app/agents' | 'POST:/host/events/test' | 'POST:/host/openwop-app/crm/clients/:orgId/leads/:contactId/grade' | 'POST:/host/openwop-app/crm/clients/:orgId/leads/:contactId/route' | 'POST:/host/openwop-app/crm/clients/:orgId/leads/:contactId/qualify';  // ADR 0812 KEEP: a PERSISTED idempotency-key namespace (primary key + request digest), not a URL
+export type IdempotentEndpoint = 'POST:/runs' | 'POST:/host/openwop-app/agents' | 'POST:/host/events/test' | 'POST:/host/openwop-app/crm/clients/:orgId/leads/:contactId/grade' | 'POST:/host/openwop-app/crm/clients/:orgId/leads/:contactId/route' | 'POST:/host/openwop-app/crm/clients/:orgId/leads/:contactId/qualify';
+
+/** The `POST /runs` ledger endpoint, named once so other lanes claiming the SAME
+ *  ledger (ADR 0889 EVD-7 in-app eval creates) reference it, not a second literal. */
+export const RUNS_IDEMPOTENT_ENDPOINT = 'POST:/runs' satisfies IdempotentEndpoint;
 
 /** Every endpoint in the union, for tests and the lane tripwire. */
-/** The `POST /runs` ledger namespace, named once so other lanes claiming the SAME
- *  ledger (ADR 0889 EVD-7 in-app eval creates) reference it, not a second literal. */
-export const RUNS_IDEMPOTENT_ENDPOINT = 'POST:/v1/runs' satisfies IdempotentEndpoint;  // ADR 0812 KEEP: a PERSISTED idempotency-key namespace (primary key + request digest), not a URL
-
 export const IDEMPOTENT_ENDPOINTS: readonly IdempotentEndpoint[] = [
   RUNS_IDEMPOTENT_ENDPOINT,
-  'POST:/v1/host/openwop-app/agents',  // ADR 0812 KEEP: a PERSISTED idempotency-key namespace (primary key + request digest), not a URL
+  'POST:/host/openwop-app/agents',
   'POST:/host/events/test',  // RFC 0241 §B.5 (ADR 0825): `emitTestHostEvent`
   'POST:/host/openwop-app/crm/clients/:orgId/leads/:contactId/grade',
   'POST:/host/openwop-app/crm/clients/:orgId/leads/:contactId/route',
@@ -54,15 +57,70 @@ export const IDEMPOTENT_ENDPOINTS: readonly IdempotentEndpoint[] = [
 ];
 
 /**
+ * ADR 1194 I1 — the ONE place the persisted `/v1` ledger namespaces are spelled.
+ *
+ * Rows already in `idempotent_response` are keyed by these strings, and their
+ * `request_digest` binds them (`canonicalRequestDigest` hashes the namespace),
+ * while the request body is not stored. So a row cannot be renamed in place:
+ * it is read where it lives until it ages out (ADR 1194 D1).
+ *
+ * I1 (this release): a NEW row is still INSERTED under the legacy namespace, so
+ * a pre-I1 instance and an I1 instance contend on the same primary key during a
+ * rolling deploy (the existing `ON CONFLICT` keeps them exclusive). The claim
+ * ALSO looks up the canonical namespace, which only I2 writes, so rolling back
+ * from I2 to I1 keeps every I2 row visible. I2 flips `LEDGER_INSERTS_LEGACY`;
+ * I3 deletes this map once the drain is recorded.
+ */
+export const LEGACY_LEDGER_NAMESPACE = {
+  'POST:/runs': 'POST:/v1/runs',  // ADR 0812 KEEP: a PERSISTED idempotency-key namespace (primary key + request digest), not a URL — ADR 1194 I1 dual-read
+  'POST:/host/openwop-app/agents': 'POST:/v1/host/openwop-app/agents',  // ADR 0812 KEEP: a PERSISTED idempotency-key namespace (primary key + request digest), not a URL — ADR 1194 I1 dual-read
+} as const satisfies Partial<Record<IdempotentEndpoint, string>>;
+
+/** A persisted spelling from `LEGACY_LEDGER_NAMESPACE`. */
+export type LegacyLedgerNamespace = (typeof LEGACY_LEDGER_NAMESPACE)[keyof typeof LEGACY_LEDGER_NAMESPACE];
+
+/** Any `endpoint_id` a ledger row may carry: a canonical id, or a legacy spelling. */
+export type LedgerNamespace = IdempotentEndpoint | LegacyLedgerNamespace;
+
+/**
+ * ADR 1194 I1 — whether a NEW row is inserted under the legacy namespace.
+ * `true` in I1: pre-I1 binaries read only the legacy namespace, so I1 must keep
+ * writing it (rolling-safe both ways). I2 sets it to `false`.
+ */
+const LEDGER_INSERTS_LEGACY = true;
+
+function legacyNamespaceOf(endpoint: IdempotentEndpoint): LegacyLedgerNamespace | undefined {
+  return (LEGACY_LEDGER_NAMESPACE as Partial<Record<IdempotentEndpoint, LegacyLedgerNamespace>>)[endpoint];
+}
+
+function canonicalOf(ns: LedgerNamespace): IdempotentEndpoint {
+  for (const [canonical, legacy] of Object.entries(LEGACY_LEDGER_NAMESPACE)) {
+    if (legacy === ns) return canonical as IdempotentEndpoint;
+  }
+  return ns as IdempotentEndpoint;
+}
+
+/**
+ * The namespace a NEW row for `endpoint` is inserted under. It is also the
+ * `endpoint` label of `openwop.idempotency.claim`, so the label keeps its
+ * pre-I1 values in I1 and moves to the canonical ids only at I2 (ADR 1194).
+ */
+export function ledgerInsertNamespace(endpoint: IdempotentEndpoint): LedgerNamespace {
+  const legacy = legacyNamespaceOf(endpoint);
+  return legacy && LEDGER_INSERTS_LEGACY ? legacy : endpoint;
+}
+
+/**
  * The endpoint's SEMANTIC request version, mixed into the digest.
  *
  * Bump an entry when the meaning of a request body changes without its shape
  * changing — otherwise a client retrying across a deploy would match the old
- * digest and be served a response computed under the old semantics.
+ * digest and be served a response computed under the old semantics. A legacy
+ * namespace digests with its canonical endpoint's version.
  */
 const REQUEST_VERSION: Record<IdempotentEndpoint, string> = {
-  'POST:/v1/runs': 'v1',  // ADR 0812 KEEP: a PERSISTED idempotency-key namespace (primary key + request digest), not a URL
-  'POST:/v1/host/openwop-app/agents': 'v1',  // ADR 0812 KEEP: a PERSISTED idempotency-key namespace (primary key + request digest), not a URL
+  'POST:/runs': 'v1',
+  'POST:/host/openwop-app/agents': 'v1',
   'POST:/host/events/test': 'v1',
   'POST:/host/openwop-app/crm/clients/:orgId/leads/:contactId/grade': 'v1',
   'POST:/host/openwop-app/crm/clients/:orgId/leads/:contactId/route': 'v1',
@@ -96,7 +154,7 @@ const REQUEST_VERSION: Record<IdempotentEndpoint, string> = {
  * cross-implementation agreement is not required and a hand-rolled
  * canonicalization would be risk without benefit.
  */
-export function canonicalRequestDigest(body: unknown, endpoint: IdempotentEndpoint): string {
+export function canonicalRequestDigest(body: unknown, endpoint: LedgerNamespace): string {
   function sortDeep(v: unknown): unknown {
     if (v === null || typeof v !== 'object') return v;
     if (Array.isArray(v)) return v.map(sortDeep);
@@ -115,7 +173,12 @@ export function canonicalRequestDigest(body: unknown, endpoint: IdempotentEndpoi
   // lifted from one endpoint's row to validate a claim on another if some
   // later change reads a digest outside its key. Length-prefixed so
   // ("a","bc") and ("ab","c") cannot collide.
-  const prefix = `${endpoint} ${REQUEST_VERSION[endpoint]}`;
+  //
+  // ADR 1194 I1: the prefix is the NAMESPACE the row lives in, so a legacy row's
+  // digest stays byte-identical to what pre-I1 binaries wrote and read
+  // (`canonicalRequestDigest(body, 'POST:/v1/runs')` is unchanged), and a
+  // canonical row gets its own. Pinned by a golden digest in the ADR 1194 test.
+  const prefix = `${endpoint} ${REQUEST_VERSION[canonicalOf(endpoint)]}`;
   return createHash('sha256')
     .update(`${prefix.length}:${prefix} `)
     .update(JSON.stringify(sortDeep(body) ?? null))
@@ -191,10 +254,57 @@ export type IdempotentClaim =
    * is indistinguishable from a first claim, and the most interesting outcome
    * the ledger produces would be reported as the most routine one.
    */
-  | { outcome: 'claimed'; claimToken: string; reclaimed?: true }
+  /**
+   * `claimedAs` (ADR 1194 I1) is the namespace the claimed row LIVES in: the
+   * legacy spelling for a new I1 row or a legacy row reclaimed in place, the
+   * canonical id otherwise. `complete`, `release` and the run-create
+   * in-transaction commit MUST address this namespace, never re-derive one.
+   */
+  | { outcome: 'claimed'; claimToken: string; claimedAs: string; reclaimed?: true }
   /** A completed response already exists for this exact (tenant, endpoint, key, digest). */
   | { outcome: 'replay'; responseStatus: number; responseBody: string }
   /** Another caller holds the claim and has not finished. */
   | { outcome: 'in-flight' }
   /** Same key, DIFFERENT request digest — the caller broke the idempotency contract. */
   | { outcome: 'mismatch' };
+
+/**
+ * ADR 1194 I1 — the namespace fields of a ledger claim for `endpoint`: its
+ * canonical id and digest, plus the legacy namespace (and ITS digest) when the
+ * endpoint has one. Exported for tests; callers use `claimIdempotentLedger`.
+ */
+export function ledgerClaimNamespaces(endpoint: IdempotentEndpoint, body: unknown): {
+  endpoint: IdempotentEndpoint;
+  requestDigest: string;
+  legacy?: { endpoint: LegacyLedgerNamespace; requestDigest: string; insertHere: boolean };
+} {
+  const canonical = { endpoint, requestDigest: canonicalRequestDigest(body, endpoint) };
+  const legacy = legacyNamespaceOf(endpoint);
+  if (!legacy) return canonical;
+  return {
+    ...canonical,
+    legacy: { endpoint: legacy, requestDigest: canonicalRequestDigest(body, legacy), insertHere: LEDGER_INSERTS_LEGACY },
+  };
+}
+
+/**
+ * ADR 1194 I1 — THE way a route or lane claims the HTTP idempotency ledger.
+ *
+ * Callers name the canonical endpoint and hand over the body; this owns which
+ * namespaces are looked up, which one a new row is written under, and each
+ * one's digest. The result's `claimedAs` is what `complete`, `release` and
+ * `InsertRunOptions.idempotencyCommit` then address. No caller spells a
+ * namespace or computes a digest by hand.
+ */
+export function claimIdempotentLedger(
+  storage: Pick<Storage, 'claimIdempotentResponse'>,
+  input: { tenantId: string; endpoint: IdempotentEndpoint; key: string; body: unknown; createdAt?: string; leaseMs?: number },
+): Promise<IdempotentClaim> {
+  return storage.claimIdempotentResponse({
+    tenantId: input.tenantId,
+    key: input.key,
+    createdAt: input.createdAt ?? new Date().toISOString(),
+    leaseMs: input.leaseMs ?? idempotencyLeaseMs(),
+    ...ledgerClaimNamespaces(input.endpoint, input.body),
+  });
+}

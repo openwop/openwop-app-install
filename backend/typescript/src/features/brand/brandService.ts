@@ -40,8 +40,13 @@ import {
 } from './types.js';
 
 import { purgeBrandFonts } from './brandFonts.js';
+import { declareCollection } from '../../host/dataCatalog.js';
+import { ERASED, freeTextMentionForms, mentionsSubject } from '../../host/subjectErasureRedaction.js';
 
 const brands = new DurableCollection<Brand>('brand:brand', (b) => `${b.tenantId}::${b.id}`);
+declareCollection('brand:brand', { // ADR 1169 P2
+  owner: 'brand', description: 'One brand of an org: identity, voice profile, positioning, key phrases, channel voice rules, governance (with the allowed editors), creative locks and an optional parent brand', tenantKey: 'id-prefix', pii: ['createdBy', 'governance.allowedEditors'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'org configuration, kept until the brand is deleted' }, references: [{ field: 'parentBrandId', target: 'brand:brand', onDelete: 'unlink' }],
+});
 
 const log = createLogger('brand.service');
 
@@ -562,6 +567,12 @@ export async function updateBrand(
 export async function deleteBrand(tenantId: string, brandId: string): Promise<boolean> {
   const existing = await getBrand(tenantId, brandId);
   if (!existing) return false;
+  // ADR 1169 — unlink child brands first (a failure leaves the parent, retryable).
+  for (const child of await brands.listByPrefix(`${tenantId}::`)) {
+    if (child.tenantId !== tenantId || child.parentBrandId !== brandId) continue;
+    const { parentBrandId: _parent, ...rest } = child;
+    await brands.put({ ...rest, updatedAt: new Date().toISOString() });
+  }
   const deleted = await brands.delete(tenantKey(tenantId, brandId));
   // CS-DATA-7 — purge the brand's audit trail with it (tenant-erasure-friendly:
   // no orphaned `brand:audit` rows outliving the entity they describe). Best-effort.
@@ -575,6 +586,13 @@ export async function deleteBrand(tenantId: string, brandId: string): Promise<bo
   // ADR 0399 OQ-1 (C1) — the brand's custom fonts die with it (no orphan rows).
   try { await purgeBrandFonts(tenantId, brandId); }
   catch (e) { log.warn('brand font purge on delete failed — orphaned font rows may remain', { brandId, error: e instanceof Error ? e.message : String(e) }); }
+  // ADR 1193 — a workspace pointing at this brand falls back to the app brand (the
+  // read already fails closed; this removes the orphan pointer). Lazy: the pointer
+  // module imports this one.
+  try {
+    const { clearWorkspaceIdentityFor } = await import('./workspaceIdentity.js');
+    await clearWorkspaceIdentityFor(tenantId, brandId);
+  } catch (e) { log.warn('workspace identity clear on brand delete failed — the read still fails closed', { brandId, error: e instanceof Error ? e.message : String(e) }); }
   return deleted;
 }
 
@@ -652,6 +670,9 @@ export interface BrandAuditRow {
   changes: Array<{ field: string; from: unknown; to: unknown }>;
 }
 const brandAudit = new DurableCollection<BrandAuditRow>('brand:audit', (r) => `${r.tenantId}:${r.brandId}:${r.auditId}`);
+declareCollection('brand:audit', { // ADR 1169 P2
+  owner: 'brand', description: 'One guardrail-relevant change to a brand: who changed it, when, and the field-level before and after', tenantKey: 'id-prefix', pii: ['actor', 'changes'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'append-only audit trail, capped at the newest 500 rows per brand' }, references: [{ field: 'brandId', target: 'brand:brand', onDelete: 'cascade' }],
+});
 const AUDIT_CAP = 500;
 // ADR 0891 (grade BR2CD-2): `name` and `identity` too — the app brand's super-admin
 // edits are identity edits, and without them D9's attributed actor was never written.
@@ -675,6 +696,14 @@ export async function recordBrandAudit(tenantId: string, brandId: string, actor:
   } catch (e) {
     log.warn('brand audit trim failed — cap enforcement deferred', { brandId, error: e instanceof Error ? e.message : String(e) });
   }
+}
+
+/** ADR 1193 D3 — the workspace-identity pointer moved onto (`to: true`) or off
+ *  (`to: false`) this brand. Not a Brand-field diff, so it bypasses AUDIT_FIELDS;
+ *  the row is the same shape and trail (actor named; erased by the brand eraser). */
+export async function recordWorkspaceIdentityAudit(tenantId: string, brandId: string, actor: string, from: boolean, to: boolean): Promise<void> {
+  if (from === to) return;
+  await brandAudit.put({ auditId: `ba:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`, tenantId, brandId, actor, changedAt: new Date().toISOString(), changes: [{ field: 'workspaceIdentity', from, to }] });
 }
 
 export async function listBrandAudit(tenantId: string, brandId: string): Promise<BrandAuditRow[]> {
@@ -814,13 +843,31 @@ export async function eraseBrandStoreSubject(tenantId: string, forms: ReadonlySe
     await brands.put({ ...b, ...(creator ? { createdBy: tombstone } : {}), governance: { ...b.governance, allowedEditors: editors }, updatedAt: nextUpdatedAt(b.updatedAt) });
     touched += 1;
   }
+  // ADR 1169/1170 CAT-9 — a non-governance diff value (name, key phrases, voice,
+  // positioning, identity, …) is a copy of brand text, and the person can appear
+  // in it (an email in a voice example, a name in a phrase). A before/after value
+  // that MENTIONS the subject is replaced whole with the erased sentinel; a value
+  // that does not is kept, so the audit still says which field changed.
+  const mention = freeTextMentionForms(forms);
+  const scrubValue = (v: unknown): unknown => (mentionsSubject(v, mention) ? ERASED : v);
   for (const row of await brandAudit.listByPrefix(`${tenantId}:`)) {
     if (row.tenantId !== tenantId) continue;
-    const changes = row.changes.map((c) => (c.field === 'governance' ? { ...c, from: scrubEditors(c.from, forms), to: scrubEditors(c.to, forms) } : c));
+    const changes = row.changes.map((c) => (c.field === 'governance'
+      ? { ...c, from: scrubValue(scrubEditors(c.from, forms)), to: scrubValue(scrubEditors(c.to, forms)) }
+      : { ...c, from: scrubValue(c.from), to: scrubValue(c.to) }));
     const actor = forms.has(row.actor) ? tombstone : row.actor;
     if (actor === row.actor && JSON.stringify(changes) === JSON.stringify(row.changes)) continue;
     await brandAudit.put({ ...row, actor, changes });
     touched += 1;
   }
   return touched;
+}
+
+/** ADR 1170 P2 — the read twin of `eraseBrandStoreSubject`: the tenant's brands and
+ *  audit rows, over the same prefixes and tenant check. Read only. */
+export async function listBrandRowsForSubjectExport(tenantId: string): Promise<{ brands: Brand[]; audit: BrandAuditRow[] }> {
+  return {
+    brands: (await brands.listByPrefix(`${tenantId}::`)).filter((b) => b.tenantId === tenantId),
+    audit: (await brandAudit.listByPrefix(`${tenantId}:`)).filter((r) => r.tenantId === tenantId),
+  };
 }

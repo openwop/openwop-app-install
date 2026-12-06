@@ -20,13 +20,14 @@ import { Skeleton } from '../../ui/Skeleton.js';
 import { toast } from '../../ui/toast.js';
 import { announce as announceToScreenReader } from '../../ui/announce.js';
 import { useFeatureAccess } from '../../featureToggles/FeatureAccessContext.js';
-import { GlobeIcon, LockIcon, SaveIcon, ShieldIcon, TrashIcon, UnlockIcon } from '../../ui/icons/index.js';
+import { DownloadIcon, GlobeIcon, LockIcon, SaveIcon, ShieldIcon, TrashIcon, UnlockIcon } from '../../ui/icons/index.js';
 import {
   ConsentApiError, READMIT_ATTESTATION_MIN_CHARS,
-  deleteSubject, getAccess, getPolicy, getSubject, listOrgs, listRecords, readmitSubject, setPolicy,
+  deleteSubject, exportSubjectData, getAccess, getPolicy, getSubject, listOrgs, listRecords, readmitSubject, setPolicy,
   type ConsentChange, type ConsentPolicy, type ConsentRecord, type DefaultMode, type LegalHold, type Org, type SubjectErasureResult,
 } from './consentClient.js';
 import { ReadmitSubjectDialog } from './ReadmitSubjectDialog.js';
+import { DsarRequestsPanel } from './DsarRequestsPanel.js';
 
 function CatChips({ c }: { c: ConsentRecord['categories'] }): JSX.Element {
   const { t } = useTranslation('consent');
@@ -235,11 +236,18 @@ export function ConsentPage(): JSX.Element {
   // CONS-UX-5 — the irreversible action has a pending state. Both the Erase
   // button and the receipt's Retry read it; the handler refuses re-entry on it.
   const [erasing, setErasing] = useState(false);
+  // ADR 1170 / 1178 — the admin export door, and a counter that re-reads the
+  // request log after an export or erasure answered one of its requests.
+  const [exporting, setExporting] = useState(false);
+  const [dsarReload, setDsarReload] = useState(0);
   // CONS-UX-29 — the receipt's Retry is the control the operator is ON when the
   // retry fires. `loading` disables it (browsers drop focus from a disabled
   // control), so remember that it held focus and hand it back once the new
   // receipt has replaced the old one.
   const retryRef = useRef<HTMLButtonElement | null>(null);
+  /** EXP-1 — a clean erasure clears the key, which natively disables the focused
+   *  Erase button; focus moves to the key field, where the next action starts. */
+  const lookupKeyRef = useRef<HTMLInputElement | null>(null);
   const refocusRetry = useRef(false);
   useEffect(() => {
     if (erasing || !refocusRetry.current) return;
@@ -362,6 +370,21 @@ export function ConsentPage(): JSX.Element {
     }
   }, [orgId, lookupKey, refusedAsMember, t]);
 
+  const doExport = useCallback(async () => {
+    const key = lookupKey.trim();
+    if (!orgId || !key || exporting) return;
+    setExporting(true);
+    try {
+      const r = await exportSubjectData(orgId, key);
+      // A partial export still saves the file; the toast must not read as whole.
+      if (r.complete) toast.success(t('exportSaved', { subjectKey: key, count: r.rowCount }));
+      else toast.error(t('exportPartial', { subjectKey: key, count: r.failed }));
+      setDsarReload((n) => n + 1);
+    } catch (e) {
+      if (!refusedAsMember(e)) toast.error(t('exportFailed', { subjectKey: key }));
+    } finally { setExporting(false); }
+  }, [orgId, lookupKey, exporting, refusedAsMember, t]);
+
   const doErase = useCallback(async (override?: string) => {
     const key = (override ?? lookupKey).trim();
     if (!orgId || !key) return;
@@ -396,8 +419,9 @@ export function ConsentPage(): JSX.Element {
       // .trim()}`) while the receipt told the operator to "run it again" — the
       // only way to obey was to re-read the key out of the receipt sentence and
       // retype it. A gate with no exit, on the irreversible action.
-      if (result.erasure.failed === 0) setLookupKey('');
+      if (result.erasure.failed === 0) { setLookupKey(''); lookupKeyRef.current?.focus(); }
       load(orgId);
+      setDsarReload((n) => n + 1);
       // CONS-G1 — a partial erasure is NOT a success. `failed` counts feature
       // stores that still hold this subject's data.
       setReceipt({ orgId, subjectKey: key, seq: ++receiptSeq.current, ...result });
@@ -672,6 +696,7 @@ export function ConsentPage(): JSX.Element {
               <label className="u-grid u-gap-1">
                 <span className="u-label-sm">{t('subjectKeyLabel')}</span>
                 <input
+                  ref={lookupKeyRef}
                   value={lookupKey}
                   /* CONS-UX-3 — editing the key INVALIDATES the result. Without
                      this, alice's consent state stayed on screen, unlabelled,
@@ -682,11 +707,25 @@ export function ConsentPage(): JSX.Element {
               </label>
               <div className="action-bar">
                 <Button type="submit" variant="quiet" disabled={!lookupKey.trim()}>{t('lookup')}</Button>
+                {/* EXP-1 — busy is aria-disabled (doExport / doErase guard re-entry),
+                    not native `disabled`, so a keyboard user keeps focus on the
+                    button for the whole export or erasure. */}
+                <Button
+                  type="button"
+                  variant="secondary"
+                  disabled={!lookupKey.trim()}
+                  className={exporting ? 'is-disabled' : undefined}
+                  aria-disabled={exporting || undefined}
+                  aria-busy={exporting || undefined}
+                  onClick={() => void doExport()}
+                ><DownloadIcon /> {t('exportSubject')}</Button>
                 <Button
                   type="button"
                   variant="danger"
                   disabled={!lookupKey.trim() || legalHold != null}
-                  loading={erasing}
+                  className={erasing ? 'is-disabled' : undefined}
+                  aria-disabled={erasing || undefined}
+                  aria-busy={erasing || undefined}
                   title={legalHold ? t('legalHoldEraseDisabled') : undefined}
                   onClick={() => void doErase()}
                 ><TrashIcon /> {t('erase')}</Button>
@@ -839,6 +878,9 @@ export function ConsentPage(): JSX.Element {
               ) : null}
           </div>
           )}
+
+          {/* ADR 1178 — the request log names people, so it is the admin tier too. */}
+          {canManage === false || accessLoading || !orgId ? null : <DsarRequestsPanel orgId={orgId} reloadKey={dsarReload} />}
 
           {/* CONS-5 — the records list is the consent REGIME's collection; it is
               empty by construction when the regime is off. ADR 0849 D1 — and it names

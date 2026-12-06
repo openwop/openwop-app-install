@@ -8,8 +8,10 @@
  * subject (`user:<id>` / `agent:<id>`) within a tenant; default = NOT granted.
  */
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 
 export interface MemoryExtractionGrant {
   tenantId: string;
@@ -22,6 +24,9 @@ export interface MemoryExtractionGrant {
 }
 
 const grants = new DurableCollection<MemoryExtractionGrant>('memextract:grant', (g) => `${g.tenantId}:${g.subject}`);
+declareCollection('memextract:grant', { // ADR 1169 P2
+  owner: 'memory-auto-extract', description: 'The consent grant that lets chat auto-extract durable memory for one subject, with the principal who set it', tenantKey: 'id-prefix', pii: ['subject', 'grantedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one row per subject, overwritten on grant or revoke; deleted by subject erasure' },
+});
 
 /** Set (or clear) the extraction grant for a subject. Idempotent. */
 export async function setExtractionGrant(tenantId: string, subject: string, granted: boolean, actor: string): Promise<MemoryExtractionGrant> {
@@ -85,10 +90,55 @@ export async function eraseExtractionGrants(tenantId: string, subjectKey: string
     }
     // ACTOR — someone else's grant that the erased person set. The grant is not
     // theirs to destroy, but their id must not survive in it.
-    if (forms.has(g.grantedBy)) {
-      await grants.put({ ...g, grantedBy: ERASED_SUBJECT });
-    }
+    if (forms.has(g.grantedBy)) await reattributeGrant(`${g.tenantId}:${g.subject}`, forms);
   }
 }
 
+const REATTRIBUTE_ATTEMPTS = 5;
+
+/** Re-attribute one grant's actor with a compare-and-swap against the row AS IT IS
+ *  NOW, never the listed snapshot. A plain `put` of the snapshot overwrote a revoke
+ *  that landed between the eraser's list and its write, so a withdrawn consent came
+ *  back as `granted:true`. Each attempt re-reads; a row whose actor is no longer the
+ *  erased person (someone re-set it) needs nothing, and a vanished row is done.
+ *  Exhausting the attempts THROWS: an erasure that could not complete must not
+ *  report success, and the erasure run retries it. */
+async function reattributeGrant(id: string, forms: ReadonlySet<string>): Promise<void> {
+  for (let attempt = 0; attempt < REATTRIBUTE_ATTEMPTS; attempt += 1) {
+    const current = await grants.get(id);
+    if (!current || !forms.has(current.grantedBy)) return;
+    if (await grants.compareAndSwap(current, { ...current, grantedBy: ERASED_SUBJECT })) return;
+  }
+  throw new Error(`memextract:grant: could not re-attribute ${id} — the grant kept changing concurrently`);
+}
+
 registerSubjectEraser(eraseExtractionGrants);
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseExtractionGrants`, matched the
+ * SAME way (the tenant prefix, `subjectKeyForms`):
+ *  - `memoryExtractionGrant`: the grant ABOUT the person (`subject`): granted
+ *    or not, when. The setter, unless it is the person, is `other-participant`.
+ *  - `memoryExtractionGrantsSet`: grants the person set for someone else: the
+ *    subject is `other-participant`; granted, when.
+ * Read only.
+ */
+export async function exportExtractionGrants(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const about: unknown[] = [];
+  const set: unknown[] = [];
+  for (const g of await grants.listByPrefix(`${tenantId}:`)) {
+    if (g.tenantId !== tenantId) continue;
+    if (forms.has(g.subject)) {
+      about.push({ subject: g.subject, granted: g.granted, grantedBy: forms.has(g.grantedBy) ? g.grantedBy : 'other-participant', updatedAt: g.updatedAt });
+    } else if (forms.has(g.grantedBy)) {
+      set.push({ subject: 'other-participant', granted: g.granted, grantedBy: g.grantedBy, updatedAt: g.updatedAt });
+    }
+  }
+  return {
+    ...(about.length ? { memoryExtractionGrant: about } : {}),
+    ...(set.length ? { memoryExtractionGrantsSet: set } : {}),
+  };
+}
+registerSubjectExporter(exportExtractionGrants, { mirrors: ['eraseExtractionGrants'] });

@@ -25,6 +25,7 @@
 
 import type { Request } from 'express';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { isWorkspaceMember, listWorkspaceRootMembers } from '../../host/accessControlService.js';
 import { callerSubject, tenantOf } from '../../host/requestSubject.js';
 import { resolveSessionSubject } from '../../host/sessionAuthority.js';
@@ -33,6 +34,7 @@ import { OpenwopError } from '../../types.js';
 import { resolveCallerUser } from '../users/usersGuards.js';
 import { getUser, type User } from '../users/usersService.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 
 export type DirectoryScope =
   | { kind: 'home'; tenantId: string }
@@ -58,6 +60,9 @@ const shares = new DurableCollection<WorkspaceShare>(
   undefined,
   (s) => s.workspaceId,
 );
+declareCollection('profiles:ws-share', { // ADR 1169 P2
+  owner: 'profiles', description: 'One person\'s opt-in to be listed in one workspace directory: the user, the member subject that proved membership and when', tenantKey: 'indexed', pii: ['userId', 'memberSubject'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the person un-shares, or their profile is erased or purged' }, references: [{ field: 'userId', target: 'profiles:profile', onDelete: 'cascade' }],
+});
 
 /** The most people one workspace read returns; the route says when it truncated. */
 export const WORKSPACE_DIRECTORY_CAP = 500;
@@ -147,16 +152,31 @@ function isLiveMember(row: WorkspaceShare, members: ReadonlySet<string>): boolea
 }
 
 /** The live shares of one workspace: each row re-verified (still a root member,
- *  still an active user). A stale row is skipped, not deleted: a member who
+ *  still an active user, still listed by the person's own profile). A stale row is skipped, not deleted: a member who
  *  leaves and is re-admitted keeps the choice they made (stated in ADR 0888 D1). */
 export async function listLiveShares(workspaceId: string): Promise<{ users: User[]; truncated: boolean }> {
   const rows = (await shares.listForTenantIndexed(workspaceId)).filter((r) => r.workspaceId === workspaceId);
   rows.sort((a, b) => a.sharedAt.localeCompare(b.sharedAt));
   const members = await rootMemberSubjects(workspaceId);
   const live = rows.filter((r) => isLiveMember(r, members));
-  const users = (await Promise.all(live.slice(0, WORKSPACE_DIRECTORY_CAP).map((r) => getUser(r.userId))))
-    .filter((u): u is User => u !== null && u.status === 'active');
+  const users = (await Promise.all(live.slice(0, WORKSPACE_DIRECTORY_CAP).map((r) => optedInUser(workspaceId, r.userId))))
+    .filter((u): u is User => u !== null);
   return { users, truncated: live.length > WORKSPACE_DIRECTORY_CAP };
+}
+
+/** The share row is an INDEX; `profile.sharedWorkspaceIds` is the source of truth.
+ *  A row can outlive it — home-tenant teardown deletes the profile but not the
+ *  workspace-keyed row, and a share/unshare race can leave one behind — so a read
+ *  admits the person only while their own profile (in their HOME tenant, the
+ *  tenant the share was made from) still lists this workspace. Two point reads
+ *  per row (user, profile), no scan. Runtime import: `profilesService` imports
+ *  this module, so a static edge would close a cycle. */
+async function optedInUser(workspaceId: string, userId: string): Promise<User | null> {
+  const user = await getUser(userId);
+  if (!user || user.status !== 'active') return null;
+  const { getProfile } = await import('./profilesService.js');
+  const profile = await getProfile(user.tenantId, user.userId);
+  return profile && (profile.sharedWorkspaceIds ?? []).includes(workspaceId) ? user : null;
 }
 
 /** One person's live share in one workspace, or null (no existence oracle: an
@@ -166,8 +186,7 @@ export async function getLiveShare(workspaceId: string, userId: string): Promise
   const [row, members] = await Promise.all([shares.get(shareKey(workspaceId, userId)), rootMemberSubjects(workspaceId)]);
   if (!row || row.workspaceId !== workspaceId) return null;
   if (!isLiveMember(row, members)) return null;
-  const user = await getUser(row.userId);
-  return user && user.status === 'active' ? user : null;
+  return optedInUser(workspaceId, row.userId);
 }
 
 /** The raw share row (unverified) — for the writer, which keeps the first `sharedAt`. */
@@ -206,3 +225,21 @@ export async function eraseWorkspaceShare(tenantId: string, subjectKey: string):
   return { rowsTouched: touched };
 }
 registerSubjectEraser(eraseWorkspaceShare);
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseWorkspaceShare`, matched the
+ * SAME way (this workspace's index; `userId` or `memberSubject` equal to the key):
+ *  - `workspaceDirectoryShare`: the person's opt-in to be listed in this
+ *    workspace's directory: the user id, the member subject that proved
+ *    membership and when.
+ * Read only.
+ */
+export async function exportWorkspaceShare(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const out = (await shares.listForTenantIndexed(tenantId))
+    .filter((r) => r.workspaceId === tenantId && (r.userId === subjectKey || r.memberSubject === subjectKey))
+    .sort((a, b) => a.sharedAt.localeCompare(b.sharedAt))
+    .map((r) => ({ workspaceId: r.workspaceId, userId: r.userId, memberSubject: r.memberSubject, sharedAt: r.sharedAt }));
+  return out.length ? { workspaceDirectoryShare: out } : {};
+}
+registerSubjectExporter(exportWorkspaceShare, { mirrors: ['eraseWorkspaceShare'] });

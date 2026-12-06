@@ -12,6 +12,7 @@
 import { designSectionMarkdown, heroQueueMarkdown } from '../cms/designSections.js';
 import { pricingPlans } from '../cms/pricingPlans.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { createLogger } from '../../observability/logger.js';
 import { hashToken, isTokenHash, mintToken } from '../../host/capabilityToken.js';
 import { OpenwopError } from '../../types.js';
@@ -47,6 +48,7 @@ import { getEntryUnfiltered, resolveEntryBody, readableBy as promptReadableBy } 
 import { projectAppForShare } from '../app-builder/shareProjection.js';
 import { registerKvAgeOut } from '../../host/kvAgeOut.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { onCanvasDeleted } from '../../host/canvasLifecycle.js';
 import { onConversationDeleted } from '../../host/conversationLifecycle.js';
@@ -740,6 +742,9 @@ const links = new DurableCollection<ShareLink>(
   // ADR 1141 D4 — and a deleted link's pending code and verified sessions.
   async (tokenHash) => { await purgeFrameViewsForToken(tokenHash); await clearVerification(tokenHash); },
 );
+declareCollection('sharing:link', { // ADR 1169 P2
+  owner: 'sharing', description: 'A public share link of one resource, keyed by the sha256 of its token (the raw token is never stored): resource type and id, label, the publishing user, expiry, view cap and count, revoke and death instants, an optional bound recipient with its address hash, and verification counters', tenantKey: 'indexed', pii: ['createdBy', 'recipient', 'recipientEmailHash'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept while the link is live; aged out 30 days after it is revoked or expires' }, references: [{ field: 'resourceId', target: 'canvas', onDelete: 'cascade' }],
+});
 /** ADR 0328 P7 — per-FRAME view analytics for shared decks (and any framed
  *  canvas type later): one row per (link token, frame index), CAS-incremented
  *  from the public viewer. Read back only through the owner-gated management
@@ -756,6 +761,9 @@ const frameViews = new DurableCollection<FrameView>(
   },
   (v) => v.tenantId,
 );
+declareCollection('sharing:frameview', { // ADR 1169 P2
+  owner: 'sharing', description: 'The view count of one frame of a shared deck under one link, keyed by the link token hash and frame index', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'deleted with its link' }, references: [{ field: 'tokenHash', target: 'sharing:link', onDelete: 'cascade' }],
+});
 
 const log = createLogger('features.sharing');
 const nowIsoSharing = (): string => new Date().toISOString();
@@ -1303,6 +1311,23 @@ export async function purgeLinksForResource(tenantId: string, resourceType: Reso
     }
   }
   return purged;
+}
+
+/** ADR 1170 P2 — for a subject export: the links on these resources of one
+ *  type in one tenant (the links `purgeLinksForResource` would delete with them),
+ *  as plain rows. Read through the tenant index, like the management list. Left
+ *  out: `tokenHash` (the link's credential digest), the recipient and its hash
+ *  (another person) and the verification state. Read only. */
+export async function shareLinksForResourcesExport(tenantId: string, resourceType: ResourceType, resourceIds: ReadonlySet<string>): Promise<Array<Record<string, unknown>>> {
+  if (!tenantId || resourceIds.size === 0) return [];
+  return (await links.listForTenantIndexed(tenantId))
+    .filter((l) => l.tenantId === tenantId && l.resourceType === resourceType && resourceIds.has(l.resourceId))
+    .map((l) => ({
+      resourceType: l.resourceType, resourceId: l.resourceId, orgId: l.orgId, ...(l.label ? { label: l.label } : {}),
+      createdBy: l.createdBy, createdAt: l.createdAt, ...(l.expiresAt ? { expiresAt: l.expiresAt } : {}),
+      ...(l.maxViews !== undefined ? { maxViews: l.maxViews } : {}), ...(l.viewCount !== undefined ? { viewCount: l.viewCount } : {}),
+      ...(l.lastViewedAt ? { lastViewedAt: l.lastViewedAt } : {}), revoked: l.revoked, ...(l.revokedAt ? { revokedAt: l.revokedAt } : {}),
+    }));
 }
 
 /** DATA-AB-1 — the retention survive-condition predicate (ADR 0382). Sharing OWNS the
@@ -2095,6 +2120,55 @@ export async function eraseSharingRecipient(tenantId: string, subjectKey: string
 declarePiiFields('sharing.link', ['createdBy', 'recipient', 'recipientEmailHash']);
 registerSubjectEraser(async function eraseSharingSubject(tenantId, subjectKey) { await eraseSubjectSharing(tenantId, subjectKey); });
 registerSubjectEraser(async function eraseSharingRecipientSubject(tenantId, subjectKey) { await eraseSharingRecipient(tenantId, subjectKey); });
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSharingSubject` AND
+ * `eraseSharingRecipientSubject`, matched the SAME way as each (the complete
+ * scan, this tenant's rows only):
+ *  - `shareLinksCreated`: each share link the person published (`createdBy`
+ *    equal to the key): resource, label, expiry, view cap and count, revoked,
+ *    when. A recipient on it is another person and is left out.
+ *  - `shareLinksReceived`: each link addressed to the person (the address hash
+ *    taken at mint, the recipient contact id, or a contact recipient's current
+ *    address): resource, the recipient as stored, expiry, revoked, when. The
+ *    publisher, unless it is the person, is `other-participant`.
+ * Left out of both: `tokenHash` (the link credential's digest),
+ * `recipientEmailHash` and the verification state. Read only (the contact
+ * survivor read writes nothing).
+ */
+export async function exportSharingSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const folded = subjectKey.trim().toLowerCase();
+  const hash = createHash('sha256').update(folded).digest('hex');
+  const base = (l: ShareLink): Record<string, unknown> => ({
+    resourceType: l.resourceType, resourceId: l.resourceId, orgId: l.orgId, createdAt: l.createdAt,
+    ...(l.expiresAt ? { expiresAt: l.expiresAt } : {}), revoked: l.revoked, ...(l.revokedAt ? { revokedAt: l.revokedAt } : {}),
+  });
+  const created: unknown[] = [];
+  const received: unknown[] = [];
+  for (const l of await links.list()) {
+    if (l.tenantId !== tenantId) continue;
+    if (l.createdBy === subjectKey) {
+      created.push({
+        ...base(l), ...(l.label ? { label: l.label } : {}), createdBy: l.createdBy,
+        ...(l.maxViews !== undefined ? { maxViews: l.maxViews } : {}), ...(l.viewCount !== undefined ? { viewCount: l.viewCount } : {}),
+        ...(l.lastViewedAt ? { lastViewedAt: l.lastViewedAt } : {}),
+      });
+    }
+    if (!l.recipient) continue;
+    let match = l.recipientEmailHash === hash || (l.recipient.kind === 'contact' && l.recipient.contactId === subjectKey);
+    if (!match && l.recipient.kind === 'contact' && folded.includes('@')) {
+      const current = await resolveContactSurvivor(tenantId, l.recipient.contactId).catch(() => null);
+      match = Boolean(current?.email && current.email.trim().toLowerCase() === folded);
+    }
+    if (match) received.push({ ...base(l), recipient: l.recipient, createdBy: l.createdBy === subjectKey ? l.createdBy : 'other-participant' });
+  }
+  return {
+    ...(created.length ? { shareLinksCreated: created } : {}),
+    ...(received.length ? { shareLinksReceived: received } : {}),
+  };
+}
+registerSubjectExporter(exportSharingSubject, { mirrors: ['eraseSharingSubject', 'eraseSharingRecipientSubject'] });
 
 // ─── WF-SHARE-3 — the delete cascade, on the OWNER's seam ────────────────────
 //

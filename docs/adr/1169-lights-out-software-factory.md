@@ -108,6 +108,52 @@ each repo whose main moved deploys automatically under the user's standing night
 Any failure shifts traffic back to the kept previous revision by name (ADR 1166 D12), confirms
 the old commit is serving, and sends fix requests to the owners of the PRs in that deploy.
 
+> **CORRECTED 2026-12-02 — reconciled with ADR 1198 (one rollback path).** While
+> #6325 waited, main gained ADR 1198 (`docs/adr/1198-deploy-smoke-auto-rollback.md`):
+> a browser smoke after verify, and `scripts/lib/deploy-rollback.sh`, which rolls
+> BOTH halves back by name and refuses to roll the backend back across a
+> migration. Merging both as written would have given deploy.sh two rollback
+> mechanisms. They are now one:
+>
+> - **`deploy-rollback.sh`'s `rollback_run` is the only executor.** The canary
+>   (`deploy-canary.mjs watch`) is a judge: it reads the metrics and answers
+>   healthy (0) or breach (5, with the reason). It shifts nothing. deploy.sh runs
+>   verify → smoke (`deploy_post_ship_gate`) → canary (`deploy_canary_gate`), and a
+>   failure at any step goes to `rollback_run`.
+> - **Each design's safety rules are kept, in that one path.** From ADR 1198:
+>   owner-checked (a newer release is never overwritten), frontend first, and
+>   **never the backend across a migration**. From this ADR: the previous revision
+>   must route 100%, be Ready and carry its recorded commit (and `/api/readiness`
+>   must report it), a confirmed rollback announces `set-production` for it, and
+>   every failure publishes a fix request naming the release's PRs and records the
+>   deploy unhealthy in the ledger (`deploy-canary.mjs notify`, which also prints,
+>   never runs, the backup restore command).
+> - **The "expand-only keeps a code rollback safe" claim (F6 below) no longer drives
+>   behaviour.** A 15-minute canary that breaches after a release changed any
+>   migration file leaves the backend on the new revision, rolls the frontend back,
+>   exits 4 and says why. The guard's expand/contract classification still decides
+>   whether a migration may run at all.
+> - **The rollback target is read once before the migration guard and again right
+>   before the build.** If it changed in between (hour hold, cut lock), the deploy
+>   stops: the guard judged the old commit.
+> - **One switch, and a default change.** `OPENWOP_DEPLOY_AUTO_ROLLBACK` governs
+>   every automatic rollback. ADR 1198 made it opt-in; the user decided the canary
+>   is on for unattended deploys. So unset now means `1` whenever the canary runs
+>   (a backend deploy without `--no-canary`); `--no-canary` and frontend-only
+>   deploys keep ADR 1198's opt-in. `=0` keeps the canary as a judge that reports
+>   a breach and undoes nothing. With it on, ADR 1198 D3 applies: a deploy with no
+>   runnable browser for the smoke is refused before anything ships.
+>   **Default change accepted by the user 2026-12-02** (first-hand, in the team
+>   lead's session): unset → `1` for unattended canary deploys, a canary breach
+>   rolls back both halves, and a backend that ran migrations is never rolled back.
+> - **"The frontend is not rolled back automatically" (Implementation record) is
+>   superseded:** a failed release is one release, so both halves this run shipped
+>   are undone (ADR 1198 D2).
+>
+> The migration guard (F6) is unchanged and separate. Tests:
+> `scripts/test-deploy-smoke.sh` (the canary-gate arms, migration arm included),
+> `scripts/test-healthy-deploys.mjs`, `scripts/test-deploy-gates.sh`.
+
 ### F6. Migrations run themselves, under three guardrails
 
 Replaces ADR 1166's proposed D14 (a human yes per migration). A migration runs automatically
@@ -173,6 +219,29 @@ so it is the one step that stays with the user.
 | F6 | Migration classification, verified backup, scratch rehearsal | openwop-app migration tooling, then the adopters |
 | F7 | The off switch and the extended morning report | the night driver (ADR 1166 P4) |
 
+### Implementation record (2026-11-27)
+
+| Phase | PR | Status |
+|---|---|---|
+| F1 `tracegate pr` + `local/pr-bar` | davidscotttufts/tracegate-ci#31 | MERGED 38627491ab (9/9 GitHub checks; 17 tests, 10 witnesses). Repos must vendor it. |
+| D10 deployer role + sign-in preflight (ADR 1166) | tracegate-ci #29, #30 | MERGED 00659b9f2d, 0233e14533 |
+| F4 review lane, shared `scripts/lib/risk-rules.mjs`, `local/witness` | openwop/openwop-app#6335 | open; lands first of the three |
+| F2a integrator `batch.sh auto`, F3 fix requests, F7 `factory-switch.sh` | openwop/openwop-app#6337 | open; lands after #6335 (carries its module) |
+| F5 canary + rollback by name, F6 `migration-guard.mjs` | openwop/openwop-app#6325 | open; last (changes deploy.sh) |
+| F2b parallel sub-batch gates | — | open: `auto` runs sub-batches serially until the build machine's broker is vendored |
+| Adopters (casavoga, bookai, decktalk, myndhyve, kicktodo) | their sync PRs | after the openwop-app PRs merge and a tag is cut |
+
+Decisions taken while building (each reversible):
+
+- Witness evidence is a commit status `local/witness` on the exact head (a commit trailer was rejected: it survives commits it never covered).
+- The integrator requires `local/review` for the batch risk rules AND the security areas (auth, erasure/tenant data, payments, egress, secrets).
+- The review lane may pass a security PR on its own only with witness evidence for every risky area.
+- Fix requests are `kind: "note"` with `re: "fix-request <repo>#<pr>"`; the owner session comes from a `Session:` line in the PR body, else `*`.
+- Footprint partitioning uses changed paths; Tracegate's per-test footprints are not yet per-PR.
+- The off switch blocks per clone (a file); its bus note only announces. Whether a remote pause should block is open.
+- Migrations stay held until `deploy.env` names `OPENWOP_DEPLOY_SQL_INSTANCE` and `OPENWOP_MIGRATION_REHEARSAL_CMD`. A live read-only check confirmed the canary's metrics exist on openwop-dev (requests, 5xx class, p95, error logs).
+- The frontend is not rolled back automatically. *(Superseded 2026-12-02: see the correction above F6; both halves roll back, ADR 1198.)*
+
 Build order: F1 → F2a → F3 first (they remove the "ready" messages and the human fix loop), then
 F5 and F6 (the riskiest, behind the canary and the rehearsal), then F4 and F7.
 
@@ -182,4 +251,9 @@ F5 and F6 (the riskiest, behind the canary and the rehearsal), then F4 and F7.
 - [ ] The canary thresholds (default: within the previous revision's 15-minute baseline).
 - [ ] The contract wait (default: 7 days healthy after the expand).
 - [ ] The fixer pool: which sessions or machines fix orphaned PRs for each repo.
-- [ ] Whether the review lane may pass security PRs on its own, or only block them.
+- [x] Whether the review lane may pass security PRs on its own, or only block them.
+  **Decided by the user, 2026-11-29 (in openwop-app-76's session): it may pass them, with
+  evidence.** A security-sensitive PR (authentication, public paths, erasure, tenant data)
+  passes `local/review` only when every risky area it touches carries a sabotage witness
+  (`review-lane.mjs --witness`). A missing witness for any area keeps the PR blocked for a
+  person. This is what #6335 builds.

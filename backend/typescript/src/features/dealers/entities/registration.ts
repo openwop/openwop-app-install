@@ -14,8 +14,10 @@
  * @see docs/adr/0281-dealer-network-prm.md §3/§7
  */
 
+import { declarePiiFields } from '../../../host/dataClassification.js';
 import { randomUUID, createHash } from 'node:crypto';
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
+import { declareCollection } from '../../../host/dataCatalog.js';
 import { OpenwopError } from '../../../types.js';
 import { cleanString } from '../../../host/boundedStrings.js';
 import { createDealerRegistrationApproval, findPendingDealerRegistrationApproval, closePendingDealerRegistrationApprovals, reopenApproval } from '../../../host/approvalService.js';
@@ -23,6 +25,7 @@ import { subjectKeyForms, ERASED } from '../../../host/subjectErasureRedaction.j
 import { getDealer } from './dealer.js';
 import { validateRegistration, validatePartnerToken } from './rowGuards.js';
 import { createLogger } from '../../../observability/logger.js';
+import type { SubjectExportSections } from '../../../host/subjectExport.js';
 
 export type RegistrationStatus = 'pending' | 'approved' | 'rejected';
 
@@ -87,7 +90,13 @@ const MAX = { title: 200, company: 200, perDealerRegistrations: 2000 } as const;
 
 const log = createLogger('dealers.registration');
 const registrations = new DurableCollection<DealRegistration>('dealers:registration', (r) => r.regId, validateRegistration, (r) => r.tenantId);
+declareCollection('dealers:registration', { // ADR 1169 P2
+  owner: 'dealers', description: 'One deal a dealer registered through the partner portal: deal title, customer company name, status and who decided it', tenantKey: 'indexed', pii: ['decidedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'business record, kept until its dealer is deleted' }, references: [{ field: 'dealerId', target: 'dealers:dealer', onDelete: 'cascade' }],
+});
 const tokens = new DurableCollection<PartnerToken>('dealers:partner-token', (t) => t.token, validatePartnerToken, (t) => t.tenantId);
+declareCollection('dealers:partner-token', { // ADR 1169 P2
+  owner: 'dealers', description: 'A partner-portal capability link bound to one dealer, keyed by a SHA-256 hash of the token (never the token), with its expiry', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'operational', days: 180 }, references: [{ field: 'dealerId', target: 'dealers:dealer', onDelete: 'cascade' }],
+});
 
 const nowIso = (): string => new Date().toISOString();
 const scoped = <T extends { tenantId: string; orgId: string }>(rows: T[], tenantId: string, orgId: string): T[] =>
@@ -342,3 +351,21 @@ export async function deleteDealerPrmData(tenantId: string, orgId: string, deale
   return removed;
 }
 
+// Census wave G — the member who decided; eraseSubjectDealers tombstones it.
+declarePiiFields('dealers:registration', ['decidedBy'], { maskGloballyByFieldName: false });
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectDealers`, matched the
+ * SAME way (`subjectKeyForms` against `decidedBy`, this tenant's index). A
+ * registration is the partner's deal, so what comes back is the person's
+ * DECISION on it: `dealerRegistrationDecisions` (registration id, org, dealer,
+ * the decision and when). Left out: the partner's deal title and company name,
+ * and partner portal tokens. Read only.
+ */
+export async function exportSubjectDealers(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const forms = subjectKeyForms(subjectKey).forms;
+  const out = (await registrations.listForTenantIndexed(tenantId))
+    .filter((r) => r.tenantId === tenantId && r.decidedBy !== undefined && forms.has(r.decidedBy))
+    .map((r) => ({ regId: r.regId, orgId: r.orgId, dealerId: r.dealerId, status: r.status, decidedBy: r.decidedBy, ...(r.decidedAt ? { decidedAt: r.decidedAt } : {}) }));
+  return out.length ? { dealerRegistrationDecisions: out } : {};
+}

@@ -11,11 +11,13 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { addSubjectNote } from '../../host/subjectMemory.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
 import { ERASED, ERASED_USER_REF, subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 import { registerSubjectDependent } from '../../host/subjectDependents.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { projectSubject, type Project } from './projectsService.js';
 
 export const PROPOSAL_TEXT_MAX = 1000;
@@ -35,6 +37,9 @@ export interface MemoryProposal {
 }
 
 const store = new DurableCollection<MemoryProposal>('projects:memory-proposal', (r) => r.key, undefined, (r) => r.tenantId);
+declareCollection('projects:memory-proposal', { // ADR 1169 P2
+  owner: 'projects', description: 'A proposed project memory fact: text, the person whose turn proposed it, the proposing agent or run, status and the deciding user', tenantKey: 'indexed', pii: ['text', 'createdBy', 'decidedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the newest 50 decided proposals per project are kept, pending ones until decided; deleted with the project' }, references: [{ field: 'projectId', target: 'projects:project', onDelete: 'cascade' }],
+});
 const prefixOf = (tenantId: string, projectId: string): string => createHash('sha256').update(`${tenantId}\n${projectId}`).digest('hex').slice(0, 24);
 const bad = (message: string, field: string): OpenwopError => new OpenwopError('validation_error', message, 400, { field });
 
@@ -106,8 +111,37 @@ async function eraseMemoryProposals(tenantId: string, subjectKey: string): Promi
   return { rowsTouched: touched };
 }
 
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseMemoryProposals`, matched the
+ * SAME way (the tenant index; `createdBy` or `decidedBy` in `subjectKeyForms`,
+ * including the double-`user:` spelling).
+ *  - `projectMemoryProposals`: each memory proposal the person's turn filed or
+ *    the person decided: project, status, when, who. The text is returned for a
+ *    proposal they filed that is still pending (the text the eraser blanks); an
+ *    approved one's text is now a project note, the project's record, and a
+ *    dismissed one's is kept by the eraser. The other side (a decider or filer
+ *    who is someone else) is `other-participant`.
+ * Read only.
+ */
+export async function exportMemoryProposalsSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const is = (ref?: string): boolean => !!ref && (forms.has(ref) || (ref.startsWith('user:user:') && forms.has(ref.slice('user:'.length))));
+  const who = (ref: string): string => (is(ref) ? ref : 'other-participant');
+  const out = (await store.listForTenantIndexed(tenantId))
+    .filter((r) => r.tenantId === tenantId && (is(r.createdBy) || is(r.decidedBy)))
+    .sort((a, b) => a.proposedAt.localeCompare(b.proposedAt))
+    .map((r) => ({
+      projectId: r.projectId, proposalId: r.proposalId, status: r.status, createdBy: who(r.createdBy), proposedAt: r.proposedAt,
+      ...(is(r.createdBy) && r.status === 'pending' ? { text: r.text } : {}),
+      ...(r.decidedBy ? { decidedBy: who(r.decidedBy) } : {}), ...(r.decidedAt ? { decidedAt: r.decidedAt } : {}),
+    }));
+  return out.length ? { projectMemoryProposals: out } : {};
+}
+
 export function registerMemoryProposalLifecycle(): void {
   registerSubjectEraser(eraseMemoryProposals);
+  registerSubjectExporter(exportMemoryProposalsSubject, { mirrors: ['eraseMemoryProposals'] });
   // ADR 0839 D2 — a project's proposals go with it.
   registerSubjectDependent('project', 'memoryProposals', {
     count: async (tenantId, subject) => (await listFor(tenantId, subject.id)).length,

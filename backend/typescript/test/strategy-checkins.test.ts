@@ -19,6 +19,9 @@ import { buildStrategySurface } from '../src/features/strategy/surface.js';
 import { computeKrProgress, computeStrategyProgress, type StrategyCheckIn } from '../src/features/strategy/checkIns.js';
 import type { Strategy, StrategyHealthRow } from '../src/features/strategy/types.js';
 import type { PendingApproval } from '../src/host/approvalService.js';
+import type { Organization } from '../src/host/accessControlService.js';
+import type { Project } from '../src/features/projects/projectsService.js';
+import type { HostErrorEnvelope } from '../src/types.js';
 
 let BASE = '';
 let closeApp: () => Promise<void>;
@@ -40,8 +43,8 @@ async function ownerWithStrategy(measured = true): Promise<{ owner: Client; orgI
   const owner = client();
   const login = await owner.post('/host/openwop-app/test/login', { email: uniqEmail('ci'), tenantId });
   expect(login.status).toBe(201);
-  const orgId = (await owner.post('/host/openwop-app/orgs', { name: 'Acme' })).body.orgId;
-  const s: Strategy = (await owner.post(S, {
+  const orgId = (await owner.post<Organization>('/host/openwop-app/orgs', { name: 'Acme' })).body.orgId;
+  const s: Strategy = (await owner.post<Strategy>(S, {
     orgId, title: 'Measured plan', scope: 'org',
     objectives: [{
       title: 'Grow ARR', weight: 3,
@@ -56,7 +59,7 @@ async function ownerWithStrategy(measured = true): Promise<{ owner: Client; orgI
 }
 /** A second measured strategy in an existing owner's org (same KR shape). */
 async function ownerWithStrategyIn(owner: Client, orgId: string): Promise<Strategy> {
-  const res = await owner.post(S, {
+  const res = await owner.post<Strategy>(S, {
     orgId, title: 'Fresh plan', scope: 'org',
     objectives: [{ title: 'Grow ARR', weight: 3, keyResults: [
       { title: 'ARR', weight: 2, measure: { kind: 'currency', baseline: 0, target: 100, direction: 'increase', unit: 'USD' } },
@@ -69,23 +72,23 @@ async function ownerWithStrategyIn(owner: Client, orgId: string): Promise<Strate
 const krIds = (s: Strategy): string[] => s.objectives[0]!.keyResults.map((k) => k.id);
 /** This strategy's row on GET /strategy/health. */
 async function healthRow(owner: Client, id: string): Promise<StrategyHealthRow> {
-  const res = await owner.get(`${S}/health`);
+  const res = await owner.get<{ strategies: StrategyHealthRow[] }>(`${S}/health`);
   expect(res.status, JSON.stringify(res.body)).toBe(200);
   const row = (res.body.strategies as StrategyHealthRow[]).find((x) => x.id === id);
   expect(row, `no health row for ${id}`).toBeTruthy();
   return row!;
 }
 const pendingItems = async (owner: Client, status: 'pending' | 'approved'): Promise<PendingApproval[]> =>
-  (await owner.get(`/host/openwop-app/approvals?status=${status}`)).body.items as PendingApproval[];
+  (await owner.get<{ items: Array<Omit<PendingApproval, 'configurable'>> }>(`/host/openwop-app/approvals?status=${status}`)).body.items as PendingApproval[];
 
 describe('measure validation', () => {
   it('rejects a bad measure kind / weight out of band', async () => {
     const { owner, orgId } = await ownerWithStrategy();
     // Each 400 must come from the field under test, not the other one.
-    const badKind = await owner.post(S, { orgId, title: 'Bad', objectives: [{ title: 'O', keyResults: [{ title: 'K', measure: { kind: 'vibes' } }] }] });
+    const badKind = await owner.post<HostErrorEnvelope>(S, { orgId, title: 'Bad', objectives: [{ title: 'O', keyResults: [{ title: 'K', measure: { kind: 'vibes' } }] }] });
     expect(badKind.status).toBe(400);
     expect(badKind.body.details?.field).toBe('measure.kind');
-    const badWeight = await owner.post(S, { orgId, title: 'Bad', objectives: [{ title: 'O', weight: 99, keyResults: [] }] });
+    const badWeight = await owner.post<HostErrorEnvelope>(S, { orgId, title: 'Bad', objectives: [{ title: 'O', weight: 99, keyResults: [] }] });
     expect(badWeight.status).toBe(400);
     expect(badWeight.body.details?.field).toBe('objective.weight');
   });
@@ -97,7 +100,7 @@ describe('check-ins — human route vs agent surface vs sync (ADR 0231 actor cla
     const [arrKr, churnKr] = krIds(s);
     await owner.patch(`${S}/${s.id}`, { status: 'active' });
 
-    const r = await owner.post(`${S}/${s.id}/key-results/${arrKr}/check-ins`, { value: 50, note: 'halfway', confidence: 'high' });
+    const r = await owner.post<StrategyCheckIn>(`${S}/${s.id}/key-results/${arrKr}/check-ins`, { value: 50, note: 'halfway', confidence: 'high' });
     expect(r.status, JSON.stringify(r.body)).toBe(201);
     expect(r.body.status).toBe('confirmed');
     expect(r.body.origin).toBe('human');
@@ -112,7 +115,7 @@ describe('check-ins — human route vs agent surface vs sync (ADR 0231 actor cla
     // An unweighted mean would read 0.75 — the two KRs deliberately DIFFER.
     expect(row.signals?.progress).toBeCloseTo(2 / 3, 5);
 
-    const list = await owner.get(`${S}/${s.id}/check-ins?krId=${arrKr}`);
+    const list = await owner.get<{ checkIns: StrategyCheckIn[] }>(`${S}/${s.id}/check-ins?krId=${arrKr}`);
     expect(list.body.checkIns).toHaveLength(1);
     expect(list.body.checkIns[0].note).toBe('halfway');
     void tenantId;
@@ -133,7 +136,7 @@ describe('check-ins — human route vs agent surface vs sync (ADR 0231 actor cla
     expect(rowBefore.signals?.proposedCheckInCount).toBe(1);
 
     // … until a human confirms.
-    const conf = await owner.post(`${S}/${s.id}/check-ins/${out.checkIn.checkInId}/confirm`);
+    const conf = await owner.post<StrategyCheckIn>(`${S}/${s.id}/check-ins/${out.checkIn.checkInId}/confirm`);
     expect(conf.status, JSON.stringify(conf.body)).toBe(200);
     expect(conf.body.status).toBe('confirmed');
     // Re-deciding is a 409 (already decided).
@@ -200,7 +203,7 @@ describe('check-in ↔ shared approval (D3 reconciliation)', () => {
     expect((await owner.post(`${APPR}/${row!.approvalId}/claim`)).status).toBe(200);
 
     // The check-in row reflects the inbox decision — ONE durable record.
-    const list = await owner.get(`${S}/${s.id}/check-ins?krId=${arrKr}`);
+    const list = await owner.get<{ checkIns: StrategyCheckIn[] }>(`${S}/${s.id}/check-ins?krId=${arrKr}`);
     expect(list.body.checkIns[0].status).toBe('confirmed');
 
     // The PAGE decide now refuses (same record, already decided) — the bespoke
@@ -265,7 +268,7 @@ describe('progress math (pure)', () => {
     // verdict is already off-track (objectives, nothing linked), and the
     // all-stale downgrade can never fire — the earlier version of this case
     // accepted ['at-risk','off-track'] and could not fail (w19g2-ci-atrisk).
-    const proj = await owner.post('/host/openwop-app/projects', { orgId, name: 'Apollo' });
+    const proj = await owner.post<Project>('/host/openwop-app/projects', { orgId, name: 'Apollo' });
     expect(proj.status, JSON.stringify(proj.body)).toBe(201);
     const link = async (id: string) => {
       const r = await owner.put(`${S}/${id}/links`, { links: [{ kind: 'project', projectId: proj.body.id }] });

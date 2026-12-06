@@ -11,10 +11,15 @@
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import type { HandoffRecorded } from '../../host/handoff/handoffObservers.js';
 import { usageEvidenceStore } from '../../host/usageEvidence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { requireSuperadmin } from '../../host/superadmin.js';
 import { vendorPath } from '../../middleware/protocolVersion.js';
 
 export const handoffEvidence = usageEvidenceStore('structured-handoffs:evidence');
+declareCollection('structured-handoffs:evidence', { // ADR 1169 P2
+  owner: 'structured-handoffs', description: 'Usage evidence for the handoff record protocol tripwire: per workflow, the first and last use, the distinct days, the count and the record versions seen', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'counts and dates kept as tripwire evidence; no delete path' },
+  references: [{ field: 'subject', target: 'wfreg', onDelete: 'keep' }],
+});
 
 export function handoffEvidenceObserver(storage: RouteDeps['storage']) {
   return async (e: HandoffRecorded): Promise<void> => {

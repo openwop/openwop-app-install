@@ -19,6 +19,9 @@ import { cleanString } from '../../host/boundedStrings.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { registerRetentionPurger, purgeRowsByAge } from '../../host/retentionPurger.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
+import { declareCollection } from '../../host/dataCatalog.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { getPage } from '../cms/cmsService.js';
 import { getAsset, type MediaAsset } from '../media/mediaService.js';
 import { getBrief as getCreativeBrief } from '../creative-briefs/creativeBriefsService.js';
@@ -386,6 +389,14 @@ export function __targetFeatureIds(): Record<ResourceType, string | null> {
 
 // GOV-1: `tenantOf` arms the tenant secondary index (bounded retention-purge scan).
 const comments = new DurableCollection<Comment>('comments:thread', (c) => c.commentId, undefined, (c) => c.tenantId);
+declareCollection('comments:thread', { // ADR 1169 P2
+  owner: 'comments', description: 'One comment or reply on a resource: body, author or the person an agent wrote for, status, mentions, who resolved it, anchor, intent and visibility', tenantKey: 'indexed', pii: ['body', 'authorId', 'onBehalfOf', 'mentions', 'resolvedBy', 'resolvedOnBehalfOf'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no fixed window; the operator\'s confidential-pii retention window deletes threads not touched within it' },
+  references: [
+    { field: 'resourceId', target: 'cms:page', onDelete: 'cascade' }, { field: 'resourceId', target: 'kb:collection', onDelete: 'cascade' }, { field: 'resourceId', target: 'chat:conversation', onDelete: 'cascade' },
+    { field: 'resourceId', target: 'priority-matrix:list', onDelete: 'cascade' }, { field: 'resourceId', target: 'canvas', onDelete: 'cascade' }, { field: 'resourceId', target: 'creative-briefs:brief', onDelete: 'cascade' },
+    { field: 'resourceId', target: 'media:asset', onDelete: 'cascade' }, { field: 'parentId', target: 'comments:thread', onDelete: 'cascade' }, { field: 'orgId', target: 'access-orgs', onDelete: 'refuse' },
+  ],
+});
 
 export function isResourceType(v: unknown): v is ResourceType {
   return typeof v === 'string' && (RESOURCE_TYPES as readonly string[]).includes(v);
@@ -893,15 +904,18 @@ registerRetentionPurger({
  *  person's direction is that person's, and `agent:${runId}` matches no subject key. */
 export async function deleteSubjectComments(tenantId: string, subjectKey: string): Promise<number> {
   if (!subjectKey) return 0;
+  // CAT-11 — every spelling of the key (`alice`, `user:alice`, `user:user:<hash>`).
+  const { forms } = subjectKeyForms(subjectKey);
+  const isSubject = (v: string | undefined): boolean => v !== undefined && forms.has(v);
   let removed = 0;
   // CMNT-3 — indexed, not a full-collection scan. Erasure runs once per resolved
   // subject key, so the old `list()` was N tenant-wide scans per DSAR.
   for (const c of await rowsForTenant(tenantId)) {
-    if (c.authorId === subjectKey || c.onBehalfOf === subjectKey) { await comments.delete(c.commentId); removed += 1; continue; } // D10
+    if (isSubject(c.authorId) || isSubject(c.onBehalfOf)) { await comments.delete(c.commentId); removed += 1; continue; } // D10
     // ADR 0881 D10 — the person-shaped fields on OTHER people's rows: a mention of the
     // subject and a resolution by them. The row stays (it is the author's speech).
-    const mentions = c.mentions?.filter((m) => m !== subjectKey);
-    const resolvedBySubject = c.resolvedBy === subjectKey || c.resolvedOnBehalfOf === subjectKey;
+    const mentions = c.mentions?.filter((m) => !isSubject(m));
+    const resolvedBySubject = isSubject(c.resolvedBy) || isSubject(c.resolvedOnBehalfOf);
     if ((c.mentions && mentions && mentions.length !== c.mentions.length) || resolvedBySubject) {
       const next: Comment = { ...c };
       if (mentions && mentions.length) next.mentions = mentions; else delete next.mentions;
@@ -914,6 +928,49 @@ export async function deleteSubjectComments(tenantId: string, subjectKey: string
 
 const commentsEraser = async (tenantId: string, subjectKey: string): Promise<void> => { await deleteSubjectComments(tenantId, subjectKey); };
 registerSubjectEraser(commentsEraser);
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `commentsEraser`, matched the same way
+ * as `deleteSubjectComments` (every `subjectKeyForms` spelling of the key):
+ *  - `comments`: rows the person wrote, or an agent wrote on their behalf (the rows
+ *    the eraser deletes). Other people they mentioned, or who resolved the comment,
+ *    become the `other-participant` marker;
+ *  - `commentMentions` / `commentsResolved`: other people's comments that mention
+ *    the person or that the person resolved (the fields the eraser strips). Those
+ *    rows are the other author's speech, so only the reference is exported: no
+ *    body and no author id.
+ * Read only.
+ */
+export async function exportCommentsSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const isSubject = (v: string | undefined): boolean => v !== undefined && forms.has(v);
+  const mask = (v: string | undefined): string | undefined => (v === undefined || isSubject(v) || v.startsWith('agent:') ? v : 'other-participant');
+  const own: unknown[] = [];
+  const mentioned: unknown[] = [];
+  const resolved: unknown[] = [];
+  for (const c of await rowsForTenant(tenantId)) {
+    if (c.tenantId !== tenantId) continue;
+    if (isSubject(c.authorId) || isSubject(c.onBehalfOf)) {
+      own.push({
+        ...c,
+        ...(c.mentions ? { mentions: c.mentions.map((m) => mask(m)) } : {}),
+        ...(c.resolvedBy !== undefined ? { resolvedBy: mask(c.resolvedBy) } : {}),
+        ...(c.resolvedOnBehalfOf !== undefined ? { resolvedOnBehalfOf: mask(c.resolvedOnBehalfOf) } : {}),
+      });
+      continue;
+    }
+    const ref = { commentId: c.commentId, orgId: c.orgId, resourceType: c.resourceType, resourceId: c.resourceId, createdAt: c.createdAt };
+    if (c.mentions?.some((m) => isSubject(m))) mentioned.push(ref);
+    if (isSubject(c.resolvedBy) || isSubject(c.resolvedOnBehalfOf)) resolved.push({ ...ref, ...(c.resolvedAt ? { resolvedAt: c.resolvedAt } : {}) });
+  }
+  return {
+    ...(own.length ? { comments: own } : {}),
+    ...(mentioned.length ? { commentMentions: mentioned } : {}),
+    ...(resolved.length ? { commentsResolved: resolved } : {}),
+  };
+}
+registerSubjectExporter(exportCommentsSubject, { mirrors: ['commentsEraser'] });
 
 /** Test-only: every comment row of one tenant (a cascade check cannot go through a
  *  thread read, which resolves the deleted target to null). */

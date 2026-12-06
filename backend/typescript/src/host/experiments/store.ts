@@ -5,6 +5,10 @@
  * by-id read in the wrong org is the same `null` as a missing row (ADR 0921 D3).
  */
 import { DurableCollection } from '../hostExtPersistence.js';
+import { declareCollection } from '../dataCatalog.js';
+import { ERASED_USER_REF, subjectKeyForms } from '../subjectErasureRedaction.js';
+import type { SubjectEraseReport } from '../subjectErasure.js';
+import type { SubjectExportSections } from '../subjectExport.js';
 import { OpenwopError } from '../../types.js';
 import type { Experiment } from './types.js';
 
@@ -16,6 +20,9 @@ const experiments = new DurableCollection<Experiment>(
   undefined,
   (e) => e.tenantId,
 );
+declareCollection('experiments:experiment', { // ADR 1169 P2
+  owner: 'host', description: 'One experiment of a page, funnel step or other surface: hypothesis, plan, arms, allocation epochs, status and lifecycle times, with the member who created it', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the pre-registered experiment and its outcome are kept as the record of what was tested' },
+});
 
 export async function getExperimentRow(tenantId: string, orgId: string, experimentId: string): Promise<Experiment | null> {
   const e = await experiments.get(key(tenantId, orgId, experimentId));
@@ -64,4 +71,35 @@ export async function mutateExperimentRow(
     if (await experiments.compareAndSwap(current, next)) return next;
   }
   throw new OpenwopError('conflict', 'The experiment changed while this update ran. Try again.', 409, { reason: 'concurrent_update' });
+}
+
+/**
+ * ADR 1169/1170 CAT-9 — DSAR erasure of experiment creator attribution, owned by
+ * the store. The experiment and its result are org data and are KEPT; a
+ * `createdBy` naming the subject becomes `user:[erased]`, by compare-and-swap so a
+ * concurrent lifecycle write is not lost. Before this, the only path was the cms
+ * eraser (`erasePageExperimentSubject`), so a host without cms never erased it.
+ * Both may run; each skips a row that no longer names the subject.
+ */
+export async function eraseExperimentCreatorSubject(tenantId: string, subjectKey: string): Promise<SubjectEraseReport> {
+  if (!tenantId || !subjectKey || subjectKey === ERASED_USER_REF) return { rowsTouched: 0 };
+  const { forms } = subjectKeyForms(subjectKey);
+  let rowsTouched = 0;
+  for (const e of await listTenantExperimentRows(tenantId)) {
+    if (!forms.has(e.createdBy)) continue;
+    const next = await mutateExperimentRow(tenantId, e.orgId, e.experimentId, (cur) => (forms.has(cur.createdBy) ? { ...cur, createdBy: ERASED_USER_REF } : null));
+    if (next && next.createdBy === ERASED_USER_REF) rowsTouched += 1;
+  }
+  return { rowsTouched };
+}
+
+/** ADR 1170 — the read twin of `eraseExperimentCreatorSubject`: the experiments
+ *  the person created (id, org, name, surface, status, when). Read only. */
+export async function exportExperimentCreatorSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey || subjectKey === ERASED_USER_REF) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const out = (await listTenantExperimentRows(tenantId))
+    .filter((e) => forms.has(e.createdBy))
+    .map((e) => ({ experimentId: e.experimentId, orgId: e.orgId, name: e.name, surface: e.surface, status: e.status, createdBy: e.createdBy }));
+  return out.length ? { experimentsCreated: out } : {};
 }

@@ -1,8 +1,8 @@
 {
   "name": "core.openwop.workflows.campaign-autopilot",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "kind": "workflow-chain",
-  "description": "Campaign autopilot (ADR 0961). v0.2 is the launch spine for one campaign: a read-only preflight that waits on a checklist card while something is missing, then the drafting stage, which starts the existing campaign spine (`campaign-studio.campaign-orchestration`) as its own campaign run tagged with the same campaign. Drafts only, no external effect. A gated stage runs as its own run because a suspended sub-chain child is not resumed into its parent on this host (ADR 0961 D4 correction). Launched by the campaign-autopilot launch route, which tags the run with its campaign; every node reads that tag, never an input.",
+  "description": "Campaign autopilot (ADR 0961). v0.2 is the launch spine for one campaign: a read-only preflight that waits on a checklist card while something is missing, then the drafting stage, which starts the existing campaign spine (`campaign-studio.campaign-orchestration`) as its own campaign run tagged with the same campaign. Drafts only, no external effect. A gated stage runs as its own run because a suspended sub-chain child is not resumed into its parent on this host (ADR 0961 D4 correction). Every node reads the campaign from the run's tag, never an input. v0.3 adds the launch run (`campaign-studio.campaign-launch`, ADR 1154 D8): check every channel's newest draft is approved, ask to turn on each paused ad through the ads.launch spend gate, submit each drafted landing page and email for review (approving publishes or sends it), then mark the campaign active. The run never publishes or sends itself.",
   "keywords": [
     "campaign-studio",
     "campaign-autopilot",
@@ -66,6 +66,95 @@
           {
             "from": "preflight",
             "to": "drafts"
+          }
+        ]
+      }
+    },
+    {
+      "chainId": "campaign-studio.campaign-launch",
+      "version": "0.2.0",
+      "internal": true,
+      "label": "Campaign launch",
+      "description": "Launches one campaign from the Launch step. Checks that every channel's newest draft is approved, asks to turn on each paused ad campaign through the spend gate (it waits on the approval), submits each drafted landing page for review (approving it publishes it) and each draft email campaign for send review (approving it sends it), then marks the campaign active. Social posts stay a document for the user to post.",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      },
+      "dag": {
+        "nodes": [
+          {
+            "id": "check",
+            "typeId": "feature.campaign-autopilot.nodes.launch-check@1.0.0",
+            "name": "Check the launch",
+            "position": {
+              "x": 0,
+              "y": 0
+            },
+            "config": {},
+            "inputs": {}
+          },
+          {
+            "id": "ads",
+            "typeId": "feature.campaign-autopilot.nodes.launch-ads@1.0.0",
+            "name": "Turn on ads",
+            "position": {
+              "x": 240,
+              "y": 0
+            },
+            "config": {},
+            "inputs": {}
+          },
+          {
+            "id": "pages",
+            "typeId": "feature.campaign-autopilot.nodes.launch-pages@1.0.0",
+            "name": "Submit landing pages",
+            "position": {
+              "x": 480,
+              "y": 0
+            },
+            "config": {},
+            "inputs": {}
+          },
+          {
+            "id": "emails",
+            "typeId": "feature.campaign-autopilot.nodes.launch-emails@1.0.0",
+            "name": "Submit emails",
+            "position": {
+              "x": 720,
+              "y": 0
+            },
+            "config": {},
+            "inputs": {}
+          },
+          {
+            "id": "active",
+            "typeId": "feature.campaign-autopilot.nodes.mark-active@1.0.0",
+            "name": "Mark active",
+            "position": {
+              "x": 960,
+              "y": 0
+            },
+            "config": {},
+            "inputs": {}
+          }
+        ],
+        "edges": [
+          {
+            "from": "check",
+            "to": "ads"
+          },
+          {
+            "from": "ads",
+            "to": "pages"
+          },
+          {
+            "from": "pages",
+            "to": "emails"
+          },
+          {
+            "from": "emails",
+            "to": "active"
           }
         ]
       }

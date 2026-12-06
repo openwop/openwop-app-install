@@ -22,15 +22,17 @@
 
 import { randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { cleanString } from '../../host/boundedStrings.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { registerRetentionPurger } from '../../host/retentionPurger.js';
 import { getCompany } from '../crm/crmEntitiesService.js';
 import { emitHostEvent, type HostEventOrigin } from '../../host/hostEventDispatcher.js';
 import { isWorkspaceMember, onMemberAuthorityLost } from '../../host/accessControlService.js';
-import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
+import { subjectKeyForms, mentionsSubject, freeTextMentionForms } from '../../host/subjectErasureRedaction.js';
 
 export interface CrmRef {
   orgId: string;
@@ -115,6 +117,9 @@ export interface Account {
 // R2 CS-SP-6 — `tenantOf` gives listForTenant() an INDEXED tenant slice; the
 // old bare list() scanned every tenant's rows and filtered in memory.
 const store = new DurableCollection<Account>('csm:account', (a) => a.accountId, undefined, (a) => a.tenantId);
+declareCollection('csm:account', { // ADR 1169 P2
+  owner: 'csm', description: 'A customer success account: name, health score with its factors and method, CRM company link, renewal date, ARR and the CS owner as a typed name or a member', tenantKey: 'indexed', pii: ['owner', 'ownerUserId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'commercial history kept until a user deletes the account; the retention purger only redacts an aged typed owner' }, references: [{ field: 'crmRef.companyId', target: 'crm:company', onDelete: 'unlink' }],
+});
 
 const MAX_FACTORS = 12;
 const MAX_FACTOR_NAME = 64;
@@ -524,19 +529,30 @@ async function eraseCsmSubject(tenantId: string, subjectKey: string): Promise<vo
   // ADR 0882 D3 — the member-ref owner is matched against every form of the
   // subject key (the service-desk precedent); the legacy free-text `owner` keeps
   // its exact match (ADR 0582 §13: a name never equals a key).
+  // CAT-11 (ADR 1169/1170) — and a typed owner that MENTIONS a form of the key
+  // ("Alice <alice@example.com>": an email or tagged id, never a bare name)
+  // is the same person typed by hand: it is erased too (`typedOwnerNames`).
   const { forms } = subjectKeyForms(subjectKey);
-  const hits = (a: Account): boolean => a.owner === subjectKey || (a.ownerUserId !== undefined && forms.has(a.ownerUserId));
+  const typed = typedOwnerNames(subjectKey, forms);
+  const hits = (a: Account): boolean => typed(a.owner) || (a.ownerUserId !== undefined && forms.has(a.ownerUserId));
   for (const a of await store.listForTenantIndexed(tenantId)) {
     if (!hits(a)) continue;
     // CAS via `mutate`: a DSAR sweep racing a UI edit must not resurrect the old
     // owner, and a lost race is retried against the fresh row.
     await mutate(a.accountId, (current) => {
       const next: Account = { ...current, updatedAt: new Date().toISOString() };
-      if (current.owner === subjectKey) next.owner = ERASED_OWNER;
+      if (typed(current.owner)) next.owner = ERASED_OWNER;
       if (current.ownerUserId !== undefined && forms.has(current.ownerUserId)) delete next.ownerUserId;
       return next;
     });
   }
+}
+
+/** The legacy typed `owner` names the subject: equal to the key, or mentioning
+ *  one of its forms (CAT-11). The erased marker never matches. */
+function typedOwnerNames(subjectKey: string, forms: ReadonlySet<string>): (owner: string | undefined) => boolean {
+  const mention = freeTextMentionForms(forms);
+  return (owner) => owner !== undefined && owner !== ERASED_OWNER && (owner === subjectKey || mentionsSubject(owner, mention));
 }
 
 /**
@@ -607,6 +623,33 @@ registerRetentionPurger({
 });
 
 registerSubjectEraser(eraseCsmSubject);
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseCsmSubject`, matched the SAME
+ * way (the tenant index; the legacy free-text `owner` equal to the key or
+ * mentioning a form of it, or `ownerUserId` in `subjectKeyForms`).
+ *  - `csmAccountsOwned`: each customer-success account the person is the owner
+ *    of: account id, name, renewal date, and the owner fields. The account is
+ *    the workspace's record the eraser keeps; it is returned because it is what
+ *    the person's ownership is attached to. Health, ARR and the CRM link are
+ *    the workspace's business data and are left out.
+ * Read only.
+ */
+export async function exportCsmSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const typed = typedOwnerNames(subjectKey, forms);
+  const out = (await store.listForTenantIndexed(tenantId))
+    .filter((a) => a.tenantId === tenantId && (typed(a.owner) || (a.ownerUserId !== undefined && forms.has(a.ownerUserId))))
+    .map((a) => ({
+      accountId: a.accountId, name: a.name, ...(a.renewalDate ? { renewalDate: a.renewalDate } : {}),
+      ...(typed(a.owner) ? { owner: a.owner } : {}),
+      ...(a.ownerUserId !== undefined && forms.has(a.ownerUserId) ? { ownerUserId: a.ownerUserId } : {}),
+      updatedAt: a.updatedAt,
+    }));
+  return out.length ? { csmAccountsOwned: out } : {};
+}
+registerSubjectExporter(exportCsmSubject, { mirrors: ['eraseCsmSubject'] });
 
 /**
  * Tenant-guarded read for the workflow surface + nodes (ADR 0014). Unlike

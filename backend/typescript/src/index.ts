@@ -13,6 +13,7 @@
 
 import { errorCacheGuard } from './middleware/errorCacheControl.js';
 import { startAssetGrantReconciler } from './host/assetGrants.js';
+import { assetAccessBootWarnings } from './host/assetAccess.js';
 import { startAgentRegistryEvictionListener } from './host/agentRegistryEviction.js';
 import express, { type Express } from 'express';
 import { createTracer, shutdownTracer } from './observability/tracer.js';
@@ -21,7 +22,14 @@ import { createLogger } from './observability/logger.js';
 import { startEventLoopLagProbe } from './observability/saturationProbe.js';
 import { APP_VERSION } from './version.js';
 import { recordAppVersion } from './host/appVersion.js';
+import { applyInstallRunRetentionDefault, applyInstallChainPackSignatureDefault } from './host/runRetentionDefault.js';
 import { startBackgroundAppJobs } from './host/appMigrations.js';
+import { startBackfills } from './host/backfill/backfillRunner.js';
+import { startAnalyticsExporter } from './host/analytics/analyticsExporter.js';
+import { registerTenantKeyBackfills } from './host/backfill/tenantKeyBackfills.js';
+import { registerMediaBytesBackfill, registerMediaLegacyRowsBackfill } from './host/backfill/mediaBytesBackfill.js';
+import { registerKvNamespaceBackfill } from './host/backfill/kvNamespaceBackfill.js';
+import { registerKvJsonCopyBackfill } from './host/backfill/kvJsonCopyBackfill.js';
 import { tryDurableStorage } from './host/durable/durableStore.js';
 import { logWebhookEgressPosture } from './host/webhookEgressGuard.js';
 import { initHostExtPersistence } from './host/hostExtPersistence.js';
@@ -95,7 +103,7 @@ import { processLocalStorageFamilies } from './host/storageFamilyAdvert.js';
 import { setChatStorage } from './host/chatSurface.js';
 import { setKanbanTriggerDeliveryDeps } from './host/kanbanTriggerDelivery.js';
 import { setWarehouseLoadStorage } from './features/destination-sync/warehouseLoadService.js';
-import { openStorage } from './storage/index.js';
+import { openStorage, storageDurability } from './storage/index.js';
 import type { Storage } from './storage/storage.js';
 import { createHostAdapterSuite, type HostAdapterSuite } from './host/index.js';
 import { startWebhookDeliveryWorker } from './host/webhookDeliveryWorker.js';
@@ -111,6 +119,7 @@ import { startConnectionsRefreshDaemon } from './features/connections/refreshDae
 // firing the `knowledge-sync.run` workflow (the gmailSync twin); the bespoke daemon
 // is deleted. `backfillKnowledgeSyncJobs` migrates pre-existing sources once at boot.
 import { startTimerSweepDaemon } from './host/timerSweepDaemon.js';
+import { startDsarDeadlineWatch } from './host/dsarRequestLog.js';
 import { startSegmentEntryDaemon } from './features/cdp/segmentEntryDaemon.js';
 import { timerResumeContinuation } from './routes/interrupts.js';
 import { startWorkGraphDaemon } from './features/ambient-work-graph/workGraphSweep.js';
@@ -119,12 +128,15 @@ import { startCrmSnapshotDaemon } from './features/crm/snapshotDaemon.js';
 import { startFunnelWeeklySummaryDaemon, weeklySummaryEnabled } from './features/billing/funnelWeeklySummary.js';
 import { startOperatorAccessSweepDaemon } from './host/operatorAccess.js';
 import { listCrmOrgScopes } from './features/crm/crmEntitiesService.js';
-import { startRetentionSweepDaemon, idempotencyTtlDays } from './host/retentionSweepDaemon.js';
-import { defaultRetentionDays } from './storage/runRetentionStamp.js';
+import { shouldStartRetentionSweep, startRetentionSweepDaemon } from './host/retentionSweepDaemon.js';
+import { configureDeleteEngine } from './host/deleteEngine.js';
 import { startHeartbeatDaemon } from './host/heartbeatService.js';
 import { listRosterTenants } from './host/rosterService.js';
 import { getInstanceId } from './host/instanceId.js';
-import { configureSecretResolver, loadSecretsFromEnv } from './byok/secretResolver.js';
+import { configureSecretResolver, loadSecretsFromEnv, logAnonPersistPosture } from './byok/secretResolver.js';
+import { registerLocalKeyRewrapBackfill, warnRowsUnderMissingKeys } from './byok/localKeyRewrap.js';
+import { registerSecretEnvelopeBackfill } from './byok/secretEnvelopeMigration.js';
+import { registerOAuthClientLocalCiphertextStore } from './features/connections/oauthClientStore.js';
 import { registerOperatorMcpServer } from './host/mcpOperatorServer.js';
 import { bootstrapKmsFromEnv } from './byok/kmsEncryption.js';
 import { readDeployPosture, deployProfile } from './host/deployPosture.js';
@@ -279,6 +291,10 @@ export async function createApp(config: AppConfig): Promise<Express> {
   // ADR 0052 §D4 — record the running app version (and detect a fresh install
   // vs an upgrade-from-prior) once the schema migrations have run.
   await recordAppVersion(storage);
+  // ADR 1172 — a NEW install keeps finished runs for 180 days unless the
+  // operator says otherwise; an older install keeps them forever, as before.
+  await applyInstallRunRetentionDefault(storage, { durable: storageDurability(config.storageDsn) === 'durable' });
+  await applyInstallChainPackSignatureDefault(storage, { durable: storageDurability(config.storageDsn) === 'durable' });
   const hostSuite = createHostAdapterSuite({ storage });
   // ADR 0935 — a parallel dispatch wave that suspended on a waiting child joins
   // when its last child finishes. App construction, like the recovery above.
@@ -292,6 +308,16 @@ export async function createApp(config: AppConfig): Promise<Express> {
     ? dirname(resolvePath(config.storageDsn.slice('sqlite://'.length)))
     : resolvePath('./data');
   configureSecretResolver({ storage, dataDir });
+  // ADR 1183 — re-wrap local-key ciphertexts under the current key id (runs on
+  // the ADR 1164 backfill runner once the server is listening).
+  registerOAuthClientLocalCiphertextStore();
+  registerLocalKeyRewrapBackfill();
+  // ADR 1190 (SEC-2) — re-wrap legacy v1 local secrets into the v2 envelope, with
+  // read-back verification; its done marker gates the later removal of the v1
+  // read path. `OPENWOP_BYOK_SECRET_ENVELOPE_MIGRATION=hold` holds it.
+  registerSecretEnvelopeBackfill();
+  // grade-code KEY-2 — rows sealed under a key no longer configured (logged, ids only).
+  void warnRowsUnderMissingKeys(storage);
   // Conformance-only canary secret. When OPENWOP_TEST_SEAM_ENABLED is
   // set (we're running the conformance suite, not production), pre-
   // provision the canary used by `byok-roundtrip.test.ts` via
@@ -322,6 +348,8 @@ export async function createApp(config: AppConfig): Promise<Express> {
   // boots without KMS — signed-in secrets are simply rejected with a
   // logged warning until the env is supplied.
   const kmsConfigured = bootstrapKmsFromEnv();
+  // ADR 1202 — after KMS bootstrap, so the log names the envelope actually used.
+  logAnonPersistPosture();
   // Fail-closed in the production auth posture: signed-in tenants store real
   // BYOK credentials, so KMS envelope encryption is mandatory there. Refuse to
   // boot rather than fall back to the ephemeral/plaintext path (SECURITY:
@@ -1004,18 +1032,25 @@ async function main(): Promise<void> {
   // tokens before expiry so a run never pays the mint latency and a broken
   // connection surfaces as `needs-reconsent` ahead of use (fire-once per slot).
   const connectionsRefreshDaemon = startConnectionsRefreshDaemon(storage);
+  // ADR 1188 — the catalog delete engine in COMPARE mode: importing it registers
+  // the `afterEntityDeleted` listener every bespoke delete seam calls; it reads
+  // and logs, never deletes. The workflow catalog makes a host-pinned id live.
+  configureDeleteEngine({ workflowCatalog: hostSuite.workflowCatalog });
   // ADR 0077 P3 — retention sweep. DESTRUCTIVE, so gate the START behind an env flag
   // (default OFF); other daemons start unconditionally.
   // ONE retention loop (ADR 0077 governance + ADR 0371 runs + ADR 0380 size
   // hygiene) — starts when ANY half is enabled; each self-gates inside the
   // tick. The 0380 idempotency TTL defaults ON (cache hygiene, not user data),
   // so in practice the loop always starts unless explicitly disabled.
-  const retentionSweepDaemon = (process.env.OPENWOP_RETENTION_SWEEP_ENABLED === 'true' || process.env.OPENWOP_RETENTION_SWEEP_DRY_RUN === 'true' || defaultRetentionDays() > 0 || idempotencyTtlDays() > 0)
-    ? startRetentionSweepDaemon({ storage })
+  // ADR 1202 — the anonymous persisted BYOK lane relies on this loop to purge
+  // its expired rows, so it starts the loop too.
+  const retentionSweepDaemon = shouldStartRetentionSweep()
+    ? startRetentionSweepDaemon({ storage, workflowCatalog: hostSuite.workflowCatalog })
     : null;
   // ADR 1122 P1 — keeps public-asset grants in step with what public surfaces show.
   // A two-minute tick under a lease, one bounded slice each; it does nothing while
   // OPENWOP_ASSET_ACCESS is off.
+  assetAccessBootWarnings(); // ADR 1211 D3 — the two asset switches, read once at boot
   const assetGrantReconciler = startAssetGrantReconciler();
   // ADR 0107 Phase 3b / WF-KB-3 / KSWF-1 — a SyncSource's cadence fires as a
   // per-source scheduler job running the `knowledge-sync.run` workflow (the
@@ -1032,6 +1067,8 @@ async function main(): Promise<void> {
   // ADR 0267 / CDP-E — self-advancing timed waits: resolve due `timer` interrupts
   // by RESUMING their runs (the injected `resolveAndResume` continuation). Unblocks
   // "wait N days then send" journeys; CAS-guarded fire-once across the fleet.
+  // ADR 1178 — hourly: warn about data-subject requests open past 20 days.
+  const dsarDeadlineWatch = startDsarDeadlineWatch();
   const timerSweepDaemon = startTimerSweepDaemon({
     storage,
     resume: timerResumeContinuation(storage, hostSuite), // ADR 0778 C1 — preclaimed
@@ -1111,6 +1148,7 @@ async function main(): Promise<void> {
       retentionSweepDaemon?.stop();
       assetGrantReconciler.stop();
       timerSweepDaemon.stop();
+      dsarDeadlineWatch.stop();
       segmentEntryDaemon.stop();
       workGraphDaemon?.stop();
       crmSnapshotDaemon?.stop();
@@ -1211,6 +1249,19 @@ async function main(): Promise<void> {
     // migrations are awaited before readiness). Fire-and-forget by design.
     const storage = tryDurableStorage();
     if (storage) void startBackgroundAppJobs(storage);
+    // ADR 1164 — data conversions for existing installs: batched, resumable,
+    // leased to one instance, and re-entered on a timer until every one is done.
+    if (storage) {
+      registerTenantKeyBackfills(); // ADR 1165
+      registerMediaBytesBackfill(); // ADR 1168 — only where object storage is selected
+      registerMediaLegacyRowsBackfill(); // RI-1 — legacy rows out of the media library namespace, every host
+      registerKvNamespaceBackfill(storage); // ADR 1180 P3 — ns / tenant_id stamps on pre-column feature-store rows
+      registerKvJsonCopyBackfill(storage); // ADR 1180 P7 — JSONB copy of pre-column feature-store values (Postgres only)
+      startBackfills(storage);
+      // ADR 1192 (ANA-3) — drain the analytics outbox into Parquet. A no-op tick
+      // while the outbox is empty; the optional engine loads only when there is work.
+      startAnalyticsExporter(storage);
+    }
   });
   // ADR 0335 Phase 1 — attach the collaboration WebSocket to the http.Server
   // (createApp returns Express and doesn't expose the Server). Dormant until the

@@ -28,7 +28,9 @@ import type { BackendFeature } from '../types.js';
 import { registerDeveloperKeysRoutes } from './routes.js';
 import { registerCliLoginRoutes } from './cliLoginRoutes.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
-import { eraseDeveloperKeysForSubject } from './apiKeyService.js';
+import { declareSubjectExportExempt, registerSubjectExporter } from '../../host/subjectExport.js';
+import { eraseDeveloperKeysForSubject, exportDeveloperKeysForSubject } from './apiKeyService.js';
+import { eraseCliLoginSubject } from './cliLogin.js';
 
 let erasureWired = false;
 
@@ -38,6 +40,9 @@ export const developerKeysFeature: BackendFeature = {
     if (!erasureWired) {
       erasureWired = true;
       registerSubjectEraser(eraseDeveloperKeysForSubject); // ADR 0795 D6
+      registerSubjectEraser(eraseCliLoginSubject); // census wave F — sign-ins the subject approved
+      declareSubjectExportExempt('eraseCliLoginSubject', 'a CLI sign-in is a ten-minute handshake that ages out within a day; the API key an approved sign-in mints is exported by exportDeveloperKeysForSubject');
+      registerSubjectExporter(exportDeveloperKeysForSubject, { mirrors: ['eraseDeveloperKeysForSubject'] }); // ADR 1170 P2
     }
     registerDeveloperKeysRoutes(deps);
     registerCliLoginRoutes(deps); // ADR 0799

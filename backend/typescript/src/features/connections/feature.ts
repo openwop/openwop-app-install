@@ -21,6 +21,8 @@ import { purgeConnectionChildren, purgeTenantConnectionChildren } from './tenant
 import { registerTenantPurgeHook } from '../../host/hostExtPersistence.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
 import { eraseSubjectConnections, setConnectionChildPurge } from './connectionsService.js';
+import { registerSubjectExporter } from '../../host/subjectExport.js';
+import { exportSubjectConnections } from './subjectExport.js';
 
 // Connections graduated off its feature toggle on 2026-06-11 (ADR 0024
 // § Correction): it is a permanent admin surface, always-on, so it registers
@@ -68,5 +70,6 @@ export const connectionsFeature: BackendFeature = {
     // before the revoke (the revoke consumer above is best-effort).
     setConnectionChildPurge(purgeConnectionChildren);
     registerSubjectEraser(eraseSubjectConnections);
+    registerSubjectExporter(exportSubjectConnections, { mirrors: ['eraseSubjectConnections'] });
   },
 };

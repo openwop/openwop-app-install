@@ -42,17 +42,17 @@ beforeAll(async () => {
 afterAll(async () => { await closeApp(); });
 
 async function signup(c: Client, tenantId: string): Promise<string> {
-  const r = await c.post('/host/openwop-app/test/login', { email: uniqEmail('p1b'), tenantId });
+  const r = await c.post<{ user: { userId: string } }>('/host/openwop-app/test/login', { email: uniqEmail('p1b'), tenantId });
   expect(r.status, JSON.stringify(r.body)).toBe(201);
-  return r.body.user.userId as string;
+  return r.body.user.userId;
 }
 
 async function team() {
   const tenantId = `org:p1b-${Date.now()}-${n++}`;
   const owner = client(); const ownerId = await signup(owner, tenantId);
-  const org = await owner.post('/host/openwop-app/orgs', { name: 'Agency' });
+  const org = await owner.post<{ orgId: string }>('/host/openwop-app/orgs', { name: 'Agency' });
   expect(org.status, JSON.stringify(org.body)).toBe(201);
-  const orgId = org.body.orgId as string;
+  const orgId = org.body.orgId;
   const editor = client(); const editorId = await signup(editor, tenantId);
   const added = await owner.post(`/host/openwop-app/test/orgs/${encodeURIComponent(orgId)}/members`, { displayName: 'Editor', subject: editorId, roles: ['editor'] });
   expect(added.status, JSON.stringify(added.body)).toBeLessThan(300);
@@ -61,20 +61,24 @@ async function team() {
   return { tenantId, orgId, owner, ownerId, editor, editorId, pageId: page.pageId, funnelId: funnel.funnelId };
 }
 
+/** `GET /runs/:runId` and `GET /runs/:runId/events/poll`: the fields this file reads. */
+interface RunSnapshot { status?: string; error?: { code?: string } }
+interface RunEvent { type: string; nodeId?: string; payload?: { outputs?: Record<string, unknown>; error?: { code?: string } } }
+
 /** Run the request-publish node as `c`, and return the run's terminal node outcome. */
 async function runRequest(c: Client, orgId: string, funnelId: string): Promise<{ status: string; outputs?: { approvalId?: string; status?: string }; error?: { code?: string } }> {
   const workflowId = `adr0948.p1b.request.${n++}`;
   registerWorkflow({ workflowId, nodes: [{ nodeId: 'n1', typeId: 'feature.funnels.nodes.request-publish', config: { orgId, funnelId } }], edges: [] });
-  const started = await c.post('/runs', { workflowId, inputs: {} });
+  const started = await c.post<{ runId: string }>('/runs', { workflowId, inputs: {} });
   expect(started.status, JSON.stringify(started.body)).toBe(201);
-  const runId = started.body.runId as string;
-  let snap: { status?: string; error?: { code?: string } } = {};
+  const runId = started.body.runId;
+  let snap: RunSnapshot = {};
   // A run has no settle hook to await: poll the snapshot until it is terminal.
   await vi.waitFor(async () => {
-    snap = (await c.get(`/runs/${runId}`)).body ?? snap;
+    snap = (await c.get<RunSnapshot | undefined>(`/runs/${runId}`)).body ?? snap;
     expect(['completed', 'failed', 'cancelled']).toContain(snap.status ?? '');
   }, { timeout: 5000, interval: 25 });
-  const events = ((await c.get(`/runs/${runId}/events/poll?fromSeq=-1&limit=1000`)).body?.events ?? []) as Array<{ type: string; nodeId?: string; payload?: { outputs?: Record<string, unknown>; error?: { code?: string } } }>;
+  const events = (await c.get<{ events?: RunEvent[] } | undefined>(`/runs/${runId}/events/poll?fromSeq=-1&limit=1000`)).body?.events ?? [];
   const done = events.find((e) => e.nodeId === 'n1' && (e.type === 'node.completed' || e.type === 'node.failed'));
   return done?.type === 'node.completed'
     ? { status: 'success', outputs: done.payload?.outputs as { approvalId?: string; status?: string } }

@@ -46,6 +46,7 @@
 import { canonicalize } from './canonicalJson.js';
 import { createHash } from 'node:crypto';
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 
 /** Seeded audit kinds (CDP-F scope). `kind` is a free string so future governance
  *  events can append without a schema change; these are the two wired today. */
@@ -100,12 +101,18 @@ const entries = new DurableCollection<AuditEntry>(
   undefined,
   (e) => e.tenantId,
 );
+declareCollection('cdp:audit-chain', { // ADR 1169 P2
+  owner: 'host', description: 'One hash-chained governance audit entry of a tenant: sequence, previous hash, kind, time and a payload that can name actors, viewers and subject hashes', tenantKey: 'indexed', pii: ['payload'], erasure: 'tenant-only', retention: { kind: 'permanent', reason: 'an append-only hash chain; a delete or edit breaks verifyChain, and it is deliberately exempt from subject erasure' },
+});
 const heads = new DurableCollection<AuditHead>(
   'cdp:audit-head',
   (h) => h.tenantId,
   undefined,
   (h) => h.tenantId,
 );
+declareCollection('cdp:audit-head', { // ADR 1169 P2
+  owner: 'host', description: 'The head pointer of a tenant audit chain: the latest sequence and hash', tenantKey: 'indexed', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per tenant, advanced in place' },
+});
 
 // ── canonicalization + hashing ──────────────────────────────────────────────
 

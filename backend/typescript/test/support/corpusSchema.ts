@@ -1,5 +1,5 @@
 /**
- * Load a canonical OpenWOP schema from the CONFORMANCE PACKAGE, not from the
+ * Load a canonical OpenWOP v2 schema from the CORPUS PACKAGE, not from the
  * repo's vendored `schemas/` copy.
  *
  * WHY. A test that validates against a vendored copy certifies conformance to
@@ -26,7 +26,9 @@
  * bundled by esbuild — the `esbuild-banner-createrequire-collision` hazard
  * applies to `src/`, which this is not.
  */
+import { readdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { dirname } from 'node:path';
 
 const require = createRequire(`${process.cwd()}/`);
 
@@ -38,32 +40,30 @@ export interface CorpusSchema {
 }
 
 /**
- * Resolve + parse `<name>` from the corpus schema tree, which lives in a
- * DIFFERENT package on each corpus major:
+ * Resolve + parse `<name>` from the v2 corpus schema tree,
+ * `@openwop/spec-artifacts/schemas/v2/<name>`. `name` is a bare filename
+ * (`'capabilities.schema.json'`); a path (`'v2/…'`, `'envelopes/…'`) is refused.
  *
- *   1.x — `@openwop/openwop-conformance/schemas/`
- *   2.x — `@openwop/spec-artifacts/schemas/`   (the suite tarball ships only
- *          `schemas/CORPUS-STAMP.json`; the schemas themselves moved out)
+ * CORRECTED 2026-11-29 (RFC 0266 §D). This resolved `schemas/<name>` — the FLAT
+ * v1 tree — from `@openwop/spec-artifacts`, falling back to the 1.x
+ * `@openwop/openwop-conformance/schemas/`. spec-artifacts 2.50.0 ships no flat
+ * schema at all (2.49.16 is the last that does), and the 1.x conformance line
+ * is long unpinned (2.x ships only `schemas/CORPUS-STAMP.json`). So a bare name
+ * meant "the v1 contract" on a host whose v1 wire answers 410 (ADR 0812), and it
+ * would have stopped resolving on the next bump. Every name a caller passes
+ * exists 1:1 under `schemas/v2/` (measured against 2.49.9 and 2.50.0), so the
+ * rule is one directory, no mapping table and no fallback.
  *
- * Both are tried, so one helper spans the overlap instead of every caller
- * knowing which major it is on.
- *
- * CORRECTED 2026-09-04. This resolved from the conformance package ONLY, and
- * when #3634 pinned the corpus to the v2 line every caller started throwing —
- * 12 assertions across 8 files, red on `origin/main` from that merge onward.
- * MEASURED: the same 8 files are 102/102 green at `2578e025c` (suite 1.159.0,
- * the commit before the pin) and 12-failed at every commit after it.
- *
- * The loud throw below was RIGHT and is kept: it said "the packaging changed,
- * NOT that the schema is optional", which is exactly what had happened. It
- * failed honestly and nothing acted on it, which is why the gate stayed red —
- * a correct error message is not a substitute for someone reading it.
- *
- * Throws with both package versions when neither layout has the file, so a
- * future packaging change still fails loudly here rather than degrading into
- * an empty-object validation that passes everything.
+ * Earlier history, kept because the throw below is its lesson. 2026-09-04: this
+ * resolved from the conformance package ONLY, and when #3634 pinned the corpus
+ * to the v2 line every caller started throwing — 12 assertions across 8 files,
+ * red on `origin/main` from that merge onward. The loud throw was RIGHT: it said
+ * "the packaging changed, NOT that the schema is optional", which is exactly
+ * what had happened. A correct error message is not a substitute for someone
+ * reading it, but an empty-object fallback would have been worse: a validation
+ * that passes everything.
  */
-const CORPUS_SCHEMA_PACKAGES = ['@openwop/spec-artifacts', '@openwop/openwop-conformance'] as const;
+const CORPUS_PACKAGE = '@openwop/spec-artifacts';
 
 function packageVersion(pkg: string): string {
   try {
@@ -74,19 +74,47 @@ function packageVersion(pkg: string): string {
 }
 
 export function corpusSchema(name: string): CorpusSchema {
-  const tried: string[] = [];
-  for (const pkg of CORPUS_SCHEMA_PACKAGES) {
-    const spec = `${pkg}/schemas/${name}`;
+  if (name.includes('/')) {
+    throw new Error(`corpusSchema: pass a bare filename, not a path ('${name}'); the helper reads schemas/v2/ only.`);
+  }
+  const spec = `${CORPUS_PACKAGE}/schemas/v2/${name}`;
+  try {
+    return require(require.resolve(spec)) as CorpusSchema;
+  } catch (err) {
+    throw new Error(
+      `corpusSchema: cannot load ${spec} (${CORPUS_PACKAGE}@${packageVersion(CORPUS_PACKAGE)}). ` +
+      `These are pinned at stable tarball paths (check-npm-pack-contents.sh); ` +
+      `a failure here means the packaging changed, NOT that the schema is optional. ` +
+      `Cause: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
+/** The `$id` of a v2 corpus schema (`https://openwop.dev/spec/v2/<name>`), plus an optional JSON pointer. */
+export function corpusSchemaId(name: string, pointer = ''): string {
+  const id = corpusSchema(name).$id;
+  if (typeof id !== 'string') throw new Error(`corpusSchema: ${name} has no $id`);
+  return pointer ? `${id}#${pointer}` : id;
+}
+
+/**
+ * Register EVERY v2 corpus schema with `ajv`, keyed by its `$id`, so a v2
+ * document's relative sibling `$ref`s (`ids.schema.json#/$defs/runId`) resolve.
+ * The v2 tree leans on `ids.schema.json` almost everywhere, which the flat v1
+ * tree did not; hand-registering one sibling per caller is how a compile ends up
+ * failing on the next `$ref` a corpus bump adds. Compile a fragment with
+ * `ajv.getSchema(corpusSchemaId(name, '/$defs/x'))`, never by spreading the
+ * fragment out of its document (that loses the base URI its `$ref`s need).
+ */
+export function registerCorpusSchemas<A extends { addSchema(s: object): unknown }>(ajv: A): A {
+  const dir = dirname(require.resolve(`${CORPUS_PACKAGE}/schemas/v2/ids.schema.json`));
+  for (const file of readdirSync(dir).filter((f) => f.endsWith('.schema.json')).sort()) {
     try {
-      return require(require.resolve(spec)) as CorpusSchema;
+      ajv.addSchema(corpusSchema(file));
     } catch (err) {
-      tried.push(`${spec} (${pkg}@${packageVersion(pkg)}): ${err instanceof Error ? err.message : String(err)}`);
+      // Already registered by this caller — anything else is a real failure.
+      if (!/already exists/.test(err instanceof Error ? err.message : String(err))) throw err;
     }
   }
-  throw new Error(
-    `corpusSchema: cannot load schemas/${name} from any corpus package. ` +
-    `These are pinned at stable tarball paths (check-npm-pack-contents.sh); ` +
-    `a failure here means the packaging changed, NOT that the schema is optional. ` +
-    `Tried:\n  ${tried.join('\n  ')}`,
-  );
+  return ajv;
 }

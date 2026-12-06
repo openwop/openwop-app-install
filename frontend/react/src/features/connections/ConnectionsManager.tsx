@@ -20,6 +20,7 @@ import { StatusBadge } from '../../ui/StatusBadge.js';
 import { toast } from '../../ui/toast.js';
 import { PlugIcon } from '../../ui/icons/index.js';
 import { Notice } from '../../ui/Notice.js';
+import { formatDate } from '../../i18n/format.js';
 import { useScopeWriteAccess, writeErrorMessage } from '../../lib/writeAccess.js';
 import { classifyHttpError } from '../../client/classifyHttpError.js';
 import { getEffectiveAccess } from '../../client/accessClient.js';
@@ -315,7 +316,13 @@ export function ConnectionsManager({ returnPath = '/connections' }: { returnPath
           </span>
         ),
       },
-      { key: 'status', header: t('colStatus'), render: (c) => <StatusBadge status={c.status} label={t(`status_${c.status}`, { defaultValue: c.status })} /> },
+      { key: 'status', header: t('colStatus'), render: (c) => (
+        <>
+          <StatusBadge status={c.status} label={t(`status_${c.status}`, { defaultValue: c.status })} />
+          {/* ADR 1204 P2 — a connection that cannot refresh says when it ends. */}
+          {c.reconnectBy ? <span className="chip chip--warning">{t('connectionEndsOn', { date: formatDate(c.reconnectBy) })}</span> : null}
+        </>
+      ) },
       {
         key: 'actions',
         header: '',
@@ -323,7 +330,8 @@ export function ConnectionsManager({ returnPath = '/connections' }: { returnPath
           const prov = providersById.get(c.provider);
           if (!canManageRow(c)) return <span className="chip chip--muted">{t('managedByAdmin')}</span>;
           const own = axisOf(c) === 'personal';
-          const needsReconnect = c.kind === 'oauth2' && (c.status === 'needs-reconsent' || c.status === 'expired');
+          // ADR 1204 P2 — also while a connection that cannot refresh is about to end.
+          const needsReconnect = c.kind === 'oauth2' && (c.status === 'needs-reconsent' || c.status === 'expired' || Boolean(c.reconnectBy));
           const busyRow = pending === c.connectionId;
           return (
             <span className="action-bar">

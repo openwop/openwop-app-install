@@ -15,6 +15,8 @@
  * rows, proposals, ambient suggestions, comment authorship) is TOLERATED ON
  * READ — recorded in the ADR, not cleaned.
  */
+import { afterEntityDeleted } from './entityDeleted.js';
+
 export interface RosterMemberDeletedEvent {
   tenantId: string;
   /** The standing-member id (`host:<slug>-<hex>`). Advisory membership keys on it. */
@@ -40,6 +42,7 @@ export async function fireRosterMemberDeleted(e: RosterMemberDeletedEvent): Prom
   for (const h of handlers.values()) {
     try { await h(e); ran += 1; } catch { /* a consumer's cleanup failure must not block the delete */ }
   }
+  afterEntityDeleted('roster', e.tenantId, e.rosterId); // ADR 1188 compare mode
   return ran;
 }
 

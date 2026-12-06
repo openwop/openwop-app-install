@@ -46,7 +46,8 @@
  * needs `npm install`, add it here with the reason written down — a silent skip
  * list is how a zero gate becomes decorative.
  */
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isEntryModule } from './lib/entry-module.mjs';
@@ -99,6 +100,43 @@ function walk(dir, base, out = []) {
   return out;
 }
 
+/**
+ * The candidate files when `root` IS a git work tree's top level: tracked files
+ * plus untracked files git does not ignore. `null` when it is not (a synthetic
+ * test tree, an unpacked white-label zip), and the caller walks instead.
+ *
+ * WHY NOT ALWAYS WALK: the walk descends into gitignored runtime state, and the
+ * backend test suite leaves one directory per tenant under
+ * `backend/typescript/data/host-fs/` on every run (createApp with `memory://`
+ * resolves its data dir against the cwd). MEASURED 2026-12-03 on the merge-train
+ * checkout: 489,032 entries there, so one scan took 23 s quiet (15.9 s of it
+ * system time) against 0.08 s for this listing, and the H98 test (two scans) ran
+ * 150-365 s and red trains under load. A gitignored build config does not ship
+ * (deploys run from a clean `origin/main` checkout), so it is not this gate's
+ * business; what git would commit is.
+ */
+function gitListing(root) {
+  let top;
+  try {
+    top = execFileSync('git', ['-C', root, 'rev-parse', '--show-toplevel'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  } catch {
+    return null;
+  }
+  if (!top || realpathSync(top) !== realpathSync(root)) return null;
+  const out = execFileSync('git', ['-C', root, 'ls-files', '-z', '--cached', '--others', '--exclude-standard'], {
+    encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  const files = [];
+  for (const rel of new Set(out.split('\0').filter(Boolean))) {
+    const parts = rel.split('/');
+    if (parts.slice(0, -1).some((d) => SKIP_DIRS.has(d))) continue;
+    const abs = join(root, rel);
+    // `--cached` still lists a tracked file deleted from the work tree.
+    if (isBuildConfig(parts[parts.length - 1], rel) && existsSync(abs)) files.push(abs);
+  }
+  return files;
+}
+
 /** Strip `#` comments. See "what this cannot see" above. */
 function stripComments(line) {
   const i = line.indexOf('#');
@@ -117,7 +155,7 @@ const OFFENDING = /\bnpm\s+(install|i)\b(?![^\n]*(-g\b|--global\b))/;
  * unexercised floor is exactly the inert-guard shape this script exists to avoid.
  */
 export function scan({ root = ROOT, required = REQUIRED } = {}) {
-  const files = walk(root, root).sort();
+  const files = (gitListing(root) ?? walk(root, root)).sort();
   const scanned = new Set(files.map((f) => relative(root, f)));
   const findings = [];
   const missing = required.filter((p) => !scanned.has(p));

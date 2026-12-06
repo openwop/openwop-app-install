@@ -21,8 +21,10 @@
 
 import { randomUUID, createHash } from 'node:crypto';
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { appendAudit, AUDIT_KIND_GOVERNANCE_DECISION } from './auditChainService.js';
 import { registerSubjectEraser } from './subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 import { subjectKeyForms } from './subjectErasureRedaction.js';
 import { registerRetentionPurger, purgeRowsByAge, type PurgeOutcome } from './retentionPurger.js';
 import { createLogger } from '../observability/logger.js';
@@ -379,6 +381,10 @@ export interface PendingApproval {
     format?: 'text' | 'markdown' | 'sms';
     /** The recipient count at submit time — an ESTIMATE (membership resolves at send). */
     estimatedRecipients?: number;
+    /** ADR 1154 D8 — approving this review also SENDS the campaign, under the
+     *  approver's own email connection (the campaign launch run submits this way).
+     *  Part of `reviewHash`, so the approver approves a send they were shown. */
+    sendOnApproval?: true;
   };
   /** Host-only ownership generation: even an identical resubmit changes the
    *  exact CAS snapshot. Deliberately outside the displayed semantic digest. */
@@ -559,6 +565,9 @@ export interface ApprovalPolicy {
 }
 
 const approvals = new DurableCollection<PendingApproval>('approval', (a) => a.approvalId);
+declareCollection('approval', { // ADR 1169 P2
+  owner: 'host', description: 'An approval request of a tenant: kind, proposing agent or action, the proposal text, approver policy, submitters, status, decision, deciding user and note, and the kind-specific payload (visitor-captured contact details, collaborator proposals, permission prompts and others)', tenantKey: 'field', pii: ['proposal', 'note', 'decidedBy', 'submitters', 'submitterCauses', 'policy', 'anonSurfaceWrite', 'collabProposal', 'claudeCodePermission'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'pending rows are kept until decided; the newest 100 resolved rows per tenant, plus the newest review of up to 500 pages, are kept and older resolved rows deleted; pending anonymous-visitor holds are purged by the confidential-pii retention window' },
+});
 
 // ── tenant/status secondary index (ADR 0029, T8) ──
 // `listApprovals` + `hasPendingApprovalForCard` run on EVERY heartbeat poll;
@@ -570,6 +579,9 @@ interface ApprovalIndexRow {
   approvalId: string;
 }
 const approvalsByTenantStatus = new DurableCollection<ApprovalIndexRow>('approval:by-tenant-status', (r) => r.ixId);
+declareCollection('approval:by-tenant-status', { // ADR 1169 P2
+  owner: 'host', description: 'The secondary index from a tenant and approval status to one approval id', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'moved with its approval on every status change and deleted with it' }, references: [{ field: 'approvalId', target: 'approval', onDelete: 'cascade' }],
+});
 const approvalIxId = (tenantId: string, status: ApprovalStatus, approvalId: string): string =>
   `${tenantId}:${status}:${approvalId}`;
 
@@ -1217,6 +1229,7 @@ export async function eraseApprovalSubject(tenantId: string, subjectKey: string)
 /** ADR 0464 — called from `registerHostSubjectErasers()` (one explicit boot list). */
 export function registerApprovalErasure(): void {
   registerSubjectEraser(async function eraseApprovals(tenantId, subjectKey) { await eraseApprovalSubject(tenantId, subjectKey); });
+  registerSubjectExporter(exportApprovalSubject, { mirrors: ['eraseApprovals'] });
 }
 
 /**
@@ -3215,4 +3228,51 @@ export async function deleteResolvedContentApprovalsForPage(tenantId: string, pa
 export async function __resetApprovalStore(): Promise<void> {
   await approvals.__clear();
   await approvalsByTenantStatus.__clear();
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseApprovals`
+ * (`applyApprovalRedactorsForSubject`), matched the SAME way (`subjectKeyForms`,
+ * the universal `decidedBy` leg, then the per-kind redactor's id fields and
+ * approver refs):
+ *  - `approvalsSubmitted`: rows whose kind's id fields name the person (they
+ *    submitted or are the subject of it). The reference, those id fields (any
+ *    other person in a list becomes `other-participant`) and the kind's declared
+ *    subject-authored text fields. Nothing else on the row: the rest is the
+ *    proposer's or the approver's;
+ *  - `approvalsDecided`: rows the person decided, with their own `note`;
+ *  - `approvalsAsApprover`: rows that list the person as an approver
+ *    (reference only).
+ * Read only.
+ */
+export async function exportApprovalSubject(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const isSubject = (v: unknown): boolean => typeof v === 'string' && forms.has(v);
+  const maskIds = (v: unknown): unknown => (Array.isArray(v)
+    ? v.map((x) => (typeof x !== 'string' || forms.has(x) ? x : 'other-participant'))
+    : v);
+  const submitted: unknown[] = [];
+  const decided: unknown[] = [];
+  const asApprover: unknown[] = [];
+  for (const a of await listApprovals(tenantId)) {
+    if (a.tenantId !== tenantId) continue;
+    const kind = a.kind ?? 'run-proposal';
+    const ref = { approvalId: a.approvalId, kind, status: a.status, createdAt: a.createdAt, ...(a.resolvedAt ? { resolvedAt: a.resolvedAt } : {}) };
+    if (isSubject(a.decidedBy)) decided.push({ ...ref, decidedBy: a.decidedBy, ...(a.note !== undefined ? { note: a.note } : {}) });
+    const redactor = approvalRedactors.get(kind);
+    if (!redactor) continue;
+    if (approverRefLists(a).some((list) => list.some((r) => forms.has(r)))) asApprover.push(ref);
+    const hit = (v: unknown): boolean => isSubject(v) || (Array.isArray(v) && v.some(isSubject));
+    if (!redactor.idFields.some((p) => hit(getPath(a, p)))) continue;
+    const fields: Record<string, unknown> = {};
+    for (const p of redactor.idFields) { const v = getPath(a, p); if (v !== undefined) fields[p] = hit(v) ? maskIds(v) : 'other-participant'; }
+    for (const p of redactor.textFields) { const v = getPath(a, p); if (v !== undefined) fields[p] = v; }
+    submitted.push({ ...ref, fields });
+  }
+  return {
+    ...(submitted.length ? { approvalsSubmitted: submitted } : {}),
+    ...(decided.length ? { approvalsDecided: decided } : {}),
+    ...(asApprover.length ? { approvalsAsApprover: asApprover } : {}),
+  };
 }

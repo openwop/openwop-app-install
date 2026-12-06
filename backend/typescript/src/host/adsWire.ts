@@ -47,8 +47,31 @@ export const ADS_API_VERSIONS: Readonly<Record<AdPlatform, AdsApiVersionPin>> = 
     // expiration TBD). So the estimate stands. reviewBy 2027-02-01 trips on
     // 2026-12-03, ahead of the estimated sunset's own trip on 2026-12-20, which
     // leaves time to bump if Meta publishes v25.0's end or a Marketing v26.0.
-    platform: 'meta', version: 'v25.0', sunset: '2027-02-18', basis: 'estimated', reviewBy: '2027-02-01',
-    source: 'https://developers.facebook.com/docs/graph-api/changelog/versions/', checkedAt: '2026-11-16',
+    //
+    // Re-read 2026-12-02 (ADR 0907 D0 update): Meta now PUBLISHES v25.0's end.
+    // The Marketing API changelog table (`source` below, and its raw `.md`) reads
+    // "v25.0 | February 18, 2026 | February 23, 2027", with v26.0 (2026-07-29)
+    // and v27.0 (2026-11-04) both "TBD". The Graph API versions page still shows
+    // the Marketing v25.0 cell as TBD; the changelog is the newer and the
+    // stricter of the two, so it is the source now. The row is `published`: it
+    // trips on 2026-12-25, 60 days before the real expiry. A same-day bump was
+    // NOT made: v26.0 and v27.0 change default behaviour on calls this adapter
+    // makes (v26.0 Shops destination default on POST adcreatives; v27.0
+    // product_extensions default on POST ads/adcreatives and the device-reach
+    // default on POST adsets). Those need explicit opt-outs in the bodies, which
+    // is adapter work, filed as the ADR 0907 D0 follow-up. Bump before 2027-02-23.
+    //
+    // Bumped 2026-12-02 to v27.0 (ADR 0907 D0, closing #6568's follow-up). The
+    // user accepted v26.0/v27.0's new create-call defaults (Shops destination,
+    // product_extensions, device reach), so the bodies carry NO opt-outs; see
+    // ADR 0907. The changelog table lists v27.0 (2026-11-04) as "TBD", so the
+    // row is `estimated`: v24.0 lived 398 days and v25.0 370 days, so the sunset
+    // guess is twelve months from release. reviewBy 2027-07-01 trips on
+    // 2027-05-02, about two months after v28.0 is due on Meta's "approximately
+    // every four months" cadence, and six months before the guessed sunset.
+    // v25.0's own end appeared in the changelog about three months before it.
+    platform: 'meta', version: 'v27.0', sunset: '2027-11-04', basis: 'estimated', reviewBy: '2027-07-01',
+    source: 'https://developers.facebook.com/documentation/ads-commerce/marketing-api/marketing-api-changelog', checkedAt: '2026-12-02',
   },
   tiktok: {
     platform: 'tiktok', version: 'v1.3', basis: 'none-announced', reviewBy: '2027-04-01',

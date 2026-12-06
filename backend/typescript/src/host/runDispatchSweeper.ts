@@ -616,7 +616,7 @@ export function startRunDispatchSweeper(deps: RunSweeperDeps, workerId: string =
         await reconcileApprovalWaits(deps.storage, deps.hostSuite);
       });
   };
-  const timer = setInterval(() => runUnderWorkerContract(tick), POLL_INTERVAL_MS);
+  const timer = setInterval(() => runUnderWorkerContract(tick, { job: 'run-dispatch-sweep' }), POLL_INTERVAL_MS);
   if (typeof timer.unref === 'function') timer.unref();
   log.info('run dispatch daemon started', {
     workerId,

@@ -34,17 +34,19 @@ vi.mock('../connectionsClient.js', () => ({
   deleteOAuthClient: vi.fn(),
 }));
 vi.mock('../../../ui/toast.js', () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
+vi.mock('../../../ui/copyToClipboard.js', () => ({ copyToClipboard: vi.fn().mockResolvedValue({ ok: true }) }));
 
 import {
   listProviders, listOAuthClientsWithRedirects, setOAuthClient, deleteOAuthClient,
   type Provider, type OAuthClientConfig,
 } from '../connectionsClient.js';
 import { OAuthClientAdminPanel } from '../OAuthClientAdminPanel.js';
+import { copyToClipboard } from '../../../ui/copyToClipboard.js';
 
 const mProviders = vi.mocked(listProviders);
 const mList = vi.mocked(listOAuthClientsWithRedirects);
 /** The server's read: its clients plus its own redirect URI per provider. */
-const withUris = (clients: OAuthClientConfig[], redirectUris: Record<string, string> = {}) => ({ clients, redirectUris });
+const withUris = (clients: OAuthClientConfig[], redirectUris: Record<string, string> | null = {}, nextRedirectUris: Record<string, string> = {}) => ({ clients, redirectUris, nextRedirectUris });
 const mSet = vi.mocked(setOAuthClient);
 const mDelete = vi.mocked(deleteOAuthClient);
 
@@ -162,10 +164,75 @@ describe('OAuthClientAdminPanel (FP-2)', () => {
     expect(shown).toEqual([sent]);
     cleanup();
     // An older server without `redirectUris`: no URI is shown, rather than a guess.
-    mList.mockResolvedValue(withUris([cfg()]));
+    mList.mockResolvedValue(withUris([cfg()], null));
     render(<OAuthClientAdminPanel />);
     await waitFor(() => expect(screen.getByText('Google')).toBeTruthy());
     expect(Array.from(document.querySelectorAll<HTMLInputElement>('input[type="text"]')).filter((i) => i.readOnly)).toEqual([]);
     expect(document.body.textContent ?? '').not.toContain('/api/host/openwop-app/connections/google/callback');
+  });
+
+  // ADR 1204 — Meta takes Facebook Login for Business configuration ids; nothing else shows the fields.
+  it('shows the login configuration fields for Meta only, and saves them trimmed', async () => {
+    const meta = google({ id: 'meta-ads', label: 'Meta Ads' });
+    mProviders.mockResolvedValue([google(), meta]);
+    mList.mockResolvedValue(withUris([cfg({ provider: 'meta-ads', clientId: '111', configured: true, loginConfig: { read: '5550001' } })]));
+    mSet.mockResolvedValue(undefined);
+    render(<OAuthClientAdminPanel />);
+    await settle();
+    const metaCard = screen.getByText('Meta Ads').closest('.surface-card') as HTMLElement;
+    const googleCard = screen.getByText('Google').closest('.surface-card') as HTMLElement;
+    expect(googleCard.querySelectorAll('input[inputmode="numeric"]')).toHaveLength(0);
+    const ids = metaCard.querySelectorAll<HTMLInputElement>('input[inputmode="numeric"]');
+    expect(ids).toHaveLength(2);
+    expect(metaCard.textContent).toContain('5550001'); // the current read config is shown
+    const [clientId] = Array.from(metaCard.querySelectorAll<HTMLInputElement>('input[type="text"]')).filter((i) => !i.readOnly && i.inputMode !== 'numeric');
+    fireEvent.change(clientId!, { target: { value: ' 111 ' } });
+    fireEvent.change(metaCard.querySelector<HTMLInputElement>('input[type="password"]')!, { target: { value: ' s ' } });
+    fireEvent.change(ids[1]!, { target: { value: ' 5550002 ' } });
+    const saveBtn = Array.from(metaCard.querySelectorAll('button')).find((b) => !b.disabled && /replace|save/i.test(b.textContent ?? ''))!;
+    fireEvent.click(saveBtn);
+    await waitFor(() => expect(mSet).toHaveBeenCalledWith('meta-ads', '111', 's', { write: '5550002' }));
+  });
+
+  // ADR 1194 O0 — while the host sends the `/v1` twin, the server also reports
+  // the NEXT (unversioned) URI. Both render, labelled, each with its own Copy
+  // that copies exactly that URI, plus the "add beside, keep both" line.
+  // Sabotage: drop the `next` field (render `current` only), swap the two
+  // values, or copy `current` from both buttons, and this goes red.
+  it('shows the current and the next redirect URI, each copyable (ADR 1194 O0)', async () => {
+    mProviders.mockResolvedValue([google()]);
+    const current = 'https://app.example/api/v1/host/openwop-app/connections/google/callback';
+    const next = 'https://app.example/api/host/openwop-app/connections/google/callback';
+    mList.mockResolvedValue(withUris([cfg()], { google: current }, { google: next }));
+    render(<OAuthClientAdminPanel />);
+    await waitFor(() => expect(screen.getByText('Google')).toBeTruthy());
+    expect((screen.getByLabelText('Registered now') as HTMLInputElement).value).toBe(current);
+    expect((screen.getByLabelText('Add next (for the v2 move)') as HTMLInputElement).value).toBe(next);
+    expect(screen.getByText(/beside the one registered now, and keep both/)).toBeTruthy();
+    const copies = screen.getAllByRole('button', { name: 'Copy the Google redirect URI (Registered now)' })
+      .concat(screen.getAllByRole('button', { name: 'Copy the Google redirect URI (Add next (for the v2 move))' }));
+    expect(copies).toHaveLength(2);
+    fireEvent.click(copies[0]!);
+    fireEvent.click(copies[1]!);
+    expect(vi.mocked(copyToClipboard).mock.calls.map((c) => c[0])).toEqual([current, next]);
+  });
+
+  it('with no next URI (the host already sends the unversioned one) shows the single URI as before (ADR 1194 O0)', async () => {
+    mProviders.mockResolvedValue([google()]);
+    const sent = 'https://app.example/api/host/openwop-app/connections/google/callback';
+    mList.mockResolvedValue(withUris([cfg()], { google: sent }));
+    render(<OAuthClientAdminPanel />);
+    await waitFor(() => expect(screen.getByText('Google')).toBeTruthy());
+    expect((screen.getByLabelText('Redirect URI to register with Google') as HTMLInputElement).value).toBe(sent);
+    expect(screen.queryByText('Add next (for the v2 move)')).toBeNull();
+  });
+
+  it('a URI the server could not build shows a warning, never a guess (ADR 1194 O0)', async () => {
+    mProviders.mockResolvedValue([google()]);
+    mList.mockResolvedValue(withUris([cfg()], {}, {}));
+    render(<OAuthClientAdminPanel />);
+    await waitFor(() => expect(screen.getByText('Google')).toBeTruthy());
+    expect(screen.getByText(/can't build the redirect URI for Google/)).toBeTruthy();
+    expect(Array.from(document.querySelectorAll<HTMLInputElement>('input[type="text"]')).filter((i) => i.readOnly)).toEqual([]);
   });
 });

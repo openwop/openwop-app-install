@@ -36,6 +36,7 @@
  * it here (tracked follow-up).
  */
 
+import { buildCurrentUserTurn } from './currentUserTurn.js';
 import { maybeCaptureExecuteTool } from './evals/toolBoundary.js';
 import { createAiProvidersAdapter, providerSupportsToolCalling, toolRoundResult, AiProviderError, CREDENTIAL_PROVIDERS } from '../aiProviders/aiProvidersHost.js';
 import { explicitRefNamesOtherProvider } from '../aiProviders/credentialRefLadder.js';
@@ -58,7 +59,7 @@ import type { RoutingTarget } from '../features/model-router/routeTurn.js';
 import { resolveUserNamedSecret } from '../byok/userNamedSecret.js';
 import { createLogger } from '../observability/logger.js';
 import { scrubSecretShaped } from './redactSecrets.js';
-import { listToolApprovals, recordToolApprovalRequested, claimApprovedToolApprovals, claimApprovedCallsToRun, dropLapsedSealedInputs, returnUnspentToolApprovals, makeApprovalGrant, deleteSpentCallApprovals, scopeFoldRows, type ApprovalGrant, type ApprovalLine, type ToolApprovalRecord } from '../features/conversation-tools/approvalLedger.js';
+import { listToolApprovals, dropApprovalsWithoutAuthority, recordToolApprovalRequested, claimApprovedToolApprovals, claimApprovedCallsToRun, dropLapsedSealedInputs, returnUnspentToolApprovals, makeApprovalGrant, deleteSpentCallApprovals, scopeFoldRows, type ApprovalGrant, type ApprovalLine, type ToolApprovalRecord } from '../features/conversation-tools/approvalLedger.js';
 import { computeFirewallStamp } from '../features/capability-firewall/firewallHook.js';
 import { buildLaneFirewall, safeModeBaseline } from './laneFirewall.js';
 import { resolveConversationToolGate } from './conversationToolScope.js';
@@ -66,7 +67,7 @@ import { toolAuthorityHolds } from './conversationVisibility.js';
 import type { ResolvedAgentManifest } from '../executor/agentRegistry.js';
 import { readCompactionDecision } from '../executor/compaction.js';
 import type { AiCallMessage, AiToolCallRequest, AiToolCallResult } from '../executor/types.js';
-import { isStreamIncompleteError, type ChatMessage } from '../providers/dispatch.js';
+import { isStreamIncompleteError, type ChatMessage, type ContentPart } from '../providers/dispatch.js';
 import type { ProviderPolicyResolver } from './index.js';
 import type { RunRecord } from '../types.js';
 import type { Storage } from '../storage/storage.js';
@@ -208,6 +209,10 @@ export function turnToolAllowlist(
 
 export interface AgentToolTurnParams {
   run: RunRecord;
+  /** ADR 1195 D1 — the content of the user turn this tool turn answers (the
+   *  stored turn's text or parts). Becomes `scope.userTurn` only when the caller
+   *  is the acting principal on an in-app, non-fork turn. */
+  userTurnContent?: string | readonly ContentPart[];
   agent: ResolvedAgentManifest;
   /** The composed persona scaffold (the system prompt). */
   systemPrompt: string;
@@ -622,6 +627,16 @@ export async function runConversationAgentToolTurn(params: AgentToolTurnParams):
   const clarificationCollector = chatAskOn ? createChatClarificationCollector() : undefined;
   // ADR 0324 — composed through the ONE scope composer (shared with the
   // realtime voice bridge) so the fail-closed fields can't drift per transport.
+  // ADR 1195 D1 — the person's own turn, for untrusted tools (D2): only when the
+  // caller IS the acting principal (ADR 0834 D3), on an in-app turn (a channel
+  // turn is an outside sender's), never on a fork (another timeline's turn).
+  const isChannelTurn = Boolean((run.metadata as Record<string, unknown> | undefined)?.['channelIngress']);
+  const userTurn = params.userTurnContent !== undefined
+    && typeof actingUserId === 'string' && actingUserId
+    && toolAuthorityHolds(params.callerPrincipal, actingUserId)
+    && !isChannelTurn && run.forkMode === undefined
+    ? buildCurrentUserTurn(run.tenantId, params.userTurnContent)
+    : undefined;
   const toolProvider = createScopedAgentToolProvider({
     tenantId: run.tenantId, runId, agentProfileId: identity.profileId,
     ...(typeof actingUserId === 'string' && actingUserId ? { actingUserId } : {}),
@@ -632,6 +647,7 @@ export async function runConversationAgentToolTurn(params: AgentToolTurnParams):
     onRunDispatched: runDispatchCollector.sink,
     ...(clarificationCollector ? { onClarificationAsk: clarificationCollector.sink } : {}),
     ...(params.turnMessageId ? { turnMessageId: params.turnMessageId } : {}),
+    ...(userTurn ? { userTurn } : {}),
   });
   // ADR 0104 — apply a super-admin tool-allowlist override (per tenant+agent) to what
   // the chat agent is offered, exactly as runAgentDispatchLive does. Absent ⇒ the
@@ -765,18 +781,21 @@ export async function runConversationAgentToolTurn(params: AgentToolTurnParams):
   // coming. Folded only when the acting principal IS the owner.
   const actingPrincipal = typeof actingUserId === 'string' ? actingUserId : undefined;
   // ADR 1156 P2 (D10) — a sealed input whose run window passed is dropped on any turn.
-  const approvals = await dropLapsedSealedInputs(await listToolApprovals(run.tenantId, conversationStateKey));
+  const listedApprovals = await dropLapsedSealedInputs(await listToolApprovals(run.tenantId, conversationStateKey));
   const channelTurn = Boolean((run.metadata as Record<string, unknown> | undefined)?.['channelIngress']);
   const gate = await resolveConversationToolGate({
     tenantId: run.tenantId, conversationKey: conversationStateKey,
     // CHAN-F2 — the scope fold takes denials and in-app tool-wide approvals only. A `call`
     // approval, and every approval on a channel turn, is answered per call by the turn's
     // grant at the dispatch gate (it used to fold every row, claimed or not).
-    ceiling: tools.map((t) => t.def.name), approvals: scopeFoldRows(approvals, channelTurn),
+    ceiling: tools.map((t) => t.def.name), approvals: scopeFoldRows(listedApprovals, channelTurn),
     foldApprovalsOnlyFor: actingPrincipal ?? '',
     run, ...(params.storage ? { storage: params.storage } : {}),
   });
   const capabilityScope = gate.scope;
+  // ADR 1169 RI-12 — an approval given by someone who no longer owns the conversation is
+  // removed (the next call is asked again), never spent by this turn.
+  const approvals = await dropApprovalsWithoutAuthority(listedApprovals, gate.ownerUserId);
   const actsAsOwner = toolAuthorityHolds(actingPrincipal, gate.ownerUserId);
   // ADR 1042 (security review H2) — a channel-ingress turn spends each approval on the
   // ONE call it lets through, so the next call of that tool (any arguments, any later

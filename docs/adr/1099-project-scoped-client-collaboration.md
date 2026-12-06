@@ -1,7 +1,11 @@
 # ADR 1099 — Project-scoped client collaboration
 
-Status: Accepted (2026-11-11, the user's decision: option A′). P0 through P4 are
-implemented (see the implementation record at the end); P5 is not built.
+Status: implemented (accepted 2026-11-11, the user's decision: option A′). Every
+phase, P0 through P5, has shipped, in v0.23.0 at the latest (P4 #6294, P5 #6317).
+See the implementation records below.
+
+> **CORRECTED 2026-11-27:** this line said "P5 is not built" after #6317 merged.
+> P4 and P5 landed the same day, and the line was left to whichever landed second.
 
 > **CORRECTED 2026-11-26:** this line still said "P2–P5 are not built" after P2,
 > P3a–P3d had merged. P4 (this PR) adds D10.

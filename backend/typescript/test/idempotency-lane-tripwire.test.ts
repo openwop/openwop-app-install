@@ -64,6 +64,11 @@ const HOST_MUTEX_ALLOWLIST = new Set<string>([
   // the shrink-only check doing its job.
   'features/knowledge-sync/knowledgeSyncService.ts',
   'features/connections/refreshDaemon.ts',
+  // ADR 1204 P2 — the connection expiry notice, run on the refresh daemon's tick.
+  // Its one claim is `connections-expiry-notice:<connectionId>:<expiresAt>`, both
+  // read from the connection row (machine-generated, never caller-supplied), so N
+  // instances send one notice per expiry. Same shape as `refreshDaemon.ts`.
+  'features/connections/expiryNotice.ts',
   'features/cms/publishSweep.ts',
   // ADR 0820 §7 (PR #4582) — the weekly paywall-funnel summary daemon. Its one
   // claim is `paywall-weekly-summary:sent:<isoWeek>`, a machine-generated ISO-week

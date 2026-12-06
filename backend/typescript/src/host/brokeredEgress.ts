@@ -169,6 +169,117 @@ export async function brokeredPost(
   }
 }
 
+export type BrokeredDerivedPostOutcome =
+  | { outcome: 'no_connection' }
+  | { outcome: 'host_not_allowed'; host: string }
+  | { outcome: 'insecure_base' }
+  /** The exchange answered, but without a usable derived token. Nothing was posted.
+   *  `providerCode` is the provider's numeric error code when its body carried one. */
+  | { outcome: 'exchange_failed'; status: number; providerCode?: number }
+  | { outcome: 'request_failed'; timedOut: boolean; connectFailed?: boolean; phase: 'exchange' | 'post' }
+  | { outcome: 'sent'; res: Awaited<ReturnType<typeof undiciFetch>>; provenance: ConnectionUseProvenance };
+
+/** Both legs of a derived post must reach the provider's own curated hosts, over
+ *  https, through the tenant firewall — checked before any credential is read. */
+async function pinDerivedUrl(tenantId: string, provider: string, raw: string): Promise<URL | BrokeredDerivedPostOutcome> {
+  let parsed: URL;
+  try { parsed = new URL(raw); } catch { return { outcome: 'host_not_allowed', host: raw }; }
+  if (!webhookPrivateEgressAllowed() && isDeniedWebhookHost(parsed.hostname)) return { outcome: 'host_not_allowed', host: parsed.hostname };
+  const apiHosts = getProvider(provider)?.apiHosts ?? [];
+  if (!apiHosts.some((ah) => hostMatchesApi(parsed.hostname, ah))) return { outcome: 'host_not_allowed', host: parsed.hostname };
+  if (!evaluateEgress(parsed.href, await getEgressRules(tenantId)).allowed) return { outcome: 'host_not_allowed', host: parsed.hostname };
+  if (parsed.protocol !== 'https:' && !webhookPrivateEgressAllowed()) return { outcome: 'insecure_base' };
+  return parsed;
+}
+
+/**
+ * ADR 0953 P1 — a POST that needs a credential DERIVED from the connection's own
+ * token (Meta: a Page access token, read with the user token from
+ * `GET /{page-id}?fields=access_token`; a Page post made with the user token is
+ * refused). The broker does both legs: it reads the derived token with the
+ * connection's token, POSTs with the derived one, and drops it. The derived token
+ * is never returned, stored, logged or put in a URL, so "tokens never leave the
+ * broker" holds for it too.
+ *
+ * `exchangeUrl`, `tokenField` and `url` MUST be hardcoded strategy constants (ids
+ * may be interpolated after validation), never caller- or agent-derived. Both URLs
+ * are pinned to the provider's `apiHosts` like `brokeredFetch`, before the secret is
+ * read. The derived token goes in the `Authorization: Bearer` header only.
+ */
+export async function brokeredDerivedPost(
+  deps: BrokeredCallDeps,
+  opts: {
+    provider: string;
+    exchangeUrl: string;
+    tokenField: string;
+    url: string;
+    body: string;
+    contentType?: string;
+    /** Pin the credential to ONE connection row (ADR 0627 D5); a failed pin is `no_connection`. */
+    connectionId?: string;
+    /** Only `deps.orgId`'s connection may serve this request (ADR 1035 D2). */
+    orgOnly?: boolean;
+  },
+): Promise<BrokeredDerivedPostOutcome> {
+  assertEffectAllowed('network-egress', `brokeredDerivedPost ${opts.provider}`);
+  if (isInstanceScopedProvider(opts.provider)) {
+    log.warn('brokeredDerivedPost refused an instance-scoped provider', { provider: opts.provider });
+    return { outcome: 'no_connection' };
+  }
+  const exchange = await pinDerivedUrl(deps.tenantId, opts.provider, opts.exchangeUrl);
+  if (!(exchange instanceof URL)) return exchange;
+  const target = await pinDerivedUrl(deps.tenantId, opts.provider, opts.url);
+  if (!(target instanceof URL)) return target;
+  const resolved = await resolveConnectionCredential({
+    egress: { fixedEndpoint: 'an adapter strategy URL pinned to the provider apiHosts (no instance-scoped provider reaches here)' },
+    tenantId: deps.tenantId,
+    provider: opts.provider,
+    ...(deps.actingUserId ? { actingUserId: deps.actingUserId } : {}),
+    ...(deps.orgId ? { orgId: deps.orgId } : {}),
+    ...(opts.connectionId !== undefined ? { connectionId: opts.connectionId } : {}),
+    ...(opts.orgOnly ? { orgOnly: true } : {}),
+  });
+  if (!resolved) return { outcome: 'no_connection' };
+  const failed = (err: unknown, phase: 'exchange' | 'post'): BrokeredDerivedPostOutcome => {
+    const timedOut = err instanceof Error && err.name === 'TimeoutError';
+    return { outcome: 'request_failed', timedOut, phase, ...(!timedOut && failedBeforeConnect(err) ? { connectFailed: true } : {}) };
+  };
+  let derived: string;
+  try {
+    const ex = await undiciFetch(exchange.href, {
+      method: 'GET',
+      headers: { authorization: authHeader('bearer', resolved.secret) },
+      dispatcher: webhookEgressDispatcher(),
+      redirect: 'error',
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+    let body: unknown = null;
+    try { body = await ex.json(); } catch { /* a non-JSON answer is an exchange failure below */ }
+    const rec = body && typeof body === 'object' ? (body as Record<string, unknown>) : {};
+    const tok = rec[opts.tokenField];
+    if (!ex.ok || typeof tok !== 'string' || !tok) {
+      const code = (rec.error as { code?: unknown } | undefined)?.code;
+      return { outcome: 'exchange_failed', status: ex.status, ...(typeof code === 'number' ? { providerCode: code } : {}) };
+    }
+    derived = tok;
+  } catch (err) {
+    return failed(err, 'exchange');
+  }
+  try {
+    const res = await undiciFetch(target.href, {
+      method: 'POST',
+      headers: { 'content-type': opts.contentType ?? 'application/json; charset=utf-8', authorization: authHeader('bearer', derived) },
+      body: opts.body,
+      dispatcher: webhookEgressDispatcher(),
+      redirect: 'error',
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+    return { outcome: 'sent', res, provenance: resolved.provenance };
+  } catch (err) {
+    return failed(err, 'post');
+  }
+}
+
 /** A generic brokered call (arbitrary HTTP method) for the connector framework
  *  (ADR 0037). `brokeredPost` covers the fixed-shape integration adapters; this
  *  is the open-method egress a connector node/agent-tool needs (e.g. a ServiceNow

@@ -291,7 +291,15 @@ export interface ToolbarExtrasProps {
   /** ADR 0886 D5 — the frame the editor has selected (frames-trait types only),
    *  so a slot can act on "this slide" (slides' per-slide comment thread). */
   activeFrame?: { id: string; name: string; /** In the SAVED doc (not added since the last save). */ saved?: boolean } | null;
+  /** ADR 1196 D2 — select a frame by id (frames-trait types only), exactly as
+   *  clicking its tab does. `false` when no frame has that id. The supported way
+   *  for a type to open a remembered or linked frame; never click `cv-tab-<id>`. */
+  selectFrame?: (frameId: string) => boolean;
 }
+
+/** ADR 1196 D1 — props of the type's left-rail section: the same editor context
+ *  as the toolbar slot. */
+export type RailSectionProps = ToolbarExtrasProps;
 
 export interface FramesTraitDef<Doc extends object, F extends FrameBase> {
   ops: FrameOps<Doc, F>;
@@ -665,6 +673,10 @@ export interface CanvasTypeDefinition<
   propertyWidgets?: Record<string, PropertyWidget>;
   /** Type-contributed toolbar slot rendered after Save (export, publish, …). */
   ToolbarExtras?: ComponentType<ToolbarExtrasProps>;
+  /** ADR 1196 D1 — a type's own section at the TOP of the editor's left rail, in
+   *  every mode (a studio's "Bring in" panel). The supported slot: never render
+   *  into `.cv-editor__palette` by class name. */
+  RailSection?: ComponentType<RailSectionProps>;
 
   preview?: {
     devicePresets: readonly DevicePreset[];

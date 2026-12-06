@@ -31,7 +31,7 @@
  * survivor state this call never actually wrote.
  */
 import { OpenwopError } from '../../types.js';
-import { withTenantOpLock } from '../../host/tenantOpLock.js';
+import { withTenantOpLock, assertTenantOpLeaseHeld, TenantOpLockLostError } from '../../host/tenantOpLock.js';
 import { hostExtStorage } from '../../host/hostExtPersistence.js';
 import { crmMutated, type CrmEmitOptions } from './emit.js';
 import { cleanTagList } from '../../host/boundedStrings.js';
@@ -148,6 +148,7 @@ async function mergeContactsUnlocked(tenantId: string, survivorId: string, sourc
     if (keepsSourceEmail) absorbed.push({ type: 'email', value: source.email!, source: 'merge' });
     const identifiers = unionIdentifiers(survivorRaw.identifiers, absorbed);
     if (absorbed.length) fill.identifiers = identifiers;
+    await assertTenantOpLeaseHeld('crm-merge.contact.survivor-fill'); // ADR 1173 — stop before the first write if the merge lock was lost
     merged = await casUpdateContact(survivorRaw, fill);
     if (merged) {
       const { identifiers: _omit, ...scalarFill } = fill;
@@ -169,6 +170,7 @@ async function mergeContactsUnlocked(tenantId: string, survivorId: string, sourc
   // tombstone (review N1): a tombstoned holder reads as a stale claim, so the
   // old order left a takeover window between the two writes.
   await repointContactKeyClaimForMerge(source, merged);
+  await assertTenantOpLeaseHeld('crm-merge.contact.tombstone'); // ADR 1173
   await tombstoneContact(sourceContactId, tenantId, survivorId);
   // ADR 0263 — re-point the source's identifier keys (incl. its email) at the
   // survivor. `merged` already carries the unioned identifiers, so this both
@@ -206,6 +208,7 @@ async function unmergeContactsUnlocked(tenantId: string, mergeEventId: string, o
   const ev = await getMergeEvent(tenantId, mergeEventId);
   if (!ev) throw new OpenwopError('not_found', 'Merge event not found.', 404, { mergeEventId });
   if (ev.unmergedAt) throw new OpenwopError('conflict', 'This merge was already reversed.', 409, { mergeEventId });
+  await assertTenantOpLeaseHeld('crm-unmerge.contact.restore'); // ADR 1173
   const ok = await unmergeRestore({
     survivorId: ev.survivorId, sourceId: ev.sourceId, tenantId,
     filledFields: ev.filledFields, absorbedIdentifiers: ev.absorbedIdentifiers,
@@ -280,6 +283,7 @@ async function mergeCompaniesUnlocked(tenantId: string, orgId: string, survivorI
   // (best-effort; the merge has already committed).
   const capturedRefIds = await captureCompanyRefIds(tenantId, orgId, sourceCompanyId);
   await relinkCompanyReferences(tenantId, orgId, sourceCompanyId, survivorId);
+  await assertTenantOpLeaseHeld('crm-merge.company.tombstone'); // ADR 1173
   await tombstoneCompany(tenantId, orgId, sourceCompanyId, survivorId);
   await recordCompanyMergeEvent({
     tenantId, orgId, survivorId, sourceId: sourceCompanyId, actor,
@@ -307,6 +311,7 @@ async function unmergeCompaniesUnlocked(tenantId: string, orgId: string, mergeEv
 
   // 1. Restore the source as a live company (its domain/industry/tags/customFields were
   //    never touched by the merge — un-tombstoning gives it all back). Must succeed.
+  await assertTenantOpLeaseHeld('crm-unmerge.company.restore'); // ADR 1173
   const live = await untombstoneCompany(tenantId, orgId, ev.sourceId);
   if (!live) throw new OpenwopError('conflict', 'Cannot unmerge — the source company could not be restored (it may have been deleted).', 409, { mergeEventId });
   // 2. Repoint exactly the pre-merge refs back to the source (post-merge refs stay put).
@@ -342,7 +347,17 @@ async function unmergeCompaniesUnlocked(tenantId: string, orgId: string, mergeEv
 const MERGE_LOCK_TTL_MS = 5 * 60_000;
 
 async function underMergeLock<T>(tenantId: string, fn: () => Promise<T>): Promise<T> {
-  const out = await withTenantOpLock(hostExtStorage(), `crm-merge:${tenantId}`, MERGE_LOCK_TTL_MS, fn);
+  let out: { held: true; value: T } | { held: false };
+  try {
+    out = await withTenantOpLock(hostExtStorage(), `crm-merge:${tenantId}`, MERGE_LOCK_TTL_MS, fn);
+  } catch (err) {
+    // ADR 1173 — the lock was taken mid-merge (this holder paused past its TTL):
+    // the merge stopped before its next write. A typed 409 the caller can retry.
+    if (err instanceof TenantOpLockLostError) {
+      throw new OpenwopError('conflict', 'The merge was interrupted because another merge took over. Check the records, then try again.', 409, { reason: 'merge_lock_lost', step: err.step });
+    }
+    throw err;
+  }
   if (!out.held) {
     throw new OpenwopError('conflict', 'A merge is already running in this workspace. Try again in a moment.', 409, { reason: 'merge_in_progress' });
   }

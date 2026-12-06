@@ -2,6 +2,16 @@
 
 Status: implemented (merged #5362 `cdd0946e6`, live since rev `01079-gzk` 2026-10-29 06:12Z; the recording is NOT yet witnessed in prod, see § Implementation)
 
+> **Whole-outcome status, 2026-11-19 — accepted design ADR 1151.** This ADR's bounded
+> adapter safety adoption does not establish completed-upgrade node outcomes.
+> The accepted selected-module role floor reuses existing matching source
+> terminals; it does not change provider identity or synthesize invocations.
+> The old Phase4 script is major1-only in pinned2.49.7, while current major2's
+> conditional refusal rule remains normative. A genuine normal-admission v2
+> HTTP upgrade journey, mixed-ordinal/current-owner controls and actual gate/
+> served evidence remain owed. Issue86 stays open; no1151 phase is implemented
+> or native green by this status note.
+
 ## Context
 
 A `replay` fork re-executes AI nodes and expects the invocation log to serve
@@ -365,6 +375,47 @@ source and replay allocate identical ordinals.
   log already has the replay key, lifecycle and erasure.
 
 ## Consequences
+
+> **Source-frontier and diagnosis correction (2026-11-20, bounded source
+> proposal; native 0).** The live-on-model-miss prose below records the earlier
+> behavior. The proposed adapter repair refuses missing/unreadable/mismatched
+> replay records before provider dispatch, preserving the existing external
+> `ReplayEffectError` code and message. Four fixed ADR 0900 reason codes diagnose
+> backend unconfigured, lookup failed, recipe mismatch and matching record
+> missing. A fixed message and reasonCode are the entire new internal event;
+> no request, key, credential, run id or error text is included. A valid hit's
+> best-effort fork-copy failure is not a source miss, and a diagnostic sink
+> failure cannot replace the refusal. Invalid-record and tenant-mismatch paths
+> keep their existing distinct errors.
+>
+> Current-writer calls with recipe 2 disabled still use modern invocation
+> identity. Their useful source controls are not genuine pre-P3 writer proof.
+> The plain BYOK same-run historical dual read is retained exactly; a generic
+> legacy source-key fallback is not introduced. ADR 0549's dated frontier
+> correction records why the old overwriteable, tenant-unstamped key cannot
+> prove an arbitrary ordinal/visit mapping. No broader retirement, retention
+> change or complete historical-source support is claimed. The current local
+> corpus has no RFC 0260 file; existing recipe-2 guards and ADR 1142 are retained
+> without inventing a new Accepted RFC status or a wire change.
+>
+> **Visit explanation correction (same source proposal).** D2/D4b's older text
+> about every revisit rewinding to zero and loopbacks being unreachable records
+> the earlier mechanism. Current `beginNodeActivity` partitions by
+> `visit * 2^20`; the executor supplies the loopback fold's visit on looping runs,
+> otherwise the replay execution fold's visit (or zero). Same-visit resume/retry
+> keeps its base; a new folded visit does not collide merely because the request
+> repeats. Replay-only read policy is retained without asserting the obsolete
+> universal collision explanation. This proposal does not change identity code.
+>
+> > **CORRECTED 2026-12-01 (ADR 1151 integration review) — two sentences above are
+> > false on `main`.** (1) "no request, key, credential, run id or error text is
+> > included": the #6206 owner decision (`1e806c9a2f`) put `runId`, `nodeId` and
+> > `effectKind` on the refusal line, plus the `openwop.effect.blocked` counter and
+> > span attribute. The landed diagnosis ADDS the closed `reasonCode` to that same
+> > line and keeps those fields; request text, keys, credentials and exception
+> > text stay off it (`assertReplayDiagnostic`, exact key set). (2) "a generic
+> > legacy source-key fallback is not introduced": D1a (`e8d0a793af`, #6156) added
+> > exactly that for BYOK `callAI`. See ADR 0549's matching correction.
 
 - A replay fork of an agent node with tools makes zero live model calls AND
   zero tool executions when the source recorded them, on both tiers. So it

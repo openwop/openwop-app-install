@@ -13,10 +13,13 @@
 //            the files it would reuse (P2). An audited file that fails is a MISS.
 //   auto     (default) enforce once the lane has cleared the entry bar, else shadow.
 //   off      do nothing.
-// ENTRY BAR (P2): observations spanning ≥ 14 days, ≥ 20 of them, and zero misses
-// in the last 14 days. A miss — a file predicted reusable that then FAILED — is a
-// hole in the footprint. It drops `auto` back to shadow by itself, because the
-// bar is re-checked on every gate. No human has to notice.
+// ENTRY BAR (P2): observations spanning ≥ 14 days, ≥ 20 of them, and no miss
+// POLICY breach in the last 14 days (ADR 1231): a miss — a file predicted
+// reusable that then FAILED — triaged `hole` suspends at once; one triaged
+// `flake` never counts; an un-triaged one counts toward a RATE (gates with an
+// un-triaged miss / gates observed, over 14 days) that suspends above
+// MISS_RATE_MAX. It drops `auto` back to shadow by itself, because the bar is
+// re-checked on every gate. No human has to notice.
 //
 //   node scripts/tracegate.mjs mode    --lane <l>                 effective mode
 //   node scripts/tracegate.mjs select  --lane <l> --run <dir> [--mode m] [--audit 0.05]
@@ -31,7 +34,7 @@
 // It is a CACHE plus a log: deleting `fp/` and `blobs/` is always safe and only
 // costs predictions; the `shadow-*.tsv` / `misses-*.tsv` logs are the evidence
 // the entry bar reads.
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -42,6 +45,7 @@ import { fileURLToPath } from 'node:url';
 import { isEntryModule } from './lib/entry-module.mjs';
 import { ModuleMap } from './lib/tracegate-recorder.mjs';
 import { AGGREGATORS, RESOURCES, changedMessageKeys, i18nHit, importsOf, tableOf } from './lib/tracegate-i18n.mjs';
+import * as quarantine from './lib/quarantine.mjs';
 
 const HERE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 // OPENWOP_TRACEGATE_ROOT points the tool at another checkout (the self-test's
@@ -85,6 +89,24 @@ export const LANE_ENTRY = { backend: { days: 1, earlyAudit: 0.2 }, frontend: { d
 export const AUDIT_RATE = 0.05;
 // A miss suspends enforcement for this long, whatever the lane's entry bar.
 export const MISS_SUSPEND_DAYS = 14;
+// ADR 1231 — the miss POLICY, judged over that same 14-day window:
+//   hole       (triaged, or a Red Reader escalation) suspends on its own;
+//   flake      (passed alone at the same tree) never counts;
+//   un-triaged (the solo re-check timed out, was capped, or never ran) counts
+//              toward a RATE: distinct gates with one / gates observed. Above
+//              MISS_RATE_MAX the lane is suspended.
+// Before ADR 1231 ONE un-triaged miss suspended for 14 days: MEASURED 2026-12-03,
+// one 11-27 gate left six misses its re-check never reached (9 misses in one
+// load storm; the 900 s budget ran out after three, all flakes) and that alone
+// held the backend lane in shadow over 146 gates. Meta, Develocity and Microsoft
+// TIA judge a selector by its miss RATE against a target, not by one event.
+// OPENWOP_TRACEGATE_ENTRY_POLICY=single-miss restores the old rule (any un-triaged
+// miss suspends); OPENWOP_TRACEGATE_MISS_RATE_MAX overrides the threshold.
+export const MISS_RATE_MAX_DEFAULT = 0.02;
+export const missRateMax = () => {
+  const v = Number(process.env.OPENWOP_TRACEGATE_MISS_RATE_MAX);
+  return Number.isFinite(v) && v >= 0 && process.env.OPENWOP_TRACEGATE_MISS_RATE_MAX !== '' ? v : MISS_RATE_MAX_DEFAULT;
+};
 export const barFor = (laneName) => ({ ...ENTRY_BAR, ...(LANE_ENTRY[laneName] ?? {}) });
 // A footprint cannot see the wall clock (every app boot reads it), so a verdict
 // can go stale with no change at all: a date bomb. Never reuse one older than this.
@@ -316,7 +338,19 @@ function writeFp(ln, fp) {
   const all = fs.readdirSync(d).filter((f) => f.endsWith('.json.gz')).map((f) => ({ f, t: fs.statSync(path.join(d, f)).mtimeMs })).sort((a, b) => b.t - a.t);
   for (const x of all.slice(KEEP_PER_TEST)) { try { fs.rmSync(path.join(d, x.f)); } catch { /* raced */ } }
 }
-function dropFps(ln, testFile) { try { fs.rmSync(testDir(ln, testFile), { recursive: true, force: true }); } catch { /* none */ } }
+// ADR 1229 hook (minimal, additive; this file is #6610's): before a failed or
+// missed file's footprints are dropped, keep what its newest one LOADED, so the
+// merge train can still tell whether that test touches a critical area. Saved as
+// the module list itself (blobs/ is a cache), in dropped-loaded/, which nothing
+// here reads; a later drop with no footprint leaves the last record in place.
+const droppedPath = (ln, testFile) => path.join(LEDGER, 'dropped-loaded', ln, path.basename(testDir(ln, testFile)) + '.json.gz');
+function keepLoadedBeforeDrop(ln, testFile) {
+  try {
+    const fp = readFps(ln, testFile).find((f) => f.loaded);
+    if (fp) writeAtomic(droppedPath(ln, testFile), gz({ testFile, droppedAt: new Date().toISOString(), recordedAt: fp.recordedAt ?? null, commit: fp.commit ?? null, modules: getBlob(fp.loaded) }));
+  } catch { /* advisory: the train treats a missing record as unknown */ }
+}
+function dropFps(ln, testFile) { keepLoadedBeforeDrop(ln, testFile); try { fs.rmSync(testDir(ln, testFile), { recursive: true, force: true }); } catch { /* none */ } }
 
 function args() {
   const a = process.argv.slice(3); const o = {};
@@ -337,7 +371,7 @@ export const lockHash = (ln = LANES.backend) => {
 // all of `test/steward/` in the backend), and under enforce a file the selector
 // does not know about would never run at all. If this fails, select fails, and
 // the gate runs the whole lane.
-const allTestFiles = (ln) => {
+export const allTestFiles = (ln) => {
   // The self-test's throwaway repo has no vitest; it names its files instead.
   if (process.env.OPENWOP_TRACEGATE_TEST_LIST) return process.env.OPENWOP_TRACEGATE_TEST_LIST.split('\n').filter(Boolean);
   const out = execFileSync('node', ['node_modules/vitest/vitest.mjs', 'list', '--filesOnly', '--json'], {
@@ -728,9 +762,11 @@ function i18nVerdict(fp, p, c, H) {
 }
 
 /** Is one footprint still valid on H? Returns null if valid, else the reason. */
-function invalidates(ln, testFile, fp, H, nodeVersion, lock) {
+function invalidates(ln, testFile, fp, H, nodeVersion, lock, opts = {}) {
   if (fp.v !== FP_VERSION) return 'footprint format changed';
-  if (fp.subprocess !== false) return 'opaque subprocess input';
+  // ADR 1228: the docs lane asks about an opaque file's OWN reads and answers
+  // for its subprocesses from a reviewed classification. No gate passes this.
+  if (fp.subprocess !== false && !opts.allowSubprocess) return 'opaque subprocess input';
   if (fp.node !== nodeVersion) return `node ${fp.node} → ${nodeVersion}`;
   if (fp.lock !== lock && !REPLAY.ignoreLock) return 'lockfile changed';
   const ageH = (nowMs() - Date.parse(fp.recordedAt)) / 3_600_000;
@@ -876,17 +912,32 @@ export function shadowDecide(testFile, H, nodeVersion, lock, laneName = 'backend
   return { run: true, reason: first };
 }
 
-export function decide(testFile, H, nodeVersion, lock, laneName = 'backend') {
+export function decide(testFile, H, nodeVersion, lock, laneName = 'backend', opts = {}) {
   const ln = lane({ lane: laneName });
   const fps = readFps(ln.name, testFile);
   if (!fps.length) return { run: true, reason: 'no footprint' };
   let first = null;
   for (const fp of fps) {
-    const why = invalidates(ln, testFile, fp, H, nodeVersion, lock);
-    if (!why) return { run: false, reason: fp.commit === H ? 'green at this commit' : `green at ${fp.commit.slice(0, 9)}, nothing it depends on changed`, from: fp.commit, durationMs: fp.durationMs };
+    const why = invalidates(ln, testFile, fp, H, nodeVersion, lock, opts);
+    if (!why) return { run: false, reason: fp.commit === H ? 'green at this commit' : `green at ${fp.commit.slice(0, 9)}, nothing it depends on changed`, from: fp.commit, durationMs: fp.durationMs, subprocess: fp.subprocess !== false };
     first ??= why;
   }
   return { run: true, reason: first };
+}
+
+/**
+ * ADR 1228 — every repo path any KEPT footprint of this test read or loaded,
+ * whatever its age or validity. The docs lane runs a test whose union touches a
+ * changed doc even when decide() would reuse it. Read-only.
+ */
+export function footprintInputs(testFile, laneName = 'backend') {
+  const ln = lane({ lane: laneName });
+  const out = new Set();
+  for (const fp of readFps(ln.name, testFile)) {
+    try { for (const r of getBlob(fp.reads)) out.add(r); } catch { /* blob gone */ }
+    try { for (const r of getBlob(fp.loaded)) out.add(r); } catch { /* blob gone */ }
+  }
+  return out;
 }
 
 // ── mode + entry bar ─────────────────────────────────────────────────────────
@@ -903,7 +954,7 @@ function readTsv(prefix) {
 export function entryBar(laneName) {
   const obs = readTsv('shadow-').filter((r) => r.lane === laneName && (r.mode === 'shadow' || r.mode === 'enforce'));
   // A miss triaged as a flake (`tracegate.mjs triage <file> flake`) is a test
-  // problem, not a footprint hole: it does not suspend enforcement. A `hole` does.
+  // problem, not a footprint hole: it NEVER counts (ADR 1231). A `hole` suspends.
   // The LATEST verdict for a (lane, file, head) decides (ADR 0980 P1, as upstream):
   // a Red Reader escalation (`escalations-`, written by `red annotate`) is a
   // `hole` that comes after the gate's own recheck `flake`, and a person's later
@@ -913,17 +964,36 @@ export function entryBar(laneName) {
   const verdicts = [...readTsv('triage-'), ...escalations].filter((t) => t.verdict === 'flake' || t.verdict === 'hole')
     .sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
   const last = new Map(); for (const t of verdicts) last.set(`${t.lane}\0${t.file}\0${t.head}`, t.verdict);
-  const flakes = new Set([...last].filter(([, v]) => v === 'flake').map(([k]) => k));
-  const misses = readTsv('misses-').filter((r) => r.lane === laneName && !flakes.has(`${r.lane}\0${r.file}\0${r.head}`));
+  const verdictOf = (r) => last.get(`${r.lane}\0${r.file}\0${r.head}`);
+  const misses = readTsv('misses-').filter((r) => r.lane === laneName && verdictOf(r) !== 'flake');
   const now = Date.now(), day = 86_400_000;
   const first = obs.length ? Math.min(...obs.map((r) => Date.parse(r.at))) : now;
   const bar = barFor(laneName);
-  const recentMiss = misses.some((m) => now - Date.parse(m.at) < MISS_SUSPEND_DAYS * day);
+  const inWindow = (r) => now - Date.parse(r.at) < MISS_SUSPEND_DAYS * day;
+  const recent = misses.filter(inWindow);
+  const holes = recent.filter((m) => verdictOf(m) === 'hole').length;
+  const untriagedRows = recent.filter((m) => verdictOf(m) !== 'hole');
+  // One gate logs all its misses with one `at`: the rate counts GATES, not files,
+  // so a load storm that fails nine files is one bad observation, not nine.
+  const missGates = new Set(untriagedRows.map((m) => `${m.at}\0${m.head}`)).size;
+  const windowObs = obs.filter(inWindow).length;
+  const missRate = windowObs ? missGates / windowObs : (missGates ? 1 : 0);
+  const rateMax = missRateMax();
+  const policy = process.env.OPENWOP_TRACEGATE_ENTRY_POLICY === 'single-miss' ? 'single-miss' : 'rate';
+  const suspended = holes > 0 || (policy === 'single-miss' ? missGates > 0 : missRate > rateMax);
+  const suspendWhy = holes > 0 ? `${holes} footprint HOLE(s) in the last ${MISS_SUSPEND_DAYS} days`
+    : !suspended ? null
+      : policy === 'single-miss' ? `an un-triaged MISS in the last ${MISS_SUSPEND_DAYS} days (single-miss policy)`
+        : `un-triaged MISS rate ${(100 * missRate).toFixed(1)}% (${missGates}/${windowObs} gates) > ${(100 * rateMax).toFixed(1)}%`;
   const spanDays = (now - first) / day;
-  const ok = spanDays >= bar.days && obs.length >= bar.observations && !recentMiss;
+  const ok = spanDays >= bar.days && obs.length >= bar.observations && !suspended;
   // An early entry audits harder until the default bar would have been met.
   const auditRate = spanDays < ENTRY_BAR.days && bar.earlyAudit !== undefined ? bar.earlyAudit : AUDIT_RATE;
-  return { ok, spanDays: +spanDays.toFixed(1), observations: obs.length, recentMiss, missesTotal: misses.length, auditRate, bar };
+  // `recentMiss` is kept for its readers: it now means "the miss policy suspends".
+  return {
+    ok, spanDays: +spanDays.toFixed(1), observations: obs.length, recentMiss: suspended, missesTotal: misses.length, auditRate, bar,
+    policy, holes, untriaged: untriagedRows.length, missGates, windowObs, missRate: +missRate.toFixed(4), missRateMax: rateMax, suspendWhy,
+  };
 }
 // The checks a subset run cannot make — the live-fetch and event-payload STALE
 // checks, and the full MISS sweep over every reusable verdict — are handed to a
@@ -977,12 +1047,18 @@ export function select(o) {
   const auditRate = o.audit === undefined ? entryBar(ln.name).auditRate : Number(o.audit);
   const H = head(); const lock = lockHash(ln);
   const files = allTestFiles(ln);
+  let nonblocking = new Set();
+  try { nonblocking = new Set(quarantine.list({ lane: ln.name, tier: 'nonblocking', ledger: LEDGER, root: ROOT }).map((f) => `${quarantine.LANE_DIRS[ln.name]}/${f}`)); } catch { /* no quarantine: nothing forced */ }
   const out = { lane: ln.name, mode, head: H, at: new Date().toISOString(), auditRate, decisions: {} };
   const selected = [];
   const why = new Map();
   let reuse = 0, audit = 0;
   for (const f of files) {
     let d; try { d = decide(f, H, process.version, lock, ln.name); } catch (e) { d = { run: true, reason: `predictor error: ${e.message}` }; }
+    // ADR 1231: a NON-BLOCKING quarantined file always runs. Its red does not fail
+    // the gate, so a reused verdict could hide it forever, and as a must-run file it
+    // can never be logged as a MISS (its flakes must not feed the miss rate).
+    if (!d.run && nonblocking.has(f)) d = { run: true, reason: 'quarantined non-blocking (ADR 1231): always runs' };
     if (!d.run) {
       reuse++;
       if (mode === 'enforce' && Math.random() < auditRate) { d.audit = true; audit++; }
@@ -1005,7 +1081,7 @@ export function select(o) {
     console.log(`tracegate (${ln.name}, enforce): running ${selected.length} of ${files.length} files — ${reuse - audit} verdicts reused, ${audit} of those re-run as an audit.`);
   } else {
     console.log(`tracegate (${ln.name}, ${mode}): ${reuse} of ${files.length} files could reuse a verdict at ${H.slice(0, 9)} — this gate still runs all of them.`);
-    console.log(`tracegate (${ln.name}): entry bar for enforcement — ${bar.observations}/${bar.bar.observations} observations over ${bar.spanDays}/${bar.bar.days} days, ${bar.recentMiss ? 'a MISS in the last 14 days' : 'no recent miss'}.`);
+    console.log(`tracegate (${ln.name}): entry bar for enforcement — ${bar.observations}/${bar.bar.observations} observations over ${bar.spanDays}/${bar.bar.days} days, ${bar.recentMiss ? `suspended: ${bar.suspendWhy}` : `miss policy clear (${bar.holes} holes, un-triaged miss rate ${(100 * bar.missRate).toFixed(1)}% of ${bar.windowObs} gates ≤ ${(100 * bar.missRateMax).toFixed(1)}%)`}.`);
   }
   if (top.length) {
     console.log(`tracegate (${ln.name}): why ${files.length - reuse} file(s) must run (top ${Math.min(5, top.length)} of ${why.size} reasons):`);
@@ -1105,6 +1181,9 @@ export function report(o) {
   }
   // Any file that failed here must run next time, whatever happens to ingest.
   for (const [f, r] of results) if (r.status === 'failed') dropFps(ln.name, f);
+  // ADR 1231: clean full-load passes (and non-blocking reds) of the files the
+  // quarantine watches. Never throws; OPENWOP_QUARANTINE=off records nothing.
+  quarantine.recordRun({ lane: ln.name, head: pred.head.slice(0, 12), results, ledger: LEDGER, root: ROOT });
   if (misses.length) {
     const ml = path.join(LEDGER, `misses-${HOST}.tsv`);
     if (!fs.existsSync(ml)) fs.writeFileSync(ml, 'at\tlane\thead\tfile\treason\n');
@@ -1112,7 +1191,7 @@ export function report(o) {
     // A missed file must never be reused again on the footprint that lied.
     for (const m of misses) dropFps(ln.name, m);
   }
-  // ci.sh re-runs each miss alone before the gate exits (tg_recheck_misses).
+  // ci.sh re-runs each miss (and every other failing file) alone before the gate exits (tg_recheck_reds).
   fs.writeFileSync(path.join(o.run, 'misses.txt'), misses.map((m) => `${m}\n`).join(''));
   if (expected === 0) {
     console.log(`tracegate (${ln.name}, ${pred.mode}): no tests selected; ${reusable} verdicts reused; no new observation recorded.`);
@@ -1124,7 +1203,7 @@ export function report(o) {
     console.log(`tracegate (${ln.name}, ${pred.mode}): only ${total - reusable} of ${total} files needed to run (${share}% of the lane's test time); ${reusable} verdicts were reusable.`);
   }
   if (misses.length) {
-    console.log(`\x1b[31mtracegate (${ln.name}): ${misses.length} MISS(ES) — a file predicted reusable FAILED. Unless it passes when re-run alone at this tree (the gate does that next), that is a hole in its footprint (ADR 0880 §Soundness): enforcement is suspended for this lane for ${MISS_SUSPEND_DAYS} days; file it against the recorder:\x1b[0m`);
+    console.log(`\x1b[31mtracegate (${ln.name}): ${misses.length} MISS(ES) — a file predicted reusable FAILED. Unless it passes when re-run alone at this tree (the gate does that next), that is a hole in its footprint (ADR 0880 §Soundness). Un-triaged, it counts toward the lane's ${MISS_SUSPEND_DAYS}-day miss RATE; triaged \`hole\`, it suspends enforcement for ${MISS_SUSPEND_DAYS} days (ADR 1231). File it against the recorder:\x1b[0m`);
     for (const m of misses) console.log(`  ${m}  (${pred.decisions[m].reason})`);
   } else if (complete) {
     console.log(`tracegate (${ln.name}): 0 misses.`);
@@ -1173,25 +1252,52 @@ export function triage(o) {
 // The vendored tracegate-ci `red.mjs` does the work. Its context is pointed at
 // THIS repo's root, ledger and host before its first use, so its packets and its
 // `escalations-<host>.tsv` sit beside the logs this predictor reads.
+//   red recheck --lane <l> --run <dir> --dir <lane dir>   (the gate, before `write`)
 //   red write --lane <l> --run <dir> [--rechecks <file>] [--base <ref>]
 //   red list [--n 20] | red show <id> | red score
+//   red verdict <id> | red verdict --head <ref> [--train <id>] [--lane <l>] [--json]
 //   red annotate <id> --verdict real|flake-suspect|infra|unclear --escalate true|false
 //                     --confidence 0..1 --reasons "<text>" [--by <who>]
 // An opinion can only ESCALATE: `real`, escalated, confidence >= 0.7, on a file that
 // was a MISS, writes an `escalations-` row the entry bar reads as `hole`. Nothing
 // lowers a verdict; a person's later `triage --verdict flake` has the last word.
+//
+// 2026-12-01 (tracegate-ci 720b219): `recheck` re-runs EVERY failing file alone
+// at this tree, not only misses, bounded by the vendored `red.recheck` (10 files,
+// 300 s each, 900 s in all; TRACEGATE_RED_RECHECK=off = misses only), after
+// recording the machine as the lane failed. It writes `<run>/solo.json` and
+// `<run>/machine.json`; `write` puts them in the packet, which classes each file
+// real | load | unexplained-pass-alone | unchecked. `verdict` says whether a merge
+// train should bisect the red (merge-train.sh asks it before every bisect). A
+// verdict never turns a red green.
 export async function redCmd(sub, o, id) {
   process.env.TRACEGATE_ROOT = ROOT;
   process.env.TRACEGATE_LEDGER = LEDGER;
   process.env.TRACEGATE_HOST = HOST;
   const red = await import('./vendor/tracegate-ci/src/red.mjs');
+  // Its context is cached per process; read the environment afresh per command
+  // (TRACEGATE_RED_RECHECK and the train variables can differ between calls).
+  (await import('./vendor/tracegate-ci/src/config.mjs')).resetContext();
   if (sub === 'write') {
     if (!o.lane || !o.run) throw new Error('red write needs --lane <l> --run <dir>');
     const rechecks = {};
     if (o.rechecks) { try { for (const l of fs.readFileSync(o.rechecks, 'utf8').split('\n')) { const [f, v] = l.split('\t'); if (f && (v === 'passed' || v === 'failed')) rechecks[f] = v; } } catch { /* none */ } }
-    const p = red.writePacket({ lane: o.lane, run: o.run, base: o.base, rechecks });
+    const readJson = (f) => { try { return JSON.parse(fs.readFileSync(path.join(o.run, f), 'utf8')); } catch { return null; } };
+    const p = red.writePacket({ lane: o.lane, run: o.run, base: o.base, rechecks, solo: readJson('solo.json'), machine: readJson('machine.json') });
     console.log(`tracegate (${o.lane}): red packet ${p.id} — ${p.failedCount} failed file(s). An agent can read it with \`node scripts/tracegate.mjs red show ${p.id}\` and give an escalate-only opinion (scripts/vendor/tracegate-ci/agents/red-reader.md).`);
+    const v = red.verdict(p, []);
+    const counts = Object.entries(v.classes).filter(([, n]) => n).map(([k, n]) => `${n} ${k}`).join(', ') || 'no failing file';
+    console.log(`tracegate (${o.lane}): ${counts}${p.contention?.contended ? ` (contended: ${p.contention.why.join('; ')})` : ''}${p.train ? `; train ${p.train.id}, #${p.train.prs.join(' #')}` : ''}. Bisect verdict: \`node scripts/tracegate.mjs red verdict ${p.id}\`.`);
     return p;
+  }
+  if (sub === 'recheck') return redRecheck(red, o);
+  if (sub === 'verdict') {
+    let v;
+    if (id) v = red.packetVerdict(id);
+    else if (o.head && o.head !== true) v = red.gateVerdict({ head: git('rev-parse', '--verify', `${o.head}^{commit}`).trim(), trainId: o.train && o.train !== true ? o.train : null, lane: o.lane && o.lane !== true ? o.lane : null });
+    else throw new Error('red verdict <id> | red verdict --head <ref> [--train <id>] [--lane <l>] [--json]');
+    console.log(o.json ? JSON.stringify(v, null, 2) : `${v.verdict}${v.escalate ? ' (ESCALATE)' : ''}: ${v.reason}. The run is red either way.`);
+    return v;
   }
   if (sub === 'annotate') {
     const rec = red.annotate({ id, verdict: o.verdict, escalate: o.escalate === true || o.escalate === 'true' ? true : o.escalate === 'false' ? false : o.escalate,
@@ -1202,7 +1308,79 @@ export async function redCmd(sub, o, id) {
   if (sub === 'list') { for (const r of red.listRed(Number(o.n ?? 20))) console.log(`${r.opinion?.escalate ? '!' : ' '} ${r.at}  ${r.id}  failed ${r.failed}, misses ${r.misses}${r.opinion ? `  → ${r.opinion.verdict} (${r.opinion.confidence}) by ${r.opinion.by}` : '  (no opinion)'}`); return; }
   if (sub === 'show') { console.log(JSON.stringify(red.readPacket(id), null, 2)); return; }
   if (sub === 'score') { console.log(JSON.stringify(red.score(), null, 2)); return; }
-  throw new Error('usage: tracegate.mjs red write|list|show <id>|annotate <id>|score');
+  throw new Error('usage: tracegate.mjs red recheck|write|list|show <id>|annotate <id>|score|verdict');
+}
+
+// runAlone — one test file, alone, in its lane dir, killed with its whole process
+// group after `timeoutMs`: `npm run test -- <rel>` (the gate's own command), or
+// OPENWOP_TRACEGATE_RECHECK_CMD (the self-test; bash -c, the file as $1). A process
+// group needs `detached`, which spawnSync lacks, so a small node parent does it.
+// Returns recheckAlone's exec contract: { rc, ms, timedOut }.
+const RUN_ALONE = `const { spawn } = require('node:child_process'); const fs = require('node:fs');
+const [log, cwd, rel, ms, cmd] = process.argv.slice(1); const out = fs.openSync(log, 'a');
+const c = cmd ? spawn('bash', ['-c', cmd, '_', rel], { cwd, stdio: ['ignore', out, out], detached: true })
+  : spawn('npm', ['run', 'test', '--', rel], { cwd, stdio: ['ignore', out, out], detached: true });
+const t = setTimeout(() => { try { process.kill(-c.pid, 'SIGKILL'); } catch {} fs.writeSync(out, '[tracegate: timed out after ' + ms + ' ms]'); process.exit(124); }, Number(ms));
+c.on('exit', (code) => { clearTimeout(t); process.exit(code ?? 1); });`;
+function runAlone(dir, rel, timeoutMs, log) {
+  const t0 = Date.now();
+  const r = spawnSync(process.execPath, ['-e', RUN_ALONE, log, path.join(ROOT, dir), rel, String(timeoutMs), process.env.OPENWOP_TRACEGATE_RECHECK_CMD || ''], { stdio: 'ignore' });
+  return { rc: r.status ?? 1, ms: Date.now() - t0, timedOut: r.status === 124 };
+}
+
+// red recheck — the gate's solo re-check of a red lane (ci.sh tg_recheck_reds).
+// The machine is recorded FIRST, as the lane failed, before any re-run adds load.
+// Misses come first and always run; one that passes alone is triaged `flake` (as
+// the gate did before), one that fails stays a MISS. Then the other failing files,
+// within the vendored bounds. scripts/batch.sh (machine_shaped) reads the line
+// "FAILS alone at this tree": keep it.
+async function redRecheck(red, o) {
+  if (!o.lane || !o.run || !o.dir || o.dir === true) throw new Error('red recheck needs --lane <l> --run <dir> --dir <lane dir>');
+  const { snapshotSync } = await import('./vendor/tracegate-ci/src/broker/sampler.mjs');
+  const { ctx } = await import('./vendor/tracegate-ci/src/config.mjs');
+  try { fs.writeFileSync(path.join(o.run, 'machine.json'), JSON.stringify(snapshotSync())); } catch { /* the packet takes its own */ }
+  let json = null; try { json = JSON.parse(fs.readFileSync(path.join(o.run, 'results.json'), 'utf8')); } catch { /* no report */ }
+  let misses = []; try { misses = fs.readFileSync(path.join(o.run, 'misses.txt'), 'utf8').split('\n').filter(Boolean); } catch { /* none */ }
+  const failing = json ? red.failuresOf(json, ctx().root).map((f) => f.file) : [];
+  const cfg = ctx().red.recheck;
+  const h = head().slice(0, 12); // the ledger's head key
+  const dir = String(o.dir).replace(/\/+$/, '');
+  const relOf = (f) => (f.startsWith(`${dir}/`) ? f.slice(dir.length + 1) : f);
+  const logs = {};
+  const solo = red.recheckAlone({
+    files: [...new Set([...misses, ...(cfg.mode === 'off' ? [] : failing)])], misses,
+    maxFiles: cfg.maxFiles, timeoutS: cfg.timeoutS, budgetS: cfg.budgetS,
+    exec: (f, timeoutMs) => {
+      console.log(`tracegate (${o.lane}): re-running ${misses.includes(f) ? 'the MISS ' : ''}${relOf(f)} alone at ${h} …`);
+      logs[f] = path.join(os.tmpdir(), `owp-tg-recheck-${o.lane}-${process.pid}-${Object.keys(logs).length}.log`);
+      return runAlone(dir, relOf(f), timeoutMs, logs[f]);
+    },
+  });
+  const rows = [];
+  for (const [f, r] of Object.entries(solo.results)) {
+    const miss = misses.includes(f);
+    if (r.result === 'passed') {
+      if (miss) { triage({ lane: o.lane, file: f, head: h, verdict: 'flake' }); rows.push(`${f}\tpassed`); }
+      console.log(miss
+        ? `tracegate (${o.lane}): ${relOf(f)} PASSED alone at this tree, so it was a flake, not a footprint hole; it does not suspend the lane. The gate is still red: fix or quarantine the flake.`
+        : `tracegate (${o.lane}): ${relOf(f)} PASSED alone at this tree (${r.ms} ms). The gate is still red.`);
+    } else if (r.result === 'timeout') {
+      console.log(`\x1b[33mtracegate (${o.lane}): ${relOf(f)} timed out alone after ${cfg.timeoutS} s, so it is \`unchecked\`${miss ? " and not triaged (it counts toward the lane's miss rate, ADR 1231)" : ''}. Log: ${logs[f]}\x1b[0m`);
+    } else {
+      // ADR 1231: a miss that FAILS alone at the same tree is a footprint hole by
+      // this gate's own definition, so it is triaged `hole` and suspends at once.
+      // (Before ADR 1231 it suspended as an un-triaged miss; under the rate policy
+      // it must say so explicitly.) A person's later `triage --verdict flake` wins.
+      if (miss) { rows.push(`${f}\tfailed`); triage({ lane: o.lane, file: f, head: h, verdict: 'hole' }); }
+      console.log(`\x1b[31mtracegate (${o.lane}): ${relOf(f)} FAILS alone at this tree too${miss ? ', so it is a real MISS (a recorder hole, P0). The lane stays suspended' : ': a real red, not the machine'}. Log: ${logs[f]}\x1b[0m`);
+    }
+  }
+  // ADR 1231: every solo verdict is quarantine evidence (passed alone = flaky).
+  quarantine.recordRecheck({ lane: o.lane, head: h, results: solo.results, ledger: LEDGER, root: ROOT });
+  if (solo.cap.capHit) console.log(`tracegate (${o.lane}): ${solo.cap.skipped.length} failing file(s) not re-run alone (${solo.cap.why.join('; ')}); they are \`unchecked\`.`);
+  fs.writeFileSync(path.join(o.run, 'solo.json'), JSON.stringify(solo));
+  if (rows.length) fs.appendFileSync(path.join(o.run, 'rechecks.tsv'), rows.join('\n') + '\n');
+  return solo;
 }
 
 function readConfig() { try { return JSON.parse(fs.readFileSync(path.join(LEDGER, 'config.json'), 'utf8')); } catch { return {}; } }
@@ -1212,7 +1390,7 @@ function status() {
   console.log(`ledger: ${LEDGER}\nfootprints: ${count('fp')}  blobs: ${count('blobs')}`);
   for (const ln of Object.keys(LANES)) {
     const b = entryBar(ln);
-    console.log(`${ln}: mode ${effectiveMode(ln)} (${modeDecision(ln).why}) · entry bar ${b.ok ? 'MET' : 'not met'} (${b.observations}/${b.bar.observations} observations, ${b.spanDays}/${b.bar.days} days, misses: ${b.missesTotal}${b.recentMiss ? ', one in the last 14 days' : ''}; audit ${Math.round(b.auditRate * 100)}% once enforcing)`);
+    console.log(`${ln}: mode ${effectiveMode(ln)} (${modeDecision(ln).why}) · entry bar ${b.ok ? 'MET' : 'not met'} (${b.observations}/${b.bar.observations} observations, ${b.spanDays}/${b.bar.days} days, misses: ${b.missesTotal} not flake-triaged; ${b.recentMiss ? `SUSPENDED: ${b.suspendWhy}` : `last ${MISS_SUSPEND_DAYS} days: ${b.holes} holes, un-triaged miss rate ${(100 * b.missRate).toFixed(1)}% (${b.missGates}/${b.windowObs} gates, max ${(100 * b.missRateMax).toFixed(1)}%)`}; audit ${Math.round(b.auditRate * 100)}% once enforcing)`);
   }
   const rows = readTsv('shadow-').slice(-8);
   if (rows.length) { console.log('\nlast observations:'); for (const r of rows) console.log(`  ${r.at}  ${r.lane.padEnd(8)} ${r.mode.padEnd(7)} ${r.head}  must-run ${r.must_run}/${r.files}  time ${r.run_time_pct}%  misses ${r.misses}`); }

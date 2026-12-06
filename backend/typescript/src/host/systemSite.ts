@@ -16,6 +16,7 @@
  * "Front page" collapsed into the CMS Page Builder).
  */
 import { DurableCollection } from './hostExtPersistence.js';
+import { declareCollection } from './dataCatalog.js';
 import { createLogger } from '../observability/logger.js';
 import { getOrg, createOrg } from './accessControlService.js';
 import {
@@ -539,6 +540,9 @@ export const DEFAULT_SECTIONS: Section[] = [
 export interface SystemSite { tenantId: string; orgId: string; pageId: string; slug: string }
 
 const seedMarker = new DurableCollection<{ id: 'seed'; version: number }>('system-site-seed', (m) => m.id);
+declareCollection('system-site-seed', { // ADR 1169 P2
+  owner: 'host', description: 'The version marker of the system home-page seed, so it runs once per seed version', tenantKey: 'host-global', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one seed marker row' },
+});
 
 /** Run-once-per-process: dedupes concurrent callers within an instance (the
  *  common race). A cross-instance first-boot race is benign — the fixed org id

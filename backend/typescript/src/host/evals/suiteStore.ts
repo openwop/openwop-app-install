@@ -11,8 +11,10 @@
  */
 import { createHash } from 'node:crypto';
 import { DurableCollection } from '../hostExtPersistence.js';
+import { declareCollection } from '../dataCatalog.js';
 import { sanitizeFreeTextDeep } from '../../byok/textRedaction.js';
 import { registerSubjectEraser } from '../subjectErasure.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../subjectExport.js';
 import { ERASED, subjectKeyForms } from '../subjectErasureRedaction.js';
 import { OpenwopError } from '../../types.js';
 import type { TrajectoryExpectation } from './trajectory.js';
@@ -92,6 +94,9 @@ export const IMPLEMENTED_MODES: readonly EvalMode[] = ['golden', 'rubric', 'regr
 /* ── store ──────────────────────────────────────────────────────────────── */
 
 const suites = new DurableCollection<StoredEvalSuite>('agent:eval-suite', (r) => r.key, undefined, (r) => r.tenantId);
+declareCollection('agent:eval-suite', { // ADR 1169 P2
+  owner: 'host', description: 'One version of an agent eval suite: its tasks, fixtures and rubric, lock and erasure markers, and the member who created it', tenantKey: 'indexed', pii: ['createdBy', 'suite'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'a suite version referenced by eval runs is kept as their definition' },
+});
 
 export const suiteRef = (s: { suiteId: string; version: string }): string => `${s.suiteId}@${s.version}`;
 
@@ -514,6 +519,35 @@ export async function eraseSubjectEvalSuites(tenantId: string, subjectKey: strin
   }
 }
 
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectEvalSuites`, matched the
+ * SAME way (this tenant's rows; `subjectKeyForms` on `createdBy`, and
+ * `redactForms` with the same ≥ 4-char content forms over each task):
+ *  - `agentEvalSuites`: each eval suite version the person created, or whose
+ *    tasks mention them: suite, version, target agent, whether they created it,
+ *    and the ids of the tasks that hold one of their identifiers.
+ * The task ids, not the task content: the eraser replaces only the identifier,
+ * and the rest is captured run input and output that is not theirs. Read only.
+ */
+export async function exportSubjectEvalSuites(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const { forms } = subjectKeyForms(subjectKey);
+  const contentForms = [...forms].filter((f) => f.length >= 4);
+  const out: unknown[] = [];
+  for (const r of (await suites.listByPrefix(`${tenantId}:`)).filter((x) => x.tenantId === tenantId).sort((a, b) => a.key.localeCompare(b.key))) {
+    const created = r.createdBy !== undefined && forms.has(r.createdBy);
+    const tasks = r.suite.tasks.filter((t) => redactForms(t, contentForms).changed).map((t) => t.taskId);
+    if (!created && tasks.length === 0) continue;
+    out.push({
+      suiteId: r.suite.suiteId, version: r.suite.version,
+      ...(r.suite.targetAgentId !== undefined ? { targetAgentId: r.suite.targetAgentId } : {}),
+      createdByThem: created, tasksMentioningThem: tasks, createdAt: r.createdAt,
+    });
+  }
+  return out.length ? { agentEvalSuites: out } : {};
+}
+
 export function registerEvalSuiteErasure(): void {
   registerSubjectEraser(eraseSubjectEvalSuites);
+  registerSubjectExporter(exportSubjectEvalSuites, { mirrors: ['eraseSubjectEvalSuites'] }); // ADR 1170 P2
 }

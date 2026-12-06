@@ -41,6 +41,7 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { createLogger } from '../../observability/logger.js';
 import { createCampaignSpendApproval, getApproval, type ApprovalPolicy, type PendingApproval } from '../../host/approvalService.js';
@@ -123,6 +124,9 @@ export interface ReallocationPlan {
 }
 
 const plans = new DurableCollection<ReallocationPlan>('campaign-intel:realloc-plan', (p) => `${p.tenantId}::${p.orgId}::${p.planId}`);
+declareCollection('campaign-intel:realloc-plan', { // ADR 1169 P2
+  owner: 'campaign-intel', description: 'A budget reallocation plan of an org: source, ops, dropped ops, plan hash, status, approval, results, approval binding, outside agent note and the proposing and withdrawing users', tenantKey: 'id-prefix', pii: ['createdBy', 'withdrawnBy', 'approvalBinding'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'at most 200 plans per org: the oldest terminal plans past that are deleted, and open plans are never trimmed' },
+});
 const planKey = (tenantId: string, orgId: string, planId: string): string => `${tenantId}::${orgId}::${planId}`;
 const sha = (v: unknown): string => createHash('sha256').update(JSON.stringify(v)).digest('hex');
 const isIncrease = (op: ReallocationOp): boolean => op.fromDailyMinor !== null && op.toDailyMinor > op.fromDailyMinor;
@@ -569,6 +573,24 @@ function tombstonePlan(p: ReallocationPlan, forms: ReadonlySet<string>, tombston
     ...(p.withdrawnBy ? { withdrawnBy: swap(p.withdrawnBy) } : {}),
     ...(b ? { approvalBinding: { ...b, submitters: b.submitters.map(swap), ...(b.submitterCauses ? { submitterCauses: b.submitterCauses.map(swap) } : {}) } } : {}),
   };
+}
+
+/** ADR 1170 P2 — the read half of `erasePlanCreators`: the plans that name a form
+ *  (as proposer, withdrawer or submitter), each with the person's role in it.
+ *  Anyone else in the same fields is `other-participant`. The ops are the
+ *  client's spend record and stay out. */
+export async function plansNamingSubject(tenantId: string, forms: ReadonlySet<string>): Promise<Array<Record<string, unknown>>> {
+  const mask = (s: string): string => (forms.has(s) ? s : 'other-participant');
+  return (await plans.listByPrefix(`${tenantId}::`))
+    .filter((p) => p.tenantId === tenantId && namesSubject(p, forms))
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.planId.localeCompare(b.planId))
+    .map((p) => ({
+      planId: p.planId, orgId: p.orgId, ...(p.campaignId !== undefined ? { campaignId: p.campaignId } : {}),
+      status: p.status, createdAt: p.createdAt,
+      ...(p.createdBy ? { createdBy: mask(p.createdBy) } : {}),
+      ...(p.withdrawnBy ? { withdrawnBy: mask(p.withdrawnBy), ...(p.withdrawnAt ? { withdrawnAt: p.withdrawnAt } : {}) } : {}),
+      ...(p.approvalBinding ? { submitters: p.approvalBinding.submitters.map(mask) } : {}),
+    }));
 }
 
 /** Tombstone the proposer on this tenant's plans (the plans are the client's spend record and are kept). */

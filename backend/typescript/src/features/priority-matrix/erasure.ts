@@ -27,7 +27,8 @@
  */
 
 import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subjectErasure.js';
-import { subjectKeyForms, ERASED_USER_REF } from '../../host/subjectErasureRedaction.js';
+import { subjectKeyForms, ERASED_USER_REF, ERASED, mentionsSubject, freeTextMentionForms } from '../../host/subjectErasureRedaction.js';
+import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { createLogger } from '../../observability/logger.js';
 import { __pmStoresForErasure } from './priorityMatrixService.js';
 import { __intakeStoresForErasure } from './intake.js';
@@ -101,12 +102,18 @@ export async function eraseSubjectPriorityMatrix(tenantId: string, subjectKey: s
   // `requester` is free text ABOUT a person, so a sentinel id would be the wrong shape:
   // it is cleared. Matching is by the subject's forms because that is all an erasure
   // knows — an operator who typed a display name instead is named as a deferral.
+  // CAT-11 (ADR 1169/1170) — a requester typed as "Alice <alice@example.com>"
+  // and free-text `notes` that MENTION a form of the subject (an email or a
+  // tagged id, never a bare name; case-insensitive) are reached too: the requester is cleared, the
+  // notes become `[erased]`. Text that names nobody is never touched.
+  const mention = freeTextMentionForms(forms);
   const { intakes, evidence } = __intakeStoresForErasure();
   for (const it of await intakes.list()) {
     if (!mine(it.listId)) continue;
     const next = { ...it };
     let touched = false;
-    if (it.requester !== undefined && forms.has(it.requester)) { delete next.requester; touched = true; }
+    if (it.requester !== undefined && (forms.has(it.requester) || mentionsSubject(it.requester, mention))) { delete next.requester; touched = true; }
+    if (it.notes !== undefined && it.notes !== ERASED && mentionsSubject(it.notes, mention)) { next.notes = ERASED; touched = true; }
     if (forms.has(it.updatedBy)) { next.updatedBy = ERASED_USER_REF; touched = true; }
     if (touched) { await intakes.put(next); rowsRedacted += 1; }
   }
@@ -146,4 +153,66 @@ export async function eraseSubjectPriorityMatrix(tenantId: string, subjectKey: s
 
 export function registerPriorityMatrixErasure(): void {
   registerSubjectEraser(eraseSubjectPriorityMatrix);
+  registerSubjectExporter(exportSubjectPriorityMatrix, { mirrors: ['eraseSubjectPriorityMatrix'] });
+}
+
+/**
+ * ADR 1170 P2 — the access-export mirror of `eraseSubjectPriorityMatrix`, over
+ * the SAME nine stores with the SAME tenant scoping (child rows through the
+ * tenant's list ids) and the same `subjectKeyForms` match:
+ *  - `priorityVotes`: the person's own votes (the rows the eraser deletes);
+ *  - `priorityLists`: lists they created or hold a voter weight on, with only
+ *    their own weight (the weight map is keyed by other people's ids);
+ *  - `priorityScores` / `prioritySchedules` / `priorityEvidence` /
+ *    `prioritySessions`: rows they last scored, scheduled, added or created;
+ *  - `priorityScoreChanges`: scoring events they made or that carry their vote;
+ *    an other actor or voter becomes the `other-participant` marker;
+ *  - `priorityIntakes`: intake rows naming them as requester or last editor; an
+ *    other requester (free text) or editor is masked;
+ *  - `priorityPeers`: federation peers they added (label, origin, time).
+ * Read only.
+ */
+export async function exportSubjectPriorityMatrix(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
+  if (!tenantId || !subjectKey) return {};
+  const forms = subjectKeyForms(subjectKey).forms;
+  const mask = (v: string): string => (forms.has(v) ? v : 'other-participant');
+  const { lists, scores, votes, schedules, sessions } = __pmStoresForErasure();
+  const tenantLists = (await lists.list()).filter((l) => l.tenantId === tenantId);
+  const tenantListIds = new Set(tenantLists.map((l) => l.id));
+  const mine = (listId: string): boolean => tenantListIds.has(listId);
+
+  const voteRows = (await votes.list()).filter((v) => mine(v.listId) && forms.has(v.voterId));
+  const listRows: unknown[] = [];
+  for (const l of tenantLists) {
+    const created = forms.has(l.createdBy);
+    const weights = Object.entries(l.voterWeights ?? {}).filter(([k]) => forms.has(k));
+    if (!created && !weights.length) continue;
+    listRows.push({
+      listId: l.id, orgId: l.orgId, name: l.name, createdAt: l.createdAt,
+      ...(created ? { createdBy: l.createdBy } : {}),
+      ...(weights.length ? { voterWeights: Object.fromEntries(weights) } : {}),
+    });
+  }
+  const scoreRows = (await scores.list()).filter((sc) => mine(sc.listId) && sc.updatedBy !== undefined && forms.has(sc.updatedBy));
+  const scheduleRows = (await schedules.list()).filter((sch) => mine(sch.listId) && sch.setBy !== undefined && forms.has(sch.setBy));
+  const changeRows = (await __scoreChangesForErasure().list())
+    .filter((ch) => mine(ch.listId) && (forms.has(ch.actor) || (ch.voterId !== undefined && forms.has(ch.voterId))))
+    .map((ch) => ({ ...ch, actor: mask(ch.actor), ...(ch.voterId !== undefined ? { voterId: mask(ch.voterId) } : {}) }));
+  const { intakes, evidence } = __intakeStoresForErasure();
+  const mention = freeTextMentionForms(forms);
+  const intakeRows = (await intakes.list())
+    .filter((it) => mine(it.listId) && ((it.requester !== undefined && (forms.has(it.requester) || mentionsSubject(it.requester, mention)))
+      || forms.has(it.updatedBy) || (it.notes !== undefined && it.notes !== ERASED && mentionsSubject(it.notes, mention))))
+    .map((it) => ({ ...it, ...(it.requester !== undefined ? { requester: mentionsSubject(it.requester, mention) ? it.requester : mask(it.requester) } : {}), updatedBy: mask(it.updatedBy) }));
+  const evidenceRows = (await evidence.list()).filter((ev) => mine(ev.listId) && ev.addedBy !== undefined && forms.has(ev.addedBy));
+  const sessionRows = (await sessions.list()).filter((se) => se.tenantId === tenantId && forms.has(se.createdBy));
+  const peerRows = (await __federationStoreForErasure().list())
+    .filter((p) => p.tenantId === tenantId && forms.has(p.createdBy))
+    .map((p) => ({ id: p.id, label: p.label, baseUrl: p.baseUrl, createdBy: p.createdBy, createdAt: p.createdAt }));
+  const out: Record<string, readonly unknown[]> = {
+    priorityVotes: voteRows, priorityLists: listRows, priorityScores: scoreRows, prioritySchedules: scheduleRows,
+    priorityScoreChanges: changeRows, priorityIntakes: intakeRows, priorityEvidence: evidenceRows,
+    prioritySessions: sessionRows, priorityPeers: peerRows,
+  };
+  return Object.fromEntries(Object.entries(out).filter(([, rows]) => rows.length > 0));
 }

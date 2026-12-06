@@ -27,8 +27,13 @@
  * query reading another tenant's bucket and namespace, the blank-query guard
  * dropping `.trim()`, the fusion skipped, RRF dropping the semantic term, and the
  * semantic-only products (ADR 1110 P2) never joining the result.
+ *
+ * Issue 6217 (TST-OAT-2): a semantic-only product joins only at or above the relevance
+ * floor (`semanticExtraMinScore`, default 0.05, `OPENWOP_DISCOVERY_SEMANTIC_MIN_SCORE`).
+ * The fixture is the issue's own reproduction: before the floor, 'jacket' returned all
+ * six products and `total` 6.
  */
-import { describe, it, expect, beforeAll, beforeEach } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterEach } from 'vitest';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -36,8 +41,8 @@ import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { initInMemorySurfaces } from '../src/host/inMemorySurfaces.js';
 import { openStorage } from '../src/storage/index.js';
 import { createProduct, listProductsPage, __resetCommerce, type Product } from '../src/features/commerce/commerceService.js';
-import { searchProducts, __resetDiscovery } from '../src/features/discovery/discoveryService.js';
-import { rebuildProductEmbeddings, queryProductEmbeddings, invalidateProductEmbeddings } from '../src/features/discovery/productEmbeddingIndex.js';
+import { searchProducts, __resetDiscovery, semanticExtraMinScore, DEFAULT_SEMANTIC_EXTRA_MIN_SCORE } from '../src/features/discovery/discoveryService.js';
+import { rebuildProductEmbeddings, queryProductEmbeddings, queryProductEmbeddingMatches, invalidateProductEmbeddings } from '../src/features/discovery/productEmbeddingIndex.js';
 
 const T = 'default';
 const mk = (org: string, name: string, desc: string): Promise<Product> =>
@@ -103,6 +108,40 @@ describe('MERCH-C semantic recall', () => {
     const r = await searchProducts({ tenantId: T, orgId: 'orgE', q: 'jacket' });
     // It joins the result, and ranks first: it is the only description that matches.
     expect(r.products[0]?.productId).toBe(coat.productId);
+  });
+
+  describe('Issue 6217 — the relevance floor on semantic-only products', () => {
+    const ORG = 'orgF';
+    const unrelated = [['Sun hat', 'a light summer cap'], ['Teapot', 'ceramic pot for loose leaf'], ['Bike pump', 'floor pump with gauge'], ['Notebook', 'dotted paper, lay flat'], ['Garden hose', 'twenty metres, brass fittings']] as const;
+    const seed = async (): Promise<string> => {
+      const coat = await createProduct({ tenantId: T, orgId: ORG, createdBy: 'u', type: 'digital', name: 'Alpine', description: 'an insulated warm jacket for hiking', price: 50, currency: 'USD', categories: [], tags: [] });
+      for (const [name, description] of unrelated) await createProduct({ tenantId: T, orgId: ORG, createdBy: 'u', type: 'digital', name, description, price: 5, currency: 'USD', categories: [], tags: [] });
+      await rebuildProductEmbeddings(T, ORG);
+      return coat.productId;
+    };
+    afterEach(() => { delete process.env.OPENWOP_DISCOVERY_SEMANTIC_MIN_SCORE; });
+
+    it('an unrelated product neither joins the result nor counts in total', async () => {
+      const coat = await seed();
+      // Premise: recall returns all six (top K whatever the score), and the five score 0.
+      const recall = await queryProductEmbeddingMatches(T, ORG, 'jacket', 96);
+      expect(recall).toHaveLength(6);
+      expect(recall.filter((m) => m.productId !== coat).map((m) => m.score)).toEqual([0, 0, 0, 0, 0]);
+      const r = await searchProducts({ tenantId: T, orgId: ORG, q: 'jacket' });
+      expect(r.products.map((p) => p.name)).toEqual(['Alpine']);
+      expect(r.total).toBe(1);
+    });
+
+    it('OPENWOP_DISCOVERY_SEMANTIC_MIN_SCORE overrides the floor; a value that is not a cosine keeps the default', async () => {
+      await seed();
+      process.env.OPENWOP_DISCOVERY_SEMANTIC_MIN_SCORE = '-1'; // admits every recall match
+      expect((await searchProducts({ tenantId: T, orgId: ORG, q: 'jacket' })).total).toBe(6);
+      process.env.OPENWOP_DISCOVERY_SEMANTIC_MIN_SCORE = '0.9'; // above the coat's own score
+      expect((await searchProducts({ tenantId: T, orgId: ORG, q: 'jacket' })).total).toBe(0);
+      process.env.OPENWOP_DISCOVERY_SEMANTIC_MIN_SCORE = 'high';
+      expect(semanticExtraMinScore()).toBe(DEFAULT_SEMANTIC_EXTRA_MIN_SCORE);
+      expect((await searchProducts({ tenantId: T, orgId: ORG, q: 'jacket' })).total).toBe(1);
+    });
   });
 
   it('empty query returns no semantic ids (lexical/facet path unchanged)', async () => {

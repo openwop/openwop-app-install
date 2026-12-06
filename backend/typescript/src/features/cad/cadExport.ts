@@ -8,7 +8,7 @@
  */
 import { OpenwopError } from '../../types.js';
 import { resolveMaterial } from './cadMaterials.js';
-import { storeMediaAsset, resolveMediaAsset } from '../../host/inMemorySurfaces.js';
+import { storeMediaAsset, resolveMediaAsset, type MediaOwner } from '../../host/inMemorySurfaces.js';
 import {
   emitCanonicalStl,
   emitGlb,
@@ -116,6 +116,8 @@ export async function exportCad(
   tenantId: string,
   state: Record<string, unknown>,
   format: CadExportFormat,
+  /** ADR 1211 D4 — the source canvas's org and project, or the run's owner. */
+  owner: MediaOwner,
 ): Promise<CadExportResult> {
   const parts = await collectExportParts(tenantId, state);
   const name = (typeof state.name === 'string' && state.name.trim() ? state.name.trim() : 'cad-model')
@@ -142,6 +144,7 @@ export async function exportCad(
   const stored = await storeMediaAsset(tenantId, {
     contentBase64: Buffer.from(bytes).toString('base64'),
     contentType,
+    owner,
   });
   return { format, url: stored.url, sizeBytes: stored.bytes, filename, triangleCount };
 }

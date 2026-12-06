@@ -22,6 +22,7 @@ import { gcpMetadata, type GcpMetadataClient } from '../../../host/gcpAdc.js';
 import { guardedEgressFetch } from '../../../host/webhookEgressGuard.js';
 import { currentEffectContext, assertEffectAllowed } from '../../../host/runEffectContext.js';
 import { DurableCollection } from '../../../host/hostExtPersistence.js';
+import { declareCollection } from '../../../host/dataCatalog.js';
 
 export const DOCAI_ONLINE_PAGE_LIMIT = 15;
 const PROCESSOR_RE = /^projects\/([A-Za-z0-9._-]+)\/locations\/([a-z0-9-]+)\/processors\/([A-Za-z0-9._-]+)$/;
@@ -49,6 +50,9 @@ export function assertDocAiBootConfig(env: NodeJS.ProcessEnv = process.env): voi
 
 interface PageUsageRow { tenantId: string; dateUtc: string; pages: number }
 const usage = new DurableCollection<PageUsageRow>('kb:docaiusage', (r) => `${r.tenantId}:${r.dateUtc}`);
+declareCollection('kb:docaiusage', { // ADR 1169 P2
+  owner: 'kb', description: 'How many Document AI pages one tenant parsed on one UTC day, enforcing the daily cap', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'one row per tenant per day, never deleted' },
+});
 
 /** Existing daily owner, reserved before dispatch. No refund for an uncertain
  * provider attempt, and no authorization from an unreadable or contended row. */

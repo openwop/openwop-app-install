@@ -61,10 +61,53 @@ import {
  * the request's async context — the SSE gap fetch, whose continuation is
  * scheduled from the APPENDER's context, not the reader's.
  */
-const contractContext = new AsyncLocalStorage<ContractMajor>();
+/**
+ * ADR 1189 (ISO-5) — the same async context also carries the DATABASE scope of
+ * the work: the tenant a request or run acts for, or the host job a worker runs
+ * as. One context, not a second `AsyncLocalStorage`: every entry point that
+ * parks a contract (the negotiator, `runUnderWorkerContract`, the executor) is
+ * exactly an entry point that knows whose work this is. The Postgres adapter
+ * reads it through `storage/tenantTxContext.ts` and sets `app.tenant_id` /
+ * `app.tenant_bypass` at the start of each transaction. Nothing reads those
+ * settings yet (no RLS policy exists until ISO-6), so this changes no result.
+ */
+interface SeatContext {
+  readonly contract: ContractMajor;
+  /** Read LAZILY at statement time: the auth middleware resolves `req.tenantId`
+   *  after the negotiator has entered this context. */
+  readonly tenantOf?: () => string | undefined;
+  /** ADR 1189 review — true once the request's response has finished. Work
+   *  still running then (a fire-and-forget continuation, an event subscriber)
+   *  no longer acts for that request, so it gets no tenant. */
+  readonly ended?: () => boolean;
+  /** ADR 1189 TXC-3 — true once the client went away before the response
+   *  finished; the tenant is kept (the handler may still be writing). */
+  readonly aborted?: () => boolean;
+  /** Set for a background worker that acts across tenants (ADR 1185 D2). */
+  readonly hostJob?: string;
+}
 
-export function runUnderContract<T>(contract: ContractMajor, fn: () => T): T {
-  return contractContext.run(contract, fn);
+/**
+ * ADR 1189 — a request's database scope. `tenantOf` is read LAZILY (auth sets
+ * `req.tenantId` after the negotiator); `ended` reports that the response has
+ * finished, after which the scope carries no tenant (see `currentSeatDbScope`).
+ * Built by `requestDbScope` in `tenantTxContext.ts`.
+ */
+export interface RequestDbScope {
+  readonly tenantOf: () => string | undefined;
+  readonly ended?: () => boolean;
+  /** TXC-3 — the client disconnected before the response finished. */
+  readonly aborted?: () => boolean;
+}
+
+const contractContext = new AsyncLocalStorage<SeatContext>();
+
+export function runUnderContract<T>(contract: ContractMajor, fn: () => T, scope?: RequestDbScope | (() => string | undefined)): T {
+  if (!scope) return contractContext.run({ contract }, fn);
+  const ctx: SeatContext = typeof scope === 'function'
+    ? { contract, tenantOf: scope }
+    : { contract, tenantOf: scope.tenantOf, ...(scope.ended ? { ended: scope.ended } : {}), ...(scope.aborted ? { aborted: scope.aborted } : {}) };
+  return contractContext.run(ctx, fn);
 }
 
 /**
@@ -89,9 +132,58 @@ export function runUnderContract<T>(contract: ContractMajor, fn: () => T): T {
  */
 export const WORKER_CONTRACT: ContractMajor = 1;
 
+/**
+ * ADR 1189 (ISO-5) — what a worker is, to the database. A worker that acts for
+ * ONE tenant (the executor driving a run) names it; every other worker is a host
+ * job, named by `job`, or by the file that entered it when no name is given.
+ */
+export type WorkerDbScope = { readonly tenantId: string } | { readonly job: string };
+
 /** Enter the event seat as a background worker — the ONLY intended non-request caller. */
-export function runUnderWorkerContract<T>(fn: () => T): T {
-  return contractContext.run(WORKER_CONTRACT, fn);
+export function runUnderWorkerContract<T>(fn: () => T, scope?: WorkerDbScope): T {
+  if (scope && 'tenantId' in scope) {
+    const tenantId = scope.tenantId;
+    return contractContext.run({ contract: WORKER_CONTRACT, tenantOf: () => tenantId }, fn);
+  }
+  const hostJob = scope?.job ?? workerJobFromCaller(runUnderWorkerContract);
+  return contractContext.run({ contract: WORKER_CONTRACT, hostJob }, fn);
+}
+
+/**
+ * FALLBACK ONLY. Every call site in `src/` passes `{ job }` (or `{ tenantId }`),
+ * and `test/adr1189-worker-job-names.test.ts` lists any that does not. This
+ * names a missed one `worker:<file basename>`, which is only useful unbundled:
+ * in the production bundle every frame is `index.js`, so it reads
+ * `worker:index` (ADR 1189 review). One short stack capture per worker TICK.
+ */
+function workerJobFromCaller(below: (...args: never[]) => unknown): string {
+  const limit = Error.stackTraceLimit;
+  const holder: { stack?: string } = {};
+  try {
+    Error.stackTraceLimit = 2;
+    Error.captureStackTrace(holder, below);
+  } finally {
+    Error.stackTraceLimit = limit;
+  }
+  const frame = (holder.stack ?? '').split('\n')[1] ?? '';
+  const file = /([A-Za-z0-9_.-]+)\.(?:[cm]?[jt]s)(?::\d+){0,2}\)?\s*$/.exec(frame)?.[1];
+  return file ? `worker:${file}` : 'worker';
+}
+
+/**
+ * ADR 1189 (ISO-5) — the database scope of the current async context, for
+ * `storage/tenantTxContext.ts` only. `undefined` outside any entered context.
+ */
+export function currentSeatDbScope(): { tenantId?: string; hostJob?: string; afterResponse?: true; aborted?: true } | undefined {
+  const ctx = contractContext.getStore();
+  if (!ctx) return undefined;
+  if (ctx.hostJob !== undefined) return { hostJob: ctx.hostJob };
+  // ADR 1189 review — work that outlives its response no longer acts for it.
+  if (ctx.ended?.()) return { afterResponse: true };
+  const tenantId = ctx.tenantOf?.();
+  if (!tenantId) return {};
+  // TXC-3 — a disconnected client: the tenant stays, flagged for its own bucket.
+  return ctx.aborted?.() ? { tenantId, aborted: true } : { tenantId };
 }
 
 /** The ambient contract. `?? 1` is the fallback for a caller that entered
@@ -99,7 +191,7 @@ export function runUnderWorkerContract<T>(fn: () => T): T {
  *  unreachable; the test/worker-contract-explicit ratchet keeps the worker
  *  side of that true, and the negotiator the request side. */
 export function currentContract(): ContractMajor {
-  return contractContext.getStore() ?? 1;
+  return contractContext.getStore()?.contract ?? 1;
 }
 
 /**
@@ -177,7 +269,7 @@ export function withEventEra(inner: Storage): Storage {
       rememberEra(stamped.runId, eraOf(stamped));
     },
 
-    async appendEvent(input) {
+    async appendEvent(input, opts) {
       // §"The writer rule": the run's era fixes the log's vocabulary for the
       // run's lifetime, so the STORED spelling is the run's era spelling. The
       // RETURNED record keeps the caller's spelling: the in-process fan-out
@@ -187,11 +279,11 @@ export function withEventEra(inner: Storage): Storage {
         recordPayloadSample(input.type, input.payload, projectV2RunIds(projectV2Payload(input.type, input.payload, { runId: input.runId, ...(input.nodeId !== undefined ? { nodeId: input.nodeId } : {}) }, tenantCache.get(input.runId)), tenantCache.get(input.runId) ?? 'default'), tenantCache.get(input.runId));
       }
       const era = await eraFor(inner, input.runId);
-      const stored = await inner.appendEvent({ ...input, type: toStorageVocabulary(input.type, era) });
+      const stored = await inner.appendEvent({ ...input, type: toStorageVocabulary(input.type, era) }, opts);
       return { ...stored, type: input.type };
     },
 
-    async appendEventsBatch(inputs) {
+    async appendEventsBatch(inputs, opts) {
       if (inputs.length === 0) return [];
       const eras = new Map<string, number>();
       if (payloadAuditEnabled()) {
@@ -202,6 +294,7 @@ export function withEventEra(inner: Storage): Storage {
       }
       const stored = await inner.appendEventsBatch(
         inputs.map((e) => ({ ...e, type: toStorageVocabulary(e.type, eras.get(e.runId) ?? ERA_V1) })),
+        opts,
       );
       return stored.map((r, i) => ({ ...r, type: inputs[i]?.type ?? r.type }));
     },
